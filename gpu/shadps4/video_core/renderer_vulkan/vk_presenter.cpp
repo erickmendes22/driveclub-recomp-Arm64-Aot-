@@ -1672,13 +1672,14 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool noti
     // Present to swapchain.
     {
         std::scoped_lock submit_lock{Scheduler::submit_mutex};
-        const bool presented = swapchain.Present();
-        if (presented && notify_launcher) {
+        const auto presentation = swapchain.Present();
+        if (presentation.CountsGameFrame(notify_launcher)) {
+            const auto output = swapchain.GetExtent();
             BbPerformance::GameFramePresented(frame->width, frame->height,
-                                              swapchain.GetWidth(), swapchain.GetHeight());
+                                              output.width, output.height);
             BbLauncherReady::GameFramePresented(true, false);
         }
-        if (!presented && window.GetWidth() != 0 && window.GetHeight() != 0) {
+        if (presentation.recreate && window.GetWidth() != 0 && window.GetHeight() != 0) {
             swapchain.Recreate(window.GetWidth(), window.GetHeight());
         }
     }

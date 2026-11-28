@@ -415,11 +415,15 @@ uint32_t ComputeSurfaceAddrFromCoordMacroTiled(uint32_t x, uint32_t y, uint32_t 
 
 uint GetMipLevel(inout uint texel) {
     uint mip = 0;
-    uint mip_size = info.mips[mip].size / BYTES_PER_PIXEL;
-    while (texel >= mip_size && mip < info.num_mips) {
+    // A partial mip download and a rounded-up final workgroup must not index
+    // the following descriptor (or divide by its zero pitch/height).
+    while (mip < info.num_mips && mip < 16) {
+        uint mip_size = info.mips[mip].size / BYTES_PER_PIXEL;
+        if (texel < mip_size) {
+            break;
+        }
         texel -= mip_size;
         ++mip;
-        mip_size = info.mips[mip].size / BYTES_PER_PIXEL;
     }
     return mip;
 }
@@ -427,8 +431,14 @@ uint GetMipLevel(inout uint texel) {
 void main() {
     uint texel = gl_GlobalInvocationID.x;
     uint mip = GetMipLevel(texel);
+    if (mip >= info.num_mips || mip >= 16) {
+        return;
+    }
     uint pitch = info.mips[mip].pitch;
     uint height = info.mips[mip].height;
+    if (pitch == 0 || height == 0) {
+        return;
+    }
     uint tiled_offset = info.mips[mip].offset;
     uint x = texel % pitch;
     uint y = (texel / pitch) % height;

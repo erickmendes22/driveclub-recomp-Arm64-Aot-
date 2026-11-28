@@ -137,8 +137,12 @@ bool Swapchain::AcquireNextImage() {
 
     switch (result) {
     case vk::Result::eSuccess:
-        break;
+        return true;
     case vk::Result::eSuboptimalKHR:
+        // This acquired an image and signalled its semaphore. Consume both in
+        // the normal submit/present path before recreating the swapchain.
+        needs_recreation = true;
+        return true;
     case vk::Result::eErrorSurfaceLostKHR:
     case vk::Result::eErrorOutOfDateKHR:
     case vk::Result::eErrorUnknown:
@@ -154,7 +158,7 @@ bool Swapchain::AcquireNextImage() {
     return !needs_recreation;
 }
 
-bool Swapchain::Present() {
+SwapchainPresentResult Swapchain::Present() {
     std::lock_guard<std::mutex> wsi_lock{Reflex::WsiMutex()};
     const vk::PresentInfoKHR present_info = {
         .waitSemaphoreCount = 1,
@@ -174,7 +178,14 @@ bool Swapchain::Present() {
 
     frame_index = (frame_index + 1) % image_count;
 
-    return !needs_recreation;
+    const auto status = SwapchainPresentResult::From(static_cast<VkResult>(result), needs_recreation);
+    if (result == vk::Result::eSuboptimalKHR) {
+        static unsigned reported = 0;
+        if (reported++ < 3) {
+            std::printf("GPU: Vulkan accepted a suboptimal presentation; FPS counted before surface recreation\n");
+        }
+    }
+    return status;
 }
 
 void Swapchain::FindPresentFormat() {

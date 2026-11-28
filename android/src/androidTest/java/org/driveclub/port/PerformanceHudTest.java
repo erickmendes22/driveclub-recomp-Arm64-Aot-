@@ -1,6 +1,8 @@
 package org.driveclub.port;
 
 import android.graphics.Rect;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.test.InstrumentationTestCase;
 import android.view.MotionEvent;
@@ -9,7 +11,13 @@ import android.view.ViewGroup;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.TextView;
 import java.util.List;
+import java.util.ArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -33,6 +41,8 @@ public final class PerformanceHudTest extends InstrumentationTestCase {
             input.set(sample(31, 29.8, 33.6, 4, 1)); hud.refresh();
             assertTrue(hud.summary().contains("29,8 FPS"));
             assertTrue(hud.summary().contains("33,6 ms entre frames"));
+            assertEquals("Compact HUD keeps FPS and interval on one line, as in the other ports",
+                    "30 FPS   33,6 ms", visibleText(hud));
             assertTrue("The observed frame must not be replaced by the patch selection",
                     hud.summary().contains("Quadro 1920 × 1080"));
             assertTrue(hud.summary().contains("tela 2340 × 1080"));
@@ -45,18 +55,96 @@ public final class PerformanceHudTest extends InstrumentationTestCase {
             assertTrue(hud.summary().contains("Sem frames há 1,2 s"));
             assertFalse(hud.summary().contains("29,8 FPS"));
             assertFalse(hud.summary().contains("33,6 ms entre frames"));
+            assertEquals("A stopped renderer must clear both visible measurements", "0 FPS   — ms", visibleText(hud));
             input.set(sample(32, 12.5, 80, 2, 1)); hud.refresh();
             assertTrue(hud.summary().contains("12,5 FPS"));
             input.get()[7] = -1; input.get()[11] = 1000; hud.refresh();
             assertTrue(hud.summary().contains("RAM (RSS) indisponível"));
             assertTrue(hud.summary().contains("Limite configurado Livre"));
             input.get()[0] = 2; hud.refresh();
-            assertTrue("Unknown schemas must clear the readout", hud.summary().contains("— FPS"));
+            assertTrue("Unknown schemas must be distinguished from game startup", hud.summary().contains("FPS indisponível"));
             input.set(new double[]{1, 2, 60}); hud.refresh();
-            assertTrue(hud.summary().contains("Aguardando frames"));
+            assertTrue(hud.summary().contains("FPS indisponível"));
             input.set(sample(40, Double.NaN, 16, 2, 1)); hud.refresh();
-            assertTrue("Non-finite rates are not measurements", hud.summary().contains("— FPS"));
+            assertTrue("Non-finite rates are not measurements", hud.summary().contains("FPS indisponível"));
+
+            AtomicBoolean unavailable = new AtomicBoolean(true);
+            List<String> diagnostics = new ArrayList<>();
+            PerformanceHud recovering = new PerformanceHud(getInstrumentation().getTargetContext(), () -> {
+                if (unavailable.get()) throw new UnsatisfiedLinkError("instrumentation only");
+                return sample(80, 40, 25, 1, 1);
+            }, null, clock::get);
+            recovering.setDiagnosticListener(diagnostics::add);
+            recovering.refresh(); recovering.refresh();
+            assertEquals("Native lookup errors must be visible, not an endless startup state",
+                    "FPS indisponível", visibleText(recovering));
+            assertEquals("A persistent failure must not flood the log", 1, diagnostics.size());
+            assertTrue(diagnostics.get(0).contains("UnsatisfiedLinkError"));
+            unavailable.set(false); recovering.refresh();
+            assertEquals("40 FPS   25,0 ms", visibleText(recovering));
+            assertTrue(diagnostics.toString().contains("Consulta de FPS recuperada"));
         });
+    }
+
+    public void testScheduledSamplingHiddenDetachRestartAndStall() throws Exception {
+        ControlsPreviewActivity preview = ui.launch(true);
+        PerformanceHud hud = preview.getPerformanceHud();
+        FrameLayout root = (FrameLayout) hud.getParent();
+        AtomicReference<double[]> input = new AtomicReference<>(sample(100, 43.2, 23.1, 1, 1));
+        AtomicInteger reads = new AtomicInteger();
+        AtomicReference<CountDownLatch> heartbeat = new AtomicReference<>();
+        CountDownLatch first = new CountDownLatch(2);
+        ui.onUi(() -> {
+            hud.stop();
+            preview.setPerformanceSource(() -> {
+                reads.incrementAndGet();
+                CountDownLatch expected = heartbeat.get();
+                if (expected != null) expected.countDown();
+                return input.get();
+            });
+            reads.set(0); heartbeat.set(first);
+            hud.start(); // Only the real scheduled poll may consume the following samples.
+        });
+        assertTrue("Attached preview must schedule JNI-shaped samples without manual refresh", first.await(5, TimeUnit.SECONDS));
+        ui.onUi(() -> assertEquals("43 FPS   23,1 ms", visibleText(hud)));
+
+        AtomicInteger hiddenReads = new AtomicInteger();
+        ui.onUi(() -> { hud.setMode(PerformanceSettings.HUD_HIDDEN); hiddenReads.set(reads.get()); });
+        waitUiDelay(600);
+        assertEquals("Hidden overlay must stop polling", hiddenReads.get(), reads.get());
+        CountDownLatch shown = new CountDownLatch(2);
+        ui.onUi(() -> {
+            input.set(sample(200, 50, 20, 1, 1)); heartbeat.set(shown);
+            hud.setMode(PerformanceSettings.HUD_COMPACT);
+        });
+        assertTrue("Showing the HUD must restart sampling", shown.await(5, TimeUnit.SECONDS));
+        ui.onUi(() -> assertEquals("50 FPS   20,0 ms", visibleText(hud)));
+
+        AtomicInteger detachedReads = new AtomicInteger();
+        ui.onUi(() -> { root.removeView(hud); detachedReads.set(reads.get()); });
+        waitUiDelay(600);
+        assertEquals("Detached overlay must not keep a polling callback", detachedReads.get(), reads.get());
+        CountDownLatch attached = new CountDownLatch(2);
+        ui.onUi(() -> {
+            input.set(sample(300, 30, 33.3, 1, 1)); heartbeat.set(attached);
+            root.addView(hud);
+        });
+        assertTrue("Reattaching a live HUD must resume sampling", attached.await(5, TimeUnit.SECONDS));
+        ui.onUi(() -> assertEquals("30 FPS   33,3 ms", visibleText(hud)));
+        // A source that keeps returning an old positive FPS must be detected by
+        // the scheduled UI path too, even if native frame_age_ms never changes.
+        waitUiDelay(1250);
+        ui.onUi(() -> assertEquals("0 FPS   — ms", visibleText(hud)));
+
+        CountDownLatch resumed = new CountDownLatch(2);
+        ui.onUi(() -> {
+            hud.stop();
+            assertEquals("— FPS   — ms", visibleText(hud));
+            input.set(sample(400, 60, 16.7, 1, 1)); heartbeat.set(resumed);
+            hud.start();
+        });
+        assertTrue("The activity stop/start path must recover sampling", resumed.await(5, TimeUnit.SECONDS));
+        ui.onUi(() -> assertEquals("60 FPS   16,7 ms", visibleText(hud)));
     }
 
     public void testPreviewModesCutoutLayoutAndTouchesReachThePad() throws Exception {
@@ -66,6 +154,9 @@ public final class PerformanceHudTest extends InstrumentationTestCase {
         FrameLayout root = (FrameLayout) controls.getParent();
         ui.onUi(() -> {
             assertTrue("The shipped preview has no fabricated native samples", hud.summary().contains("— FPS"));
+            assertEquals("— FPS   — ms", visibleText(hud));
+            float density = hud.getResources().getDisplayMetrics().density;
+            assertTrue("The compact readout must remain a thin strip", hud.getHeight() <= 42 * density);
             preview.setPerformanceSource(() -> sample(600, 59.8, 16.7, 2, 1));
             hud.stop(); // Freeze only the test scheduler; explicit refresh still exercises native-shaped data.
             hud.refresh();
@@ -83,6 +174,8 @@ public final class PerformanceHudTest extends InstrumentationTestCase {
             assertTrue("The HUD must stay inside the cutout-safe content", panel.left >= root.getPaddingLeft()
                     && panel.right <= root.getWidth() - root.getPaddingRight() && panel.top >= root.getPaddingTop());
             assertTrue(hud.getWidth() > 100);
+            assertTrue("Details must not expand back into a large dashboard",
+                    hud.getHeight() <= 112 * hud.getResources().getDisplayMetrics().density);
         });
         ui.screenshot("hud-detailed-test.png");
         ui.onUi(() -> {
@@ -113,6 +206,26 @@ public final class PerformanceHudTest extends InstrumentationTestCase {
 
     private static double[] sample(long count, double fps, double meanMs, double age, int state) {
         return new double[]{1, count, fps, meanMs, age, 1920, 1080, 512d * 1024 * 1024, state, 2340, 1080, 60};
+    }
+    private static void waitUiDelay(long delayMs) throws Exception {
+        CountDownLatch done = new CountDownLatch(1);
+        Handler main = new Handler(Looper.getMainLooper());
+        Runnable complete = done::countDown;
+        assertTrue(main.postDelayed(complete, delayMs));
+        try { assertTrue("UI scheduler must remain responsive", done.await(5, TimeUnit.SECONDS)); }
+        finally { main.removeCallbacks(complete); }
+    }
+    private static String visibleText(View view) {
+        if (view.getVisibility() != View.VISIBLE) return "";
+        if (view instanceof TextView) return ((TextView) view).getText().toString();
+        StringBuilder text = new StringBuilder();
+        if (view instanceof ViewGroup) for (int i = 0; i < ((ViewGroup) view).getChildCount(); ++i) {
+            String child = visibleText(((ViewGroup) view).getChildAt(i));
+            if (child.isEmpty()) continue;
+            if (text.length() != 0) text.append('\n');
+            text.append(child);
+        }
+        return text.toString();
     }
     private static Button button(View view, String text) {
         if (view instanceof Button && text.contentEquals(((Button) view).getText())) return (Button) view;

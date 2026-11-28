@@ -60,10 +60,10 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
 
         LinearLayout top = new LinearLayout(this);
         top.setGravity(Gravity.CENTER_VERTICAL);
-        Button close = button("Sair", "Voltar à garagem");
+        Button close = new OverlayButton(this, "‹", "Voltar à garagem");
         close.setOnClickListener(v -> endRuntime("Encerrado pelo usuário"));
         top.addView(close);
-        hudToggle = button("HUD", "Alterar indicador de desempenho");
+        hudToggle = new OverlayButton(this, "HUD", "Alterar indicador de desempenho");
         top.addView(hudToggle);
         FrameLayout.LayoutParams topParams = new FrameLayout.LayoutParams(-2, dp(48), Gravity.TOP | Gravity.START);
         topParams.topMargin = dp(8); topParams.leftMargin = dp(12);
@@ -73,12 +73,15 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         try { selected = PerformanceSettings.parse(getIntent().getStringExtra("performance")); }
         catch (java.io.IOException invalid) { /* The prepared generation is verified in the game worker. */ }
         performanceHud = new PerformanceHud(this, () -> loaded && !ending ? performanceNative() : null, selected);
+        performanceHud.setDiagnosticListener(message -> log.write("HUD", message));
         performanceHud.setMode(PerformanceSettings.readHudMode(this));
-        root.addView(performanceHud, new FrameLayout.LayoutParams(dp(250), -2, Gravity.TOP | Gravity.START));
+        log.write("HUD", "Modo inicial: " + PerformanceSettings.hudLabel(performanceHud.getMode()));
+        root.addView(performanceHud, new FrameLayout.LayoutParams(dp(152), -2, Gravity.TOP | Gravity.START));
         updateHudButton();
         hudToggle.setOnClickListener(v -> {
             int mode = (performanceHud.getMode() + 1) % 3;
             performanceHud.setMode(mode);
+            log.write("HUD", "Modo alterado: " + PerformanceSettings.hudLabel(mode));
             try { PerformanceSettings.saveHudMode(this, mode); }
             catch (java.io.IOException e) { log.write("HUD", "Não foi possível salvar o modo: " + e.getMessage()); }
             updateHudButton();
@@ -117,15 +120,6 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }
-    private Button button(String label, String description) {
-        Button button = new Button(this);
-        button.setText(label); button.setTextSize(18); button.setAllCaps(false);
-        button.setContentDescription(description); button.setTextColor(Color.WHITE);
-        button.setBackgroundTintList(android.content.res.ColorStateList.valueOf(0x77202128));
-        button.setMinWidth(0); button.setMinimumWidth(0); button.setPadding(0, 0, 0, 0);
-        button.setLayoutParams(new LinearLayout.LayoutParams(dp(52), dp(48)));
-        return button;
-    }
     @Override public void surfaceCreated(SurfaceHolder holder) {
         if (!loaded || started || ending) return;
         started = true;

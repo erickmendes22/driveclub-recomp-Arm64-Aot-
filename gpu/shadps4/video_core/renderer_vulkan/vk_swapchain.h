@@ -8,6 +8,7 @@
 #include "common/types.h"
 #include "video_core/renderer_vulkan/vk_common.h"
 #include "video_core/renderer_vulkan/vk_reflex.h"
+#include "video_core/renderer_vulkan/swapchain_result.h"
 
 namespace Frontend {
 class WindowSDL;
@@ -32,8 +33,8 @@ public:
     /// Acquires the next image in the swapchain.
     bool AcquireNextImage();
 
-    /// Presents the current image and move to the next one
-    bool Present();
+    /// Queue the image, reporting acceptance separately from surface maintenance.
+    SwapchainPresentResult Present();
 
     vk::SurfaceKHR GetSurface() const {
         return surface;

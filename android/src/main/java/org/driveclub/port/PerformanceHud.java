@@ -1,9 +1,6 @@
 package org.driveclub.port;
 
 import android.content.Context;
-import android.graphics.Canvas;
-import android.graphics.Paint;
-import android.graphics.Path;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
@@ -14,8 +11,8 @@ import android.view.View;
 import android.widget.LinearLayout;
 import android.widget.FrameLayout;
 import android.widget.TextView;
-import java.util.Arrays;
 import java.util.Locale;
+import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
 /** Displays successful game presentations from native code, never Android UI refreshes. */
@@ -27,11 +24,13 @@ final class PerformanceHud extends LinearLayout {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Source source;
     private final LongSupplier clock;
-    private final TextView fps, interval, details;
-    private final FrameGraph graph;
+    private final TextView readout, details;
     private PerformanceSettings settings;
     private int mode = PerformanceSettings.HUD_COMPACT;
     private boolean sampling;
+    private Consumer<String> diagnostic = message -> {};
+    private String sourceFailure;
+    private boolean reportedFrames;
     private long lastFrameCount = -1, lastAdvanceMs;
     private String spoken = "Indicador de desempenho: aguardando frames do jogo";
     private final Runnable poll = new Runnable() {
@@ -53,25 +52,22 @@ final class PerformanceHud extends LinearLayout {
         this.settings = settings;
         this.clock = clock;
         setOrientation(VERTICAL);
-        setPadding(dp(11), dp(7), dp(11), dp(7));
+        setPadding(dp(8), dp(5), dp(8), dp(5));
         GradientDrawable background = new GradientDrawable();
-        background.setColor(0xdf141820);
-        background.setCornerRadius(dp(10));
-        background.setStroke(dp(1), 0x555f6878);
+        // Same unobtrusive, single-row style as the GoW3/TLOU/Uncharted overlays.
+        background.setColor(0x800f0f0f);
+        background.setCornerRadius(dp(5));
         setBackground(background);
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
         setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_NONE);
         setFocusable(true);
         setClickable(false);
-        fps = line(23, WHITE, true);
-        fps.setFontFeatureSettings("tnum");
-        fps.setSingleLine(true);
-        fps.setAutoSizeTextTypeUniformWithConfiguration(15, 23, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
-        interval = line(12, MUTED, false);
+        readout = line(14, WHITE, false);
+        readout.setFontFeatureSettings("tnum");
+        readout.setSingleLine(true);
+        readout.setAutoSizeTextTypeUniformWithConfiguration(10, 14, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
         details = line(11, MUTED, false);
-        details.setPadding(0, dp(5), 0, 0);
-        graph = new FrameGraph(context);
-        addView(graph, new LinearLayout.LayoutParams(-1, dp(21)));
+        details.setPadding(0, dp(4), 0, 0);
         setMode(PerformanceSettings.HUD_COMPACT);
         show(Snapshot.unavailable(), clock.getAsLong());
     }
@@ -89,7 +85,10 @@ final class PerformanceHud extends LinearLayout {
 
     void setSettings(PerformanceSettings applied) {
         settings = applied;
-        graph.referenceMs = settings != null && settings.fpsLimit() > 0 ? 1000f / settings.fpsLimit() : 0;
+    }
+
+    void setDiagnosticListener(Consumer<String> listener) {
+        diagnostic = listener == null ? message -> {} : listener;
     }
 
     void setMode(int value) {
@@ -98,10 +97,9 @@ final class PerformanceHud extends LinearLayout {
         mode = value;
         setVisibility(value == PerformanceSettings.HUD_HIDDEN ? GONE : VISIBLE);
         details.setVisibility(value == PerformanceSettings.HUD_DETAILED ? VISIBLE : GONE);
-        graph.setVisibility(value == PerformanceSettings.HUD_DETAILED ? VISIBLE : GONE);
         handler.removeCallbacks(poll);
-        if (value == PerformanceSettings.HUD_HIDDEN) graph.clear();
-        else if (sampling && isAttachedToWindow()) handler.post(poll);
+        if (value != PerformanceSettings.HUD_HIDDEN && sampling && isAttachedToWindow()) handler.post(poll);
+        requestLayout();
     }
 
     int getMode() { return mode; }
@@ -113,9 +111,11 @@ final class PerformanceHud extends LinearLayout {
         int left = toolbar.getRight() + dp(8);
         int right = buttons.isEmpty() ? root.getWidth() - root.getPaddingRight() - dp(12)
                 : controls.getLeft() + buttons.left - dp(8);
-        int width = Math.max(1, Math.min(dp(250), right - left));
+        int wanted = dp(mode == PerformanceSettings.HUD_DETAILED ? 214 : 152);
+        int width = Math.max(1, Math.min(wanted, right - left));
         FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) getLayoutParams();
-        int margin = left - root.getPaddingLeft() + Math.max(0, (right - left - width) / 2);
+        // Anchor at the right edge of the available top strip, before Pause/Menu.
+        int margin = Math.max(left, right - width) - root.getPaddingLeft();
         if (params.width == width && params.leftMargin == margin && params.topMargin == dp(8)) return;
         params.width = width; params.leftMargin = margin; params.topMargin = dp(8);
         setLayoutParams(params);
@@ -134,7 +134,7 @@ final class PerformanceHud extends LinearLayout {
         sampling = false;
         handler.removeCallbacks(poll);
         lastFrameCount = -1;
-        graph.clear();
+        sourceFailure = null;
         show(Snapshot.unavailable(), clock.getAsLong());
     }
 
@@ -152,15 +152,26 @@ final class PerformanceHud extends LinearLayout {
     /** Public view behaviour for deterministic native-snapshot integration tests. */
     void refresh() {
         Snapshot snapshot;
-        try { snapshot = Snapshot.read(source.sample()); }
-        catch (RuntimeException | LinkageError unavailable) { snapshot = Snapshot.unavailable(); }
+        String failure = null;
+        try {
+            double[] values = source.sample();
+            snapshot = Snapshot.read(values);
+            if (values != null && !snapshot.valid) failure = "Resposta JNI inválida";
+        } catch (RuntimeException | LinkageError unavailable) {
+            snapshot = Snapshot.unavailable();
+            failure = unavailable.getClass().getSimpleName();
+        }
+        if (failure != null && !failure.equals(sourceFailure))
+            diagnostic.accept("Falha ao consultar FPS: " + failure);
+        else if (failure == null && sourceFailure != null)
+            diagnostic.accept("Consulta de FPS recuperada");
+        sourceFailure = failure;
         show(snapshot, clock.getAsLong());
     }
 
     private void show(Snapshot snapshot, long now) {
         boolean advanced = snapshot.valid && snapshot.frames != lastFrameCount;
         if (advanced) {
-            if (snapshot.frames < lastFrameCount) graph.clear();
             lastFrameCount = snapshot.frames;
             lastAdvanceMs = now;
         }
@@ -170,13 +181,17 @@ final class PerformanceHud extends LinearLayout {
         boolean waiting = !snapshot.valid || snapshot.frames == 0 || snapshot.ageMs < 0 || snapshot.state == 0;
         boolean stalled = !waiting && (snapshot.state == 2 || age >= STALL_MS);
         boolean measured = !waiting && !stalled && snapshot.meanMs > 0 && snapshot.fps > 0;
-        String main = stalled ? "0,0 FPS" : measured ? String.format(PT, "%.1f FPS", snapshot.fps) : "— FPS";
-        String timing = stalled ? String.format(PT, "Sem frames há %.1f s", age / 1000)
+        String main = sourceFailure != null ? "FPS indisponível"
+                : stalled ? "0,0 FPS" : measured ? String.format(PT, "%.1f FPS", snapshot.fps) : "— FPS";
+        String timing = sourceFailure != null ? "Falha na medição; consulte os logs"
+                : stalled ? String.format(PT, "Sem frames há %.1f s", age / 1000)
                 : measured ? String.format(PT, "%.1f ms entre frames", snapshot.meanMs)
                 : waiting ? "Aguardando frames do jogo" : "Medindo intervalo…";
-        fps.setText(main);
-        fps.setTextColor(stalled ? RED : WHITE);
-        interval.setText(timing);
+        String visible = sourceFailure != null ? "FPS indisponível"
+                : measured ? String.format(PT, "%.0f FPS   %.1f ms", snapshot.fps, snapshot.meanMs)
+                : stalled ? "0 FPS   — ms" : "— FPS   — ms";
+        readout.setText(visible);
+        readout.setTextColor(stalled || sourceFailure != null ? RED : WHITE);
         String frame = size(snapshot.frameWidth, snapshot.frameHeight);
         String surface = size(snapshot.outputWidth, snapshot.outputHeight);
         String limit = snapshot.cap == 30 || snapshot.cap == 60 ? snapshot.cap + " FPS"
@@ -186,13 +201,19 @@ final class PerformanceHud extends LinearLayout {
                 + "\nInterna selecionada " + (settings == null ? "—" : settings.internalLabel())
                 + "\nSaída selecionada " + (settings == null ? "—" : settings.outputLabel())
                 + "\nLimite configurado " + limit + "\nRAM (RSS) " + memory;
-        details.setText(extra);
+        // Selected settings remain in the accessible summary; the visible readout
+        // stays focused on actual game frames, surface size and resident memory.
+        details.setText((!measured ? timing + "\n" : "")
+                + "Quadro " + frame + "\nTela " + surface
+                + "\nRAM " + memory + "   ·   " + limit);
         spoken = "Desempenho do jogo. " + main + ". " + timing + ". " + extra
                 + ". RAM medida do processo; intervalo não representa tempo de CPU ou GPU.";
         setContentDescription(spoken);
-        graph.referenceMs = snapshot.cap == 30 || snapshot.cap == 60 ? 1000f / snapshot.cap : 0;
-        // The graph is a series of measured mean intervals, not an invented per-frame trace.
-        graph.add(measured && advanced ? (float) snapshot.meanMs : Float.NaN);
+        if (measured && !reportedFrames) {
+            reportedFrames = true;
+            diagnostic.accept(String.format(PT, "Recebendo frames reais: contador %d, %.1f FPS, %.1f ms, quadro %s",
+                    snapshot.frames, snapshot.fps, snapshot.meanMs, frame));
+        }
     }
 
     private static String size(int width, int height) {
@@ -236,35 +257,4 @@ final class PerformanceHud extends LinearLayout {
         }
     }
 
-    private final class FrameGraph extends View {
-        private final float[] values = new float[40];
-        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Path path = new Path();
-        private int next;
-        private float referenceMs;
-        FrameGraph(Context context) { super(context); clear(); setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO); }
-        void clear() { Arrays.fill(values, Float.NaN); next = 0; invalidate(); }
-        void add(float value) { values[next] = value; next = (next + 1) % values.length; invalidate(); }
-        @Override protected void onDraw(Canvas canvas) {
-            super.onDraw(canvas);
-            float scale = Math.max(40, referenceMs * 1.5f);
-            for (float value : values) if (Float.isFinite(value)) scale = Math.max(scale, Math.min(value, 250));
-            float height = Math.max(1, getHeight() - dp(4));
-            paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(dp(1)); paint.setColor(0x667e8999);
-            if (referenceMs > 0) {
-                float y = height - Math.min(referenceMs, scale) / scale * height + dp(2);
-                canvas.drawLine(0, y, getWidth(), y, paint);
-            }
-            path.reset(); boolean open = false;
-            for (int i = 0; i < values.length; ++i) {
-                float value = values[(next + i) % values.length];
-                if (!Float.isFinite(value)) { open = false; continue; }
-                float x = getWidth() * i / (float) (values.length - 1);
-                float y = height - Math.min(value, scale) / scale * height + dp(2);
-                if (open) path.lineTo(x, y); else path.moveTo(x, y);
-                open = true;
-            }
-            paint.setColor(0xffe8b1b8); paint.setStrokeWidth(dp(1)); canvas.drawPath(path, paint);
-        }
-    }
 }

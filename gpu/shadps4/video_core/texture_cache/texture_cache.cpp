@@ -913,9 +913,43 @@ ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure
                 return image_ids[i];
             }
         }
-        LOG_WARNING(Render_Vulkan,
-                    "Failed to find exact image match for copy addr={:#x}, size={:#x}", address,
-                    size);
+        // A reused allocation can have several incompatible cached shapes. Do
+        // not pick one arbitrarily: retain enough descriptor/state information
+        // to distinguish a padded target from a stale alias in the device log.
+        // Bound the details even when a title repeats the same miss every draw.
+        static std::atomic<u64> ambiguous_copies{};
+        const u64 miss = ambiguous_copies.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (miss <= 8) {
+            LOG_WARNING(Render_Vulkan,
+                        "Image copy alias miss #{} addr={:#x}, size={:#x}, candidates={}, "
+                        "require_valid={}, tick={} (details limited to first 8 misses)",
+                        miss, address, size, image_ids.size(), ensure_valid,
+                        scheduler.CurrentTick());
+            const size_t limit = std::min<size_t>(image_ids.size(), 8);
+            for (size_t i = 0; i < limit; ++i) {
+                const Image& image = slot_images[image_ids[i]];
+                const auto& info = image.info;
+                LOG_WARNING(Render_Vulkan,
+                            "  alias {} uid={} range=[{:#x},{:#x}) {} {}x{}x{} pitch={} "
+                            "mips={} layers={} samples={} tile={} mip0_bytes={:#x} "
+                            "cpu_dirty={} gpu_dirty={} maybe_cpu_dirty={} gpu_modified={} "
+                            "safe_to_download={} last_tick={} render_target={} depth_target={}",
+                            i, image.image_uid, info.guest_address,
+                            info.guest_address + info.guest_size, vk::to_string(info.pixel_format),
+                            info.size.width, info.size.height, info.size.depth, info.pitch,
+                            info.resources.levels, info.resources.layers, info.num_samples,
+                            static_cast<u32>(info.tile_mode), info.mips_layout[0].size,
+                            True(image.flags & ImageFlagBits::CpuDirty),
+                            True(image.flags & ImageFlagBits::GpuDirty),
+                            True(image.flags & ImageFlagBits::MaybeCpuDirty),
+                            True(image.flags & ImageFlagBits::GpuModified), image.SafeToDownload(),
+                            image.tick_accessed_last, bool(image.usage.render_target),
+                            bool(image.usage.depth_target));
+            }
+        } else if (miss == 9 || miss % 4096 == 0) {
+            LOG_WARNING(Render_Vulkan,
+                        "Image copy alias misses total={}; further candidate details suppressed", miss);
+        }
     }
     return {};
 }

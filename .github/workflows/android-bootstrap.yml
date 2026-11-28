@@ -28,6 +28,10 @@ on:
       - 'tests/test_android_offline_services.cpp'
       - 'tests/test_android_performance_options.cpp'
       - 'tests/test_gpu_performance.cpp'
+      - 'tests/test_gpu_present_results.cpp'
+      - 'tests/test_tiling_dispatch.cpp'
+      - 'tests/test_tiling_shader_bounds.py'
+      - 'tests/test_shader_atomic_minmax.cpp'
       - 'tests/test_hle_thread.cpp'
       - 'tests/test_android_prepare_options.cpp'
       - 'tests/test_gpu_mapped_ranges.cpp'
@@ -67,6 +71,13 @@ jobs:
           /tmp/test-android-io
           cc -std=c11 -O2 -ffunction-sections -fdata-sections -pthread tests/test_runtime_memory.c -Wl,--gc-sections -o /tmp/test-runtime-memory
           /tmp/test-runtime-memory
+      - name: Test texture conversion bounds and emitted shader atomic behavior
+        run: |
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror tests/test_tiling_dispatch.cpp -o /tmp/test-tiling-dispatch
+          /tmp/test-tiling-dispatch
+          python3 tests/test_tiling_shader_bounds.py
+          c++ -std=c++20 -O1 -Wall -Wextra -Werror -Igpu/third_party/sirit/include -Igpu/third_party/sirit/src -Igpu/third_party/sirit/externals/SPIRV-Headers/include tests/test_shader_atomic_minmax.cpp gpu/third_party/sirit/src/sirit.cpp gpu/third_party/sirit/src/instructions/*.cpp -o /tmp/test-shader-atomic-minmax
+          /tmp/test-shader-atomic-minmax out/atomic-shaders
       - name: Test service, content, dialog, RTC and USB contracts
         run: |
           cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -pthread -I. tests/test_runtime_services.c src/runtime.c src/runtime_services.c src/runtime_ss.c src/runtime_content.c src/runtime_rtc.c src/runtime_file.c src/runtime_cpu.c src/runtime_low_memory.c -Wl,--gc-sections -o /tmp/test-runtime-services
@@ -122,7 +133,11 @@ jobs:
       - name: Install native build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build pkg-config
+          sudo apt-get install -y ninja-build pkg-config spirv-tools libvulkan-dev
+          spirv-val --target-env vulkan1.3 out/atomic-shaders/min.spv
+          spirv-val --target-env vulkan1.3 out/atomic-shaders/max.spv
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror tests/test_gpu_present_results.cpp gpu/shim/bbport_performance.cpp -pthread -o /tmp/test-gpu-present-results
+          /tmp/test-gpu-present-results
       - uses: actions/cache@v4
         id: native-dependencies
         with:
@@ -202,6 +217,8 @@ jobs:
           "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror tests/test_android_offline_services.cpp -ldl -o out/fex-test/test-offline-services
           "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror tests/test_android_performance_options.cpp -o out/fex-test/test-performance-options
           "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror tests/test_gpu_performance.cpp gpu/shim/bbport_performance.cpp -pthread -o out/fex-test/test-gpu-performance
+          "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror tests/test_gpu_present_results.cpp gpu/shim/bbport_performance.cpp -pthread -o out/fex-test/test-gpu-present-results
+          "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror tests/test_tiling_dispatch.cpp -o out/fex-test/test-tiling-dispatch
           "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror -pthread -Igpu/shim tests/test_hle_thread.cpp -o out/fex-test/test-hle-thread
           "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Igpu/shadps4 -Iout/android-gpu/prefix/include tests/test_image_codecs.cpp gpu/bbnet/jpeg_dec.cpp gpu/bbnet/png_enc.cpp out/android-gpu/prefix/lib/libpng16.a -lz -o out/fex-test/test-image-codecs
       - uses: actions/upload-artifact@v4
@@ -301,6 +318,10 @@ jobs:
           chmod +x fex-test/test-performance-options fex-test/test-gpu-performance
           python3 android/tools/run-bionic-test.py --runtime out/android-bionic fex-test/test-performance-options | tee fex-test/performance-options-validation.txt
           python3 android/tools/run-bionic-test.py --runtime out/android-bionic fex-test/test-gpu-performance | tee fex-test/performance-metrics-validation.txt
+          chmod +x fex-test/test-gpu-present-results
+          python3 android/tools/run-bionic-test.py --runtime out/android-bionic fex-test/test-gpu-present-results | tee fex-test/presentation-validation.txt
+          chmod +x fex-test/test-tiling-dispatch
+          python3 android/tools/run-bionic-test.py --runtime out/android-bionic fex-test/test-tiling-dispatch | tee fex-test/tiling-dispatch-validation.txt
       - name: Exercise decoder self-join and concurrent player shutdown on Bionic ARM64
         run: |
           set -o pipefail

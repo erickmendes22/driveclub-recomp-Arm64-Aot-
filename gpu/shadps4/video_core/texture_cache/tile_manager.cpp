@@ -9,6 +9,7 @@
 #include "video_core/texture_cache/image_info.h"
 #include "video_core/texture_cache/image_view.h"
 #include "video_core/texture_cache/tile_manager.h"
+#include "video_core/texture_cache/tiling_dispatch.h"
 
 #include "video_core/host_shaders/tiling_macro_128_comp.h"
 #include "video_core/host_shaders/tiling_macro_16_comp.h"
@@ -234,6 +235,7 @@ std::pair<const Buffer*, u64> TileManager::DetileImage(const VideoCore::Buffer* 
     params.bank_swizzle = info.bank_swizzle;
     params.micro_tiled_mips = info.micro_tiled_mips;
     params.num_mips = info.resources.levels;
+    ASSERT_MSG(params.num_mips <= params.mips.size(), "Too many detiling mip levels");
     for (u32 mip = 0; mip < params.num_mips; ++mip) {
         auto& mip_info = params.mips[mip];
         mip_info = info.mips_layout[mip];
@@ -243,13 +245,20 @@ std::pair<const Buffer*, u64> TileManager::DetileImage(const VideoCore::Buffer* 
         }
     }
 
+    const auto dispatch = TilingDispatch::Plan(
+        std::span<const ImageInfo::MipInfo>{params.mips.data(), params.num_mips},
+        info.num_bits, info.guest_size);
+    ASSERT_MSG(dispatch && in_offset <= in_buffer->size_bytes &&
+                   dispatch->bytes <= in_buffer->size_bytes - in_offset,
+               "Invalid detiling mip range");
+
     const vk::DescriptorBufferInfo params_buffer_info{
         .buffer = stream_buffer.Handle(),
         .offset = stream_buffer.Copy(&params, sizeof(params), instance.UniformMinAlignment()),
         .range = sizeof(params),
     };
 
-    const auto staging = runtime.GetStagingPool().Request(info.guest_size, MemoryType::DeviceLocal);
+    const auto staging = runtime.GetStagingPool().Request(dispatch->bytes, MemoryType::DeviceLocal);
 
     scheduler.EndRendering();
     runtime.FlushBarriers();
@@ -257,19 +266,26 @@ std::pair<const Buffer*, u64> TileManager::DetileImage(const VideoCore::Buffer* 
     const vk::DescriptorBufferInfo tiled_buffer_info{
         .buffer = in_buffer->Handle(),
         .offset = in_offset,
-        .range = info.guest_size,
+        .range = dispatch->bytes,
     };
     const vk::DescriptorBufferInfo linear_buffer_info{
         .buffer = staging.buffer->Handle(),
         .offset = staging.offset,
-        .range = info.guest_size,
+        .range = dispatch->bytes,
     };
-    const auto dim_x = static_cast<u32>((info.guest_size / (info.num_bits / 8)) / 64);
     // bbport: recorded with copies of the descriptor infos (threaded recording).
     RecordTilingDispatch(GetTilingPipeline(info, false), tiled_buffer_info, linear_buffer_info,
-                         params_buffer_info, dim_x);
+                         params_buffer_info, dispatch->groups);
 
-    runtime.AccessBuffer(staging.buffer, staging.offset, info.guest_size,
+    // Keep reads in the tracker as well: the guest can overwrite a tiled source
+    // through a later transfer/clear while this dispatch is still consuming it.
+    runtime.AccessBuffer(in_buffer, in_offset, dispatch->bytes,
+                         vk::PipelineStageFlagBits2::eComputeShader,
+                         vk::AccessFlagBits2::eShaderRead);
+    runtime.AccessBuffer(&stream_buffer, params_buffer_info.offset, params_buffer_info.range,
+                         vk::PipelineStageFlagBits2::eComputeShader,
+                         vk::AccessFlagBits2::eUniformRead);
+    runtime.AccessBuffer(staging.buffer, staging.offset, dispatch->bytes,
                          vk::PipelineStageFlagBits2::eComputeShader,
                          vk::AccessFlagBits2::eShaderWrite);
 
@@ -279,6 +295,9 @@ std::pair<const Buffer*, u64> TileManager::DetileImage(const VideoCore::Buffer* 
 void TileManager::TileImage(Image& in_image, std::span<vk::BufferImageCopy> buffer_copies,
                             const VideoCore::Buffer* out_buffer, u64 out_offset) {
     const auto& info = in_image.info;
+    if (buffer_copies.empty()) {
+        return;
+    }
     if (!info.props.is_tiled) {
         for (auto& copy : buffer_copies) {
             copy.bufferOffset += out_offset;
@@ -291,7 +310,10 @@ void TileManager::TileImage(Image& in_image, std::span<vk::BufferImageCopy> buff
     params.bank_swizzle = info.bank_swizzle;
     params.micro_tiled_mips = info.micro_tiled_mips;
     params.num_mips = static_cast<u32>(buffer_copies.size());
+    ASSERT_MSG(params.num_mips <= params.mips.size(), "Too many tiling mip levels");
     for (u32 mip = 0; mip < params.num_mips; ++mip) {
+        ASSERT_MSG(buffer_copies[mip].imageSubresource.mipLevel == mip,
+                   "Tiling requires a contiguous mip prefix");
         auto& mip_info = params.mips[mip];
         mip_info = info.mips_layout[mip];
         if (info.props.is_block) {
@@ -300,13 +322,20 @@ void TileManager::TileImage(Image& in_image, std::span<vk::BufferImageCopy> buff
         }
     }
 
+    const auto dispatch = TilingDispatch::Plan(
+        std::span<const ImageInfo::MipInfo>{params.mips.data(), params.num_mips},
+        info.num_bits, info.guest_size);
+    ASSERT_MSG(dispatch && out_offset <= out_buffer->size_bytes &&
+                   dispatch->bytes <= out_buffer->size_bytes - out_offset,
+               "Invalid tiling mip range");
+
     const vk::DescriptorBufferInfo params_buffer_info{
         .buffer = stream_buffer.Handle(),
         .offset = stream_buffer.Copy(&params, sizeof(params), instance.UniformMinAlignment()),
         .range = sizeof(params),
     };
 
-    const auto staging = runtime.GetStagingPool().Request(info.guest_size, MemoryType::DeviceLocal);
+    const auto staging = runtime.GetStagingPool().Request(dispatch->bytes, MemoryType::DeviceLocal);
     for (auto& copy : buffer_copies) {
         copy.bufferOffset += staging.offset;
     }
@@ -317,19 +346,24 @@ void TileManager::TileImage(Image& in_image, std::span<vk::BufferImageCopy> buff
     const vk::DescriptorBufferInfo tiled_buffer_info{
         .buffer = out_buffer->Handle(),
         .offset = out_offset,
-        .range = info.guest_size,
+        .range = dispatch->bytes,
     };
     const vk::DescriptorBufferInfo linear_buffer_info{
         .buffer = staging.buffer->Handle(),
         .offset = staging.offset,
-        .range = info.guest_size,
+        .range = dispatch->bytes,
     };
-    const auto dim_x = static_cast<u32>((info.guest_size / (info.num_bits / 8)) / 64);
     // bbport: recorded with copies of the descriptor infos (threaded recording).
     RecordTilingDispatch(GetTilingPipeline(info, true), tiled_buffer_info, linear_buffer_info,
-                         params_buffer_info, dim_x);
+                         params_buffer_info, dispatch->groups);
 
-    runtime.AccessBuffer(out_buffer, out_offset, info.guest_size,
+    runtime.AccessBuffer(staging.buffer, staging.offset, dispatch->bytes,
+                         vk::PipelineStageFlagBits2::eComputeShader,
+                         vk::AccessFlagBits2::eShaderRead);
+    runtime.AccessBuffer(&stream_buffer, params_buffer_info.offset, params_buffer_info.range,
+                         vk::PipelineStageFlagBits2::eComputeShader,
+                         vk::AccessFlagBits2::eUniformRead);
+    runtime.AccessBuffer(out_buffer, out_offset, dispatch->bytes,
                          vk::PipelineStageFlagBits2::eComputeShader,
                          vk::AccessFlagBits2::eShaderWrite);
 }

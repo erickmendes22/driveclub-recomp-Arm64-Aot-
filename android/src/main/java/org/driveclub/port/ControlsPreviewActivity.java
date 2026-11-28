@@ -1,8 +1,6 @@
 package org.driveclub.port;
 
 import android.app.Activity;
-import android.content.res.ColorStateList;
-import android.graphics.Color;
 import android.os.Bundle;
 import android.view.Gravity;
 import android.view.WindowInsets;
@@ -49,13 +47,13 @@ public final class ControlsPreviewActivity extends Activity {
         values.setTypeface(android.graphics.Typeface.MONOSPACE);
         readout.addView(values);
         if (performancePreview) values.setVisibility(android.view.View.GONE);
-        TextView instructions = text("Arraste o analógico para virar. Segure R2/L2 e deslize para baixo para dosar.\n"
-                + "MENU mostra os botões usados para navegar no jogo.", 12, 0xffbfc7d4);
+        TextView instructions = text("Deslize o volante para virar. Segure os pedais; deslize para baixo para dosar.\n"
+                + "Menu abre os botões do controle.", 12, 0xffbfc7d4);
         instructions.setPadding(dp(8), dp(9), dp(8), 0);
         readout.addView(instructions);
         if (performancePreview) instructions.setVisibility(android.view.View.GONE);
         FrameLayout.LayoutParams readoutParams = new FrameLayout.LayoutParams(-1, -2, Gravity.TOP);
-        readoutParams.topMargin = dp(performancePreview ? 190 : 65);
+        readoutParams.topMargin = dp(performancePreview ? 118 : 65);
         root.addView(readout, readoutParams);
 
         controls = new RacingControls(this);
@@ -64,26 +62,20 @@ public final class ControlsPreviewActivity extends Activity {
                 input.lx * 100, input.r2 * 100, input.l2 * 100, pressed(input.buttons))));
         root.addView(controls, new FrameLayout.LayoutParams(-1, -1));
 
-        Button back = new Button(this);
-        back.setText("Voltar"); back.setAllCaps(false); back.setTextColor(Color.WHITE);
-        back.setContentDescription("Voltar à garagem");
-        back.setBackgroundTintList(ColorStateList.valueOf(0x88232c38));
+        Button back = new OverlayButton(this, "‹", "Voltar à garagem");
         back.setOnClickListener(v -> finish());
         LinearLayout toolbar = new LinearLayout(this);
-        toolbar.addView(back, new LinearLayout.LayoutParams(dp(84), dp(48)));
+        toolbar.addView(back);
         FrameLayout.LayoutParams backParams = new FrameLayout.LayoutParams(-2, dp(48), Gravity.TOP | Gravity.START);
         backParams.setMargins(dp(12), dp(8), 0, 0);
         root.addView(toolbar, backParams);
         if (performancePreview) {
-            hudToggle = new Button(this);
-            hudToggle.setText("HUD"); hudToggle.setAllCaps(false); hudToggle.setTextColor(Color.WHITE);
-            hudToggle.setPadding(0, 0, 0, 0); hudToggle.setMinWidth(0); hudToggle.setMinimumWidth(0);
-            hudToggle.setBackgroundTintList(ColorStateList.valueOf(0x88232c38));
-            toolbar.addView(hudToggle, new LinearLayout.LayoutParams(dp(52), dp(48)));
+            hudToggle = new OverlayButton(this, "HUD", "Alterar indicador de desempenho");
+            toolbar.addView(hudToggle);
             performanceHud = new PerformanceHud(this, () -> performanceSource.sample(), PerformanceSettings.read(this));
             // A preview always opens visibly; it never rewrites the preference used in a game.
             performanceHud.setMode(PerformanceSettings.HUD_COMPACT);
-            root.addView(performanceHud, new FrameLayout.LayoutParams(dp(250), -2, Gravity.TOP | Gravity.START));
+            root.addView(performanceHud, new FrameLayout.LayoutParams(dp(152), -2, Gravity.TOP | Gravity.START));
             updateHudButton();
             hudToggle.setOnClickListener(v -> {
                 performanceHud.setMode((performanceHud.getMode() + 1) % 3);

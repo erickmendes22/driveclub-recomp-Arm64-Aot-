@@ -26,7 +26,8 @@ static u32 ShaderBinaryVersion() {
         const char* motion_log = std::getenv("BB_MOTION_SELECT_LOG");
         // 82: four-phase convex repeat sampling without the coarsest-mip mean/gain.
         // 83: vehicle motion vectors for DLSS (the motion shaders changed).
-        return (83u << 16) +
+        // 84: floating-point atomic fallback branches before modifying memory.
+        return (84u << 16) +
                (BbSettings::Get().startup_texture_repetition ? 1024u : 0u) +
                (nan && std::atoi(nan) != 0 ? 1u : 0u) +
                (undef && std::atoi(undef) != 0 ? 2u : 0u) +

@@ -153,7 +153,14 @@ public final class RacingControlsTest extends InstrumentationTestCase {
         RacingControls.State state = output.get();
         assertTrue("Steering must be fractional, not a digital D-pad", state.lx > .2f && state.lx < .85f);
         assertTrue(state.leftActive);
+        assertEquals("The racing wheel must not send an unintended vertical axis", 0f, state.ly, 0f);
         assertEquals(1f, state.r2, .001f);
+
+        float heldTurn = state.lx;
+        wheel.y -= steering.height() * .3f;
+        send(MotionEvent.ACTION_MOVE, wheel, throttle);
+        assertEquals("Vertical thumb drift must not weaken a held turn", heldTurn, output.get().lx, .001f);
+        assertEquals(0f, output.get().ly, 0f);
 
         send(pointerDown(2), wheel, throttle, braking);
         state = output.get();
@@ -185,6 +192,18 @@ public final class RacingControlsTest extends InstrumentationTestCase {
         send(pointerUp(0), braking, wheel);
         assertTrue(output.get().leftActive);
         assertEquals(0f, output.get().l2, .001f);
+        send(MotionEvent.ACTION_UP, wheel);
+        neutral();
+
+        // A thumb need not land on one exact pixel to start driving straight.
+        wheel = finger(31, steering);
+        wheel.x += steering.width() * .22f;
+        send(MotionEvent.ACTION_DOWN, wheel);
+        assertTrue(output.get().leftActive);
+        assertEquals("Landing away from the wheel centre must start neutral", 0f, output.get().lx, 0f);
+        wheel.x += steering.width();
+        send(MotionEvent.ACTION_MOVE, wheel);
+        assertEquals("A held wheel may move outside its hit target", 1f, output.get().lx, .001f);
         send(MotionEvent.ACTION_UP, wheel);
         neutral();
         phase("test: complete");
@@ -235,6 +254,15 @@ public final class RacingControlsTest extends InstrumentationTestCase {
         send(MotionEvent.ACTION_UP, cross);
         neutral();
 
+        Rect menuStick = bounds("Direção analógica");
+        Finger menuAxis = finger(29, menuStick);
+        send(MotionEvent.ACTION_DOWN, menuAxis);
+        menuAxis.y -= menuStick.height() * .2f;
+        send(MotionEvent.ACTION_MOVE, menuAxis);
+        assertTrue("The menu stick must retain vertical navigation", output.get().ly < -.2f);
+        send(MotionEvent.ACTION_UP, menuAxis);
+        neutral();
+
         Finger up = finger(10, bounds("Direcional para cima"));
         send(MotionEvent.ACTION_DOWN, up);
         assertEquals(0x10, output.get().buttons);
@@ -249,6 +277,27 @@ public final class RacingControlsTest extends InstrumentationTestCase {
         clickButton("Freio de mão (Círculo)", 0x2000);
         clickButton("Trocar câmera (R1)", 0x800);
         clickButton("Pausar (Options)", 0x8);
+
+        // The compact eye target is a captured drag gesture, not a second
+        // always-visible stick, and must remain independent of the accelerator.
+        Rect lookBounds = bounds("Olhar ao redor");
+        Finger look = finger(21, lookBounds);
+        send(MotionEvent.ACTION_DOWN, gas);
+        send(pointerDown(1), gas, look);
+        assertTrue(output.get().rightActive);
+        assertEquals(0f, output.get().rx, 0f);
+        look.x += lookBounds.width() * .35f;
+        look.y -= lookBounds.height() * .2f;
+        send(MotionEvent.ACTION_MOVE, gas, look);
+        assertTrue(output.get().rx > .2f);
+        assertTrue(output.get().ry < -.1f);
+        assertEquals(1f, output.get().r2, .001f);
+        send(pointerUp(1), gas, look);
+        assertFalse(output.get().rightActive);
+        assertEquals(0f, output.get().rx, 0f);
+        assertEquals(1f, output.get().r2, .001f);
+        send(MotionEvent.ACTION_UP, gas);
+        neutral();
         phase("test: complete");
     }
 

@@ -3,6 +3,7 @@ package org.driveclub.port;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Typeface;
@@ -17,7 +18,7 @@ import android.view.accessibility.AccessibilityNodeProvider;
 import java.util.ArrayList;
 import java.util.List;
 
-/** Touchscreen PS4 pad. Pointer IDs own controls until release, independently of event indices. */
+/** Racing touch controls; the full pad is available separately for the game's menus. */
 public final class RacingControls extends View {
     public interface Listener { void onInput(State state); }
     public static final class State {
@@ -47,11 +48,14 @@ public final class RacingControls extends View {
     }
     private static final class Touch {
         final Control control;
-        final float downY;
+        final float downX, downY;
         float x, y, pedal=1;
-        Touch(Control control, float x, float y) { this.control=control; this.x=x; this.y=y; downY=y; }
+        Touch(Control control, float x, float y) {
+            this.control=control; this.x=x; this.y=y; downX=x; downY=y;
+        }
     }
     private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Path path=new Path();
     private final ArrayList<Control> controls=new ArrayList<>();
     private final SparseArray<Touch> touches=new SparseArray<>();
     private final AccessibilityManager accessibility;
@@ -107,24 +111,29 @@ public final class RacingControls extends View {
     private void rebuild() {
         controls.clear(); accessibilityFocus=hover=View.NO_ID;
         float w=getWidth(),h=getHeight(); if (w<=0 || h<=0) return;
-        unit=Math.min(getResources().getDisplayMetrics().density*1.2f,Math.min(w/740f,h/340f));
-        float u=unit,m=16*u;
-        add(MODE,0,menu?"CORRIDA":"MENU",menu?"Voltar à direção":"Botões do controle",
-                menu?"Mostrar controles de corrida":"Mostrar botões de menu",w-m-100*u,m,100*u,42*u,false);
-        add(PAUSE,0x8,"Ⅱ","Pausar","Pausar (Options)",w-m-192*u,m,82*u,42*u,false);
-        add(LEFT,0,"",menu?"ANALÓGICO":"DIREÇÃO","Direção analógica; arraste para virar",
-                m+10*u,h-m-154*u,136*u,136*u,true);
+        unit=Math.min(getResources().getDisplayMetrics().density,Math.min(w/640f,h/300f));
+        float u=unit,m=10*u;
+        // The hit targets are deliberately larger than the visible icons. A light
+        // control on an edge must still be easy to find with a thumb while driving.
+        add(MODE,0,"",menu?"CORRIDA":"MENU",
+                menu?"Mostrar controles de corrida":"Mostrar botões de menu",w-m-48*u,m,48*u,48*u,false);
+        add(PAUSE,0x8,"","PAUSA","Pausar (Options)",w-m-104*u,m,48*u,48*u,false);
+        add(LEFT,0,"",menu?"ANALÓGICO":"DIREÇÃO","Direção analógica; deslize o volante para virar",
+                m,h-m-(menu?104:170)*u,104*u,104*u,true);
         if (!menu) {
-            add(GAS,0x200,"R2","ACELERAR","Acelerar (R2); segure e deslize para baixo para dosar",
-                    w-m-76*u,h-m-112*u,76*u,112*u,false);
-            add(BRAKE,0x100,"L2","FREAR","Frear (L2); segure e deslize para baixo para dosar",
-                    w-m-164*u,h-m-112*u,76*u,112*u,false);
-            add(HANDBRAKE,0x2000,"○","FREIO DE MÃO","Freio de mão (Círculo)",
-                    w-m-174*u,h-m-176*u,92*u,52*u,false);
-            add(CAMERA,0x800,"R1","CÂMERA","Trocar câmera (R1)",
-                    w-m-72*u,h-m-176*u,72*u,52*u,false);
-            add(RIGHT,0,"","OLHAR","Olhar ao redor; analógico direito",
-                    w-m-282*u,h-m-103*u,82*u,82*u,true);
+            // Reserve the bottom of the game image for its speedometer. Only the
+            // pedal itself is painted; there is no large panel behind these targets.
+            add(GAS,0x200,"","ACELERAR","Acelerar (R2); segure e deslize para baixo para dosar",
+                    w-m-52*u,h-m-156*u,52*u,100*u,false);
+            add(BRAKE,0x100,"","FREIO","Frear (L2); segure e deslize para baixo para dosar",
+                    w-m-116*u,h-m-132*u,56*u,76*u,false);
+            float row=h-m-212*u;
+            add(HANDBRAKE,0x2000,"","MÃO","Freio de mão (Círculo)",
+                    w-m-160*u,row,48*u,48*u,false);
+            add(CAMERA,0x800,"","CÂMERA","Trocar câmera (R1)",
+                    w-m-104*u,row,48*u,48*u,false);
+            add(RIGHT,0,"","OLHAR","Olhar ao redor; segure e arraste",
+                    w-m-48*u,row,48*u,48*u,false);
         } else {
             float x=m+198*u,y=h-m-112*u,s=42*u,g=4*u;
             add(UP,0x10,"↑","","Direcional para cima",x,y-s-g,s,s,false);
@@ -181,9 +190,22 @@ public final class RacingControls extends View {
     }
     @Override public boolean performClick() { super.performClick(); return true; }
     private static float clamp(float v,float lo,float hi) { return Math.max(lo,Math.min(hi,v)); }
+    private static float steeringTravel(Control control) { return control.bounds.width()*.38f; }
+    private float[] steering(Touch touch) {
+        // Start straight wherever the thumb lands. Steering is one horizontal
+        // axis, so moving the thumb up/down never weakens a held turn.
+        float x=clamp((touch.x-touch.downX)/steeringTravel(touch.control),-1,1);
+        float amount=Math.max(0,(Math.abs(x)-.04f)/.96f);
+        return new float[]{Math.copySign((float)Math.pow(amount,1.25),x),0};
+    }
     private float[] stick(Touch t) {
-        float travel=t.control.bounds.width()*.32f;
-        float x=(t.x-t.control.bounds.centerX())/travel,y=(t.y-t.control.bounds.centerY())/travel;
+        // Looking uses a small drag target instead of a permanently drawn second
+        // joystick. Menus retain a conventional, absolute two-axis left stick.
+        boolean look=t.control.id==RIGHT;
+        float travel=look?34*unit:t.control.bounds.width()*.32f;
+        float cx=look?t.downX:t.control.bounds.centerX();
+        float cy=look?t.downY:t.control.bounds.centerY();
+        float x=(t.x-cx)/travel,y=(t.y-cy)/travel;
         float length=(float)Math.hypot(x,y);
         if(length<.08f) return new float[]{0,0};
         float amount=(Math.min(length,1)-.08f)/.92f;
@@ -194,7 +216,7 @@ public final class RacingControls extends View {
         for(int i=0;i<touches.size();++i) {
             Touch t=touches.valueAt(i); int id=t.control.id;
             if(id==LEFT || id==RIGHT) {
-                float[] a=stick(t);
+                float[] a=id==LEFT && !menu?steering(t):stick(t);
                 if(id==LEFT) { lx=a[0];ly=a[1];left=true; } else { rx=a[0];ry=a[1];right=true; }
             } else if(id==GAS) { r2=Math.max(r2,t.pedal); if(t.pedal>.12f) buttons|=t.control.mask; }
             else if(id==BRAKE) { l2=Math.max(l2,t.pedal); if(t.pedal>.12f) buttons|=t.control.mask; }
@@ -208,24 +230,122 @@ public final class RacingControls extends View {
         super.onDraw(canvas);
         for(Control c:controls) {
             boolean active=occupied(c.id);
-            if(c.id==LEFT || c.id==RIGHT) { drawStick(canvas,c,active);continue; }
+            if(c.id==LEFT) {
+                if(menu) drawStick(canvas,c,active); else drawWheel(canvas,c,active);
+                drawFocus(canvas,c);continue;
+            }
+            if(c.id==GAS || c.id==BRAKE) {
+                drawPedal(canvas,c,active);drawFocus(canvas,c);continue;
+            }
+            if(c.id==PAUSE || c.id==MODE || (!menu && (c.id==HANDBRAKE || c.id==CAMERA || c.id==RIGHT))) {
+                drawSmallControl(canvas,c,active);drawFocus(canvas,c);continue;
+            }
             paint.setStyle(Paint.Style.FILL); paint.setColor(active?0xbbba2532:0x8c171c25);
             if(c.round) canvas.drawOval(c.bounds,paint); else canvas.drawRoundRect(c.bounds,12*unit,12*unit,paint);
-            if(c.id==GAS || c.id==BRAKE) {
-                float value=c.id==GAS?state.r2:state.l2;
-                canvas.save();canvas.clipRect(c.bounds);
-                paint.setColor(0x88ef3340);
-                canvas.drawRect(c.bounds.left,c.bounds.bottom-value*c.bounds.height(),c.bounds.right,c.bounds.bottom,paint);
-                canvas.restore();
-            }
             paint.setStyle(Paint.Style.STROKE);paint.setStrokeWidth((active?2:1)*unit);
             paint.setColor(active?RED:0x99ffffff);
             if(c.round) canvas.drawOval(c.bounds,paint);else canvas.drawRoundRect(c.bounds,12*unit,12*unit,paint);
             float textY=c.bounds.centerY()+(c.label.isEmpty()?7:-1)*unit;
             label(canvas,c.glyph,c.bounds.centerX(),textY,c.id==MODE?13:22,WHITE,true);
             if(!c.label.isEmpty()) label(canvas,c.label,c.bounds.centerX(),textY+17*unit,c.id==MODE?9:9.5f,MUTED,true);
-            if(c.id==accessibilityFocus) { paint.setColor(WHITE);canvas.drawRect(c.bounds,paint); }
+            drawFocus(canvas,c);
         }
+    }
+    private void drawFocus(Canvas canvas,Control control) {
+        if(control.id!=accessibilityFocus) return;
+        paint.setStyle(Paint.Style.STROKE);paint.setStrokeWidth(2*unit);paint.setColor(WHITE);
+        canvas.drawRoundRect(control.bounds,6*unit,6*unit,paint);
+    }
+    private void drawWheel(Canvas canvas,Control control,boolean active) {
+        float u=unit,cx=control.bounds.centerX(),cy=control.bounds.centerY()-5*u,r=35*u;
+        paint.setStyle(Paint.Style.FILL);paint.setColor(active?0x6820242d:0x30101720);
+        canvas.drawCircle(cx,cy,r,paint);
+        canvas.save();canvas.rotate(state.lx*110,cx,cy);
+        paint.setStyle(Paint.Style.STROKE);paint.setStrokeCap(Paint.Cap.ROUND);
+        paint.setStrokeWidth(4*u);paint.setColor(active?0xeef4f6fa:0xaaf4f6fa);
+        canvas.drawCircle(cx,cy,r,paint);
+        // Three spokes and a red centre marker make the control read as a wheel.
+        canvas.drawLine(cx-r+3*u,cy-2*u,cx-10*u,cy+3*u,paint);
+        canvas.drawLine(cx+r-3*u,cy-2*u,cx+10*u,cy+3*u,paint);
+        canvas.drawLine(cx,cy+r-3*u,cx,cy+10*u,paint);
+        paint.setStyle(Paint.Style.FILL);paint.setColor(active?0xd32c3541:0x9c202732);
+        canvas.drawCircle(cx,cy,12*u,paint);
+        paint.setStyle(Paint.Style.STROKE);paint.setStrokeWidth(u);paint.setColor(0x99ffffff);
+        canvas.drawCircle(cx,cy,12*u,paint);
+        paint.setStrokeWidth(4*u);paint.setColor(RED);
+        canvas.drawLine(cx,cy-r-1*u,cx,cy-r+5*u,paint);
+        paint.setStrokeCap(Paint.Cap.BUTT);canvas.restore();
+        label(canvas,"DIREÇÃO",cx,control.bounds.bottom-3*u,7.5f,active?WHITE:MUTED,true);
+    }
+    private void drawPedal(Canvas canvas,Control control,boolean active) {
+        float u=unit,cx=control.bounds.centerX();
+        boolean gas=control.id==GAS;
+        float width=(gas?26:40)*u,height=(gas?70:42)*u;
+        float bottom=control.bounds.bottom-19*u;
+        RectF body=new RectF(cx-width/2,bottom-height,cx+width/2,bottom);
+        paint.setStyle(Paint.Style.FILL);paint.setColor(active?0x9e19212b:0x69101720);
+        canvas.drawRoundRect(body,5*u,5*u,paint);
+        float amount=gas?state.r2:state.l2;
+        if(amount>0) {
+            canvas.save();canvas.clipRect(body.left,body.bottom-amount*body.height(),body.right,body.bottom);
+            paint.setColor(gas?0xabef3340:0xb4b92b36);
+            canvas.drawRoundRect(body,5*u,5*u,paint);canvas.restore();
+        }
+        paint.setStyle(Paint.Style.STROKE);paint.setStrokeWidth((active?1.5f:1)*u);
+        paint.setColor(active?WHITE:0xaaf4f6fa);canvas.drawRoundRect(body,5*u,5*u,paint);
+        paint.setStrokeWidth(2*u);paint.setStrokeCap(Paint.Cap.ROUND);paint.setColor(active?0xd9ffffff:0x88ffffff);
+        if(gas) {
+            for(int row=1;row<=6;row++) {
+                float y=body.top+row*height/7;
+                canvas.drawLine(body.left+6*u,y,body.right-6*u,y,paint);
+            }
+        } else {
+            for(int column=1;column<=4;column++) {
+                float x=body.left+column*width/5;
+                canvas.drawLine(x,body.top+7*u,x,body.bottom-7*u,paint);
+            }
+        }
+        paint.setStrokeCap(Paint.Cap.BUTT);
+        label(canvas,control.label,cx,control.bounds.bottom-5*u,7.5f,active?WHITE:MUTED,true);
+    }
+    private void drawSmallControl(Canvas canvas,Control control,boolean active) {
+        float u=unit,cx=control.bounds.centerX(),cy=control.bounds.top+18*u;
+        paint.setStyle(Paint.Style.FILL);paint.setColor(active?0xae972431:0x55101720);
+        canvas.drawCircle(cx,cy,16*u,paint);
+        paint.setStyle(Paint.Style.STROKE);paint.setStrokeWidth(u);paint.setColor(active?RED:0x55ffffff);
+        canvas.drawCircle(cx,cy,16*u,paint);
+        paint.setColor(active?WHITE:0xdde9eef5);paint.setStrokeWidth(1.6f*u);paint.setStrokeCap(Paint.Cap.ROUND);
+        if(control.id==PAUSE) {
+            paint.setStrokeWidth(3*u);
+            canvas.drawLine(cx-4*u,cy-6*u,cx-4*u,cy+6*u,paint);
+            canvas.drawLine(cx+4*u,cy-6*u,cx+4*u,cy+6*u,paint);
+        } else if(control.id==MODE) {
+            if(menu) {
+                canvas.drawCircle(cx,cy,8*u,paint);
+                canvas.drawLine(cx-7*u,cy,cx+7*u,cy,paint);
+                canvas.drawLine(cx,cy,cx,cy+7*u,paint);
+            } else {
+                for(int row=-1;row<=1;row++)
+                    canvas.drawLine(cx-7*u,cy+row*5*u,cx+7*u,cy+row*5*u,paint);
+            }
+        } else if(control.id==CAMERA) {
+            canvas.drawRoundRect(new RectF(cx-9*u,cy-6*u,cx+9*u,cy+7*u),2*u,2*u,paint);
+            canvas.drawLine(cx-4*u,cy-9*u,cx+4*u,cy-9*u,paint);
+            canvas.drawCircle(cx,cy,3.5f*u,paint);
+        } else if(control.id==HANDBRAKE) {
+            canvas.drawArc(new RectF(cx-10*u,cy-9*u,cx+10*u,cy+9*u),-65,130,false,paint);
+            canvas.drawArc(new RectF(cx-10*u,cy-9*u,cx+10*u,cy+9*u),115,130,false,paint);
+            canvas.drawCircle(cx,cy,6.5f*u,paint);
+            canvas.drawLine(cx,cy-3*u,cx,cy+u,paint);
+            paint.setStyle(Paint.Style.FILL);canvas.drawCircle(cx,cy+3.5f*u,u,paint);
+        } else if(control.id==RIGHT) {
+            path.reset();path.moveTo(cx-10*u,cy);path.quadTo(cx,cy-12*u,cx+10*u,cy);
+            path.quadTo(cx,cy+12*u,cx-10*u,cy);path.close();canvas.drawPath(path,paint);
+            paint.setStyle(Paint.Style.FILL);
+            canvas.drawCircle(cx+state.rx*3*u,cy+state.ry*3*u,3*u,paint);
+        }
+        paint.setStrokeCap(Paint.Cap.BUTT);
+        label(canvas,control.label,cx,control.bounds.bottom-3*u,7.5f,active?WHITE:MUTED,true);
     }
     private void drawStick(Canvas canvas,Control c,boolean active) {
         float cx=c.bounds.centerX(),cy=c.bounds.centerY(),radius=c.bounds.width()/2;
@@ -307,10 +427,19 @@ public final class RacingControls extends View {
             if(action==AccessibilityNodeInfo.ACTION_CLICK || action==AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS.getId()) {
                 if(id==MODE) { setMenuControlsVisible(!menu);return true; }
                 float x=c.bounds.centerX(),y=c.bounds.centerY();
-                if(args!=null && (id==LEFT || id==RIGHT))
-                    x+=clamp(args.getFloat(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE),-1,1)*c.bounds.width()*.32f;
                 int pointer=-1000-id,epoch=generation;
-                touches.put(pointer,new Touch(c,x,y));publish();event(id,AccessibilityEvent.TYPE_VIEW_CLICKED);
+                Touch touch=new Touch(c,x,y);
+                if(args!=null && (id==LEFT || id==RIGHT)) {
+                    float value=clamp(args.getFloat(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE),-1,1);
+                    if(id==LEFT && !menu) {
+                        float offset=value==0?0:.04f+.96f*(float)Math.pow(Math.abs(value),1/1.25);
+                        touch.x+=Math.copySign(offset,value)*steeringTravel(c);
+                    } else {
+                        float travel=id==RIGHT?34*unit:c.bounds.width()*.32f;
+                        touch.x+=Math.copySign(value==0?0:.08f+.92f*Math.abs(value),value)*travel;
+                    }
+                }
+                touches.put(pointer,touch);publish();event(id,AccessibilityEvent.TYPE_VIEW_CLICKED);
                 postDelayed(()->{ if(generation==epoch) { touches.remove(pointer);publish(); } },150);
                 return true;
             }
