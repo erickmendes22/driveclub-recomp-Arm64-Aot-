@@ -469,9 +469,35 @@ not CPU/GPU execution timings, nor a guess at the scene resolution. The panel
 passes touches through to the controls. Its mode is persisted with an atomic file
 so the launcher and isolated runtime process see the same choice.
 
-Build, instrumentation and device validation are separate gates. A successful
-package or synthetic thread test does not prove that a full race is playable;
-that remains to be observed with the complete content on the Android device.
+The delivered 0.9 APK was built from commit
+`593f6ea12d3f32e5428226a84c691fa1499bda2f` (the application changes are in
+`7cbce5dc6cb28a0c4b6abee9c9db7384755b4a84`; the follow-up synchronizes the
+instrumentation test with Android's posted dialog callbacks).
+
+| Final gate | Result |
+| --- | --- |
+| [ARM64 build and APK audit](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/actions/runs/46150966642/job/140997303050) | Passed, including 48 synthetic patch profiles, HLE thread lifecycle, presentation metrics, intro pacing and existing regressions. |
+| [Actual ARM64 Bionic execution](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/actions/runs/46150966642/job/140999253314) | Passed: 101 native HLE workers, frame metrics/stalls, profile parsing, packaged FEX, JPEG/PNG and offline service contracts. Public bindings: 2,072/2,072 resolved, zero registration failures. |
+| [Android 15 interface and smoke](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/actions/runs/46150966642/job/140997303301) | **OK (14 tests)**; FPS/resolution editor, three HUD modes, controls, folder/PKG pickers, persistent logs and successful export. |
+| [Linux/AppImage](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/actions/runs/46150970972/job/140997366461) | Native compilation, font regression and packaged smoke passed. |
+
+The compact/detailed HUD and settings screenshots from the final emulator run
+were inspected: text and controls were legible, with no clipping or overlap.
+Those preview screens wait for real game frames; they are not gameplay or a
+benchmark. A separate synthetic-sample screenshot was obscured by an emulator
+Pixel Launcher dialog and is not used as visual delivery evidence.
+
+The signed **Driveclub-Android-0.9-Turnip-FEX-arm64.apk** is **17,300,016 bytes**,
+SHA-256 `65d4080fe95acec02a2668e24474afbd6397669b7f443e62ac13f15c7fe3353b`.
+Its certificate matches the delivered 0.8 APK, its package is `org.driveclub.port`,
+and its versionCode is **9**. All **28** non-signature ZIP entries match the tested
+CI APK. The full audit passed again after signing, including the new telemetry
+JNI export and the exact bundled Turnip Gen8 V39-patched driver.
+
+Build, instrumentation and device validation are separate gates. These results
+do not prove that a full race is playable. The 0.8 game entry is confirmed by the
+user; the 0.9 transition into a race remains to be observed with the complete
+content on the Android device.
 
 #### Android 0.8 offline startup services
 
