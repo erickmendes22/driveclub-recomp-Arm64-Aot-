@@ -215,7 +215,7 @@ To record a new profile after the code has changed a lot: build with `BB_PGO=gen
 
 ## Android ARM64 (Bionic and FEX)
 
-The Android 0.12 target integrates the local preparer, Driveclub loader/HLE, FEXCore,
+The Android 0.13 target integrates the local preparer, Driveclub loader/HLE, FEXCore,
 the existing shadPS4-based renderer, local FPKG installation, Vulkan driver selection
 and ZIP import, and analogue touch controls. It targets `arm64-v8a`, Android 11/API 30
 or later, using Bionic throughout. It includes the bundled Turnip Gen8 V39-patched
@@ -226,10 +226,12 @@ recorded below.
 The supplied 0.9 screenshot confirms an actual race on Android 16 / Adreno 840,
 with rectangular rendering corruption and a reported non-updating Android FPS HUD.
 The subsequent 0.10 log confirms that game-frame samples reach the FPS counter;
-the user reports that scene/texture corruption still persists in 0.11. Version
-0.12 addresses reproduced buffer synchronization and BDA residency defects and
-adds imported-driver management. Its CI results and signed APK are verified below;
-the visual result during a race still requires a run on the user's device.
+the user reports that scene/texture corruption still persists through 0.12. The
+latest 0.12 diagnostic also records two driver imports rejected by the ELF
+RPATH/RUNPATH check, despite the bundled Turnip loading successfully. Version 0.13
+addresses that import failure and separately reproduced stencil layout, transfer
+and cache-lifetime defects. Verification is recorded below; the visual result
+during a race still requires a run on the user's device.
 
 The supplied 0.5 device log confirms local preparation of update 1.28, loading
 Turnip Gen8 V39-patched on Adreno 840, creation of the native Vulkan swapchain,
@@ -422,6 +424,102 @@ required device extensions: `VK_KHR_swapchain`, `VK_KHR_push_descriptor`,
 Vulkan probe alone does not prove that those renderer requirements are satisfied.
 
 ### Verification
+
+#### Android 0.13 stencil preservation and driver RUNPATH compatibility
+
+The supplied 0.12 diagnostic is from Android 16 / Adreno 840 with 4 KiB host
+pages. It records two imports rejected by the previous RPATH/RUNPATH restriction.
+The bundled Turnip still loads, the game runs, and the HUD receives actual game
+frame samples. D32/D32S8 transfer probes pass, but these probes do not cover the
+separate stencil allocation that the game's formatted-buffer copies read.
+
+The alias diagnostics identify `Undefined` registration placeholders for that
+separate allocation, with no downloadable Vulkan backing of their own. Their
+current bytes reside in the stencil aspect of the associated depth image.
+The old raw-buffer lookup did not follow this association. It also registered
+some planes using visible height instead of physical slice height: a 1280x720
+plane requires `0xf0000` bytes with 768 physical rows, and a 384x136 plane with
+pitch 512 requires `0x20000` bytes. These are concrete cache and layout defects;
+they do not establish that every visible artifact has the same cause.
+
+The 0.13 APK source is `22aeeafa6a967f768d828794d1afc12c10b021b9`
+(`versionCode 13`, tree `774629d127193f46c1517d947c57035500ec10bb`). It changes:
+
+- Driver import prepares only the private staging copy of a valid ARM64 HAL.
+  Nontrivial RPATH/RUNPATH entries have their dynamic string indices changed to
+  the empty string; the existing private namespace supplies the driver directory.
+  Dynamic strings, machine code, dependencies and ELF offsets stay intact. This
+  avoids corrupting a shared SONAME/NEEDED string. Empty and plain ORIGIN paths
+  accepted by 0.12 remain byte-identical. The original ZIP stays unchanged, and
+  diagnostics record original and installed ELF hashes when preparation occurs.
+- Import/probe errors appear in a selectable dialog with a Copy error action,
+  instead of a toast that truncates the reason. The existing selection remains
+  intact after a rejected import.
+- Stencil uses its own 8-bit plane description, physical pitch/height and layer
+  stride. Guest/buffer writes mark that plane dirty independently from depth.
+  Upload and readback copy the stencil aspect, and retiling preserves padding.
+- Raw-buffer reads require a matching size/layout and one live depth owner.
+  Associated R8 placeholders cannot substitute a stale backing. A temporary
+  dirty or ambiguous stencil does not become a cached absence.
+- A depth/color form switch preserves the stencil owner, validity and pending
+  writes with the actual Vulkan backing, including an unregistered retained
+  twin. Accessing that twin refreshes stencil without uploading stale depth RAM.
+- Reassociation and cache retirement materialize the current GPU stencil in the
+  persistent buffer arena before its owner, placeholder or twin is discarded.
+  Newer guest writes take precedence. Explicit guest unmapping skips writeback
+  and does not recreate buffers for memory being removed.
+- Buffer/image hazard sizes use the transferred aspect: one byte for stencil,
+  two for D16 depth and four for D24/D32 depth. Stencil-only transfers preserve
+  depth dirty flags. Bounded diagnostics report the first eight stencil uploads
+  and readbacks without exporting image pixels or guest memory.
+
+Local regression results on this source:
+
+| Check | Result and scope |
+| --- | --- |
+| Driver RUNPATH compatibility | **22/22**: controlled ELF cases plus the pinned Turnip ZIP; no ARM64 driver execution on the host. The same suite against the 0.12 parser fails 11 cases. |
+| Stencil geometry/aspect/tiling | **787/787**: production layout and shader functions, the logged dimensions, physical padding, layers, bounds and independent GCN address expectations. |
+| Stencil cache lifecycle | **81/81**: production cache/update/upload policy functions with controlled memory and Vulkan command sinks; GPU bytes `0x77` remain current despite stale RAM `0x11`. |
+| Image-readback memo | **PASS**: registered dirty/unreadable images are retried when valid, including stencil. |
+| Existing copy roles, texel streams and depth guards | **PASS**: 12 copy-role cases, 21 stream/ring cases and the existing Android/desktop depth-copy failure policies. |
+| Android Java compilation | **PASS** for launcher and 23 instrumentation test methods against SDK 35; device execution is reported separately below. |
+
+Negative controls compile old compatible production functions inside the current
+harness; they are not executions of the entire old app. Substituting the 0.12
+geometry/copy-size code fails 148/499 checks; old `SwapDepthForm` fails 6/78;
+old `UpdateImage` fails 6/81; old `UploadImage` fails 8/81. An intermediate
+reassociation implementation without GPU materialization fails 1/81 by replacing
+current GPU bytes with stale RAM. Three dependent swap checks do not run after
+the old association has already failed.
+
+Final-source Actions results:
+
+| Gate | Result |
+| --- | --- |
+| [ARM64 build and APK audit](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/actions/runs/46202743389/job/141158417078) | **PASS**, including 22 RUNPATH cases, 787 stencil layout cases and 81 cache cases. |
+| Vulkan software integration in the ARM64 build job | **PASS** on llvmpipe/lavapipe (LLVM 20.1.2): three D32S8 layouts, two patterns each, independent depth preserved, and row/slice/layer padding unchanged. Optional D16S8 was explicitly skipped because that format was unsupported. |
+| [Android 15 launcher and instrumentation](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/actions/runs/46202743389/job/141158417235) | **OK (23 tests)**; import/reinstall, complete error dialog/copy, selection rollback and diagnostic export passed. This x86_64 emulator does not execute an imported ARM64 driver. |
+| [Packaged ARM64 Bionic/FEX execution](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/actions/runs/46202743389/job/141160578039) | **PASS**: nine executables exit 0; the central FEX test records 61 passes. Public providers resolve 2,072/2,072 with zero registration failures; all 101 native threads finish and clean up exactly once. FPS/presentation, tiling and codec regressions also pass. |
+| [Linux/AppImage](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/actions/runs/46202747872/job/141158431869) | **PASS**: native build, font fallback, package and smoke. Synthetic merge `40e79ebb0bfac90bc857291839aa2ec9fa599af8` has exactly the same tree as the APK source. |
+
+The signed delivery is `Driveclub-Android-0.13-Turnip-FEX-arm64.apk`,
+**17,381,737 bytes**, package `org.driveclub.port`, version `13` / `0.13`.
+Its SHA-256 is
+`4c0a5ead229a568d97c183afa3079ee5827c339367fb1595471590ddc826c70b`.
+`apksigner` verifies its v3 signature and the same certificate as the delivered
+0.12 APK: `46068ca7ce4ba21906c06b1b65cbf28ca0dcbbfd16406e67a83c66ecc943eb5b`.
+All **28 non-signature ZIP entries** match the tested CI APK. The final audit
+confirms nine AArch64/Bionic libraries and the exact pinned Turnip asset hashes.
+The CI archive is artifact `15285987952`, SHA-256
+`ae9f901195b76f781600162364d230338ba51249ab574e643642d3d1850f7916`.
+
+The new stencil synchronization path supports single-sample planes, matching the
+observed log; it does not add MSAA stencil synchronization or 16 KiB host-page
+support. The software Vulkan transfer test does not execute the renderer's
+tiling shader or cache. Its results complement the production-function tests,
+but cannot prove that the race renders correctly on Adreno. The exact ZIP that
+the user unsuccessfully imported was not supplied, so compatibility with that
+particular driver's full Vulkan workload remains unverified.
 
 #### Android 0.12 buffer synchronization, BDA residency and imported drivers
 
