@@ -15,11 +15,17 @@ on:
       - 'tests/test_runtime_thread_contracts.c'
       - 'tests/test_runtime_modules.c'
       - 'tests/test_runtime_capture.c'
+      - 'tests/test_runtime_live_streaming.c'
+      - 'tests/test_runtime_share_play.c'
+      - 'tests/test_runtime_companion.c'
+      - 'tests/test_runtime_np_offline.c'
+      - 'tests/test_runtime_facebook.c'
       - 'tests/test_guest_setcontext.c'
       - 'tests/guest_setcontext*'
       - 'tests/test_image_codecs.cpp'
       - 'tests/test_import_audit.py'
       - 'tests/test_android_imports.cpp'
+      - 'tests/test_android_offline_services.cpp'
       - 'tests/test_gpu_mapped_ranges.cpp'
       - 'tests/fixtures/**'
       - 'tools/audit-imports.py'
@@ -54,6 +60,18 @@ jobs:
           /tmp/test-runtime-usbd
           cc -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -ffunction-sections -fdata-sections -I. tests/test_runtime_capture.c src/runtime_capture.c src/runtime.c -Wl,--gc-sections -pthread -o /tmp/test-runtime-capture
           /tmp/test-runtime-capture
+      - name: Test offline streaming, sharing and unavailable online services
+        run: |
+          cc -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -I. tests/test_runtime_live_streaming.c src/runtime_live_streaming.c src/runtime.c -Wl,--gc-sections,--wrap=calloc,--wrap=free -pthread -o /tmp/test-runtime-live-streaming
+          /tmp/test-runtime-live-streaming
+          cc -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -I. tests/test_runtime_share_play.c src/runtime_share_play.c src/runtime.c -Wl,--gc-sections,--wrap=calloc,--wrap=free -pthread -o /tmp/test-runtime-share-play
+          /tmp/test-runtime-share-play
+          cc -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -I. tests/test_runtime_companion.c src/runtime_companion.c src/runtime.c -Wl,--gc-sections -pthread -o /tmp/test-runtime-companion
+          /tmp/test-runtime-companion
+          cc -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -I. tests/test_runtime_np_offline.c src/runtime_np_offline.c src/runtime.c -Wl,--gc-sections -pthread -o /tmp/test-runtime-np-offline
+          /tmp/test-runtime-np-offline
+          cc -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -I. tests/test_runtime_facebook.c src/runtime_facebook.c src/runtime.c -Wl,--gc-sections -pthread -o /tmp/test-runtime-facebook
+          /tmp/test-runtime-facebook
       - name: Test guest context restoration and verify generated instructions
         run: |
           python3 tools/generate-setcontext.py --check
@@ -164,6 +182,7 @@ jobs:
           runtime_archive="$(python3 -c 'from pathlib import Path; archives=list(Path("android/.cxx").glob("**/arm64-v8a/libdriveclub_runtime.a")); assert len(archives) == 1, archives; print(archives[0])')"
           "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" tests/test_android_fex.cpp "$runtime_archive" -Wl,--gc-sections -Wl,--wrap=mmap -Wl,--wrap=guest_cpu_call -Lout/fex-test -lbbcpu -o out/fex-test/test-fex
           "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 tests/test_android_imports.cpp -ldl -o out/fex-test/test-imports
+          "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror tests/test_android_offline_services.cpp -ldl -o out/fex-test/test-offline-services
           "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Igpu/shadps4 -Iout/android-gpu/prefix/include tests/test_image_codecs.cpp gpu/bbnet/jpeg_dec.cpp gpu/bbnet/png_enc.cpp out/android-gpu/prefix/lib/libpng16.a -lz -o out/fex-test/test-image-codecs
       - uses: actions/upload-artifact@v4
         with:
@@ -251,6 +270,11 @@ jobs:
           set -o pipefail
           chmod +x fex-test/test-image-codecs
           python3 android/tools/run-bionic-test.py --runtime out/android-bionic fex-test/test-image-codecs | tee fex-test/codec-validation.txt
+      - name: Execute offline service contracts in the actual APK library
+        run: |
+          set -o pipefail
+          chmod +x fex-test/test-offline-services
+          python3 android/tools/run-bionic-test.py --runtime out/android-bionic fex-test/test-offline-services | tee fex-test/offline-service-validation.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -259,3 +283,4 @@ jobs:
             fex-test/validation.txt
             fex-test/import-validation.txt
             fex-test/codec-validation.txt
+            fex-test/offline-service-validation.txt

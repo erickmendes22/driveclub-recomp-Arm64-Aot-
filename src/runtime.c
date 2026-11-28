@@ -323,6 +323,16 @@ uintptr_t runtime_resolve(const char *name, int is_data) {
     if (usbd) return usbd;
     uintptr_t capture = runtime_capture_resolve(name);
     if (capture) return capture;
+    uintptr_t streaming = runtime_live_streaming_resolve(name);
+    if (streaming) return streaming;
+    uintptr_t share_play = runtime_share_play_resolve(name);
+    if (share_play) return share_play;
+    uintptr_t companion = runtime_companion_resolve(name);
+    if (companion) return companion;
+    uintptr_t np_offline = runtime_np_offline_resolve(name);
+    if (np_offline) return np_offline;
+    uintptr_t facebook = runtime_facebook_resolve(name);
+    if (facebook) return facebook;
     uintptr_t rtc = runtime_rtc_resolve(name);
     if (rtc) return rtc;
     uintptr_t save = runtime_savedata_resolve(name);

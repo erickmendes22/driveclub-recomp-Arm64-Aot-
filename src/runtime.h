@@ -32,6 +32,11 @@ void runtime_start(uint64_t capabilities);
 uintptr_t runtime_resolve(const char *name, int is_data);
 uintptr_t runtime_usbd_resolve(const char *name);
 uintptr_t runtime_capture_resolve(const char *name);
+uintptr_t runtime_live_streaming_resolve(const char *name);
+uintptr_t runtime_share_play_resolve(const char *name);
+uintptr_t runtime_companion_resolve(const char *name);
+uintptr_t runtime_np_offline_resolve(const char *name);
+uintptr_t runtime_facebook_resolve(const char *name);
 /* Host screenshot policy: enabled=1 permits capture; 0 prevents it. The hook
  * returns 0 only after the host window changes, -1 on failure. Calls are made
  * without a runtime mutex; concurrent/reentrant guest changes return EBUSY.

@@ -150,6 +150,69 @@ inventory private and outside version control. Local diagnostics still report
 all missing imports; known conditional gaps do not become implemented merely
 because they are not expected to run offline.
 
+## Offline streaming and unavailable companion/PSN services
+
+`runtime_live_streaming.c` supports the title's `Initialize(0x4000)` request as
+a real local lifecycle with an allocated 16 KiB work area. It is a 64-bit scalar
+argument, not a pointer. Other heap requests report `NOT_SUPPORTED`; this is an
+explicit implementation boundary, not a claim about every PS4 firmware's size
+rules. `GetCurrentStatus` writes exactly 72 bytes with no broadcast, no viewers
+and no broadcasting user. Program lookup returns `NOT_FOUND`, and publication,
+recording and broadcast policy operations return `NOT_SUPPORTED`. Opaque output
+and payload buffers remain unchanged on failure. There are no guest callbacks
+in these eight implemented exports.
+
+`runtime_share_play.c` implements initialization, termination and a 56-byte
+dormant connection query. The caller retains ownership of a supplied work area;
+an internal work area is freed at termination. The public references disagree
+on some identity fields within the connected result. This implementation returns
+an entirely zero dormant result and does not implement or invent connected peer
+identities. Those unexercised fields are not claimed to be validated.
+
+`runtime_companion.c` has no second-screen HTTP backend. A non-null initialization
+request returns the public `NOT_CONNECTED` error; other operations consistently
+report `NOT_INITIALIZED`. The option/event layouts are not dereferenced or
+guessed, no listener is opened, and a guest callback is neither retained nor
+executed. This is an operational unavailable-service contract, not a simulated
+successful server.
+
+`runtime_np_offline.c` adds unavailable in-game messaging, lookup-request creation
+and console identity. Messaging initialization reports its specific
+`NOT_SIGNED_IN` error; calls using any context report `LIB_CONTEXT_NOT_FOUND`.
+It does not invent a context, handle or completion event. Lookup returns the
+community error `NO_LOGIN`. Hardware identity returns generic kernel `ENOSYS`
+(`EINVAL` for a null pointer), preserving output; the application does not have
+a PS4 hardware identity. These deliberate failures allow the caller's checked
+offline paths to continue. They do not implement PlayStation Network access.
+
+`runtime_facebook.c` reports `NONE` from dialog status polling without a dialog.
+The regular service update path can make this query without an online user or
+a previous Initialize/Open request; returning a negative error as an enum would
+be incorrect. Initialization reports common-dialog `NOT_SUPPORTED`. Open and
+all lifecycle/result operations report `NOT_INITIALIZED`, never create a dialog,
+and preserve opaque buffers. Explicit failure of Open matters because a caller
+may proceed to it after a non-busy initialization error. There is no affirmative
+result, authentication session or social publication.
+
+The five host tests resolve the actual production providers and exercise error
+paths, output canaries, guarded buffers, allocation failure and concurrent
+lifecycle transitions where relevant. The Android workflow additionally executes
+`test_android_offline_services.cpp` against `libdriveclub_game.so` extracted from
+the APK, using real ARM64 Bionic platform libraries. That checks packaged routing
+and buffer/return contracts without game assets, a Vulkan device or network
+connection. Full game execution remains a separate device test.
+
+### References for these services
+
+- [Orbital ABI database, pinned](https://github.com/AlexAltea/orbital/blob/cc408367da6a6ebbf5ac1ac559fefeadc73b2831/tools/ida/db_types.json)
+- [fpPS4 LiveStreaming ABI and errors, pinned](https://github.com/red-prig/fpPS4/blob/04cefd43e6fddd1ab033e7980cd356d14c964905/src/ps4_libscegamelivestreaming.pas)
+- [fpPS4 SharePlay ABI and errors, pinned](https://github.com/red-prig/fpPS4/blob/04cefd43e6fddd1ab033e7980cd356d14c964905/src/ps4_libsceshareplay.pas)
+- [shadPS4 SharePlay layout, pinned](https://github.com/shadps4-emu/shadPS4/blob/3af540bc225d403b3a1239f15cf37ab69089aa65/src/core/libraries/share_play/shareplay.h)
+- [shadPS4 Companion errors, pinned](https://github.com/shadps4-emu/shadPS4/blob/3af540bc225d403b3a1239f15cf37ab69089aa65/src/core/libraries/companion/companion_error.h)
+- NP error constants: the vendored
+  `gpu/shadps4/core/libraries/np/np_error.h`, including the distinct in-game
+  message and community error families.
+
 ## Contract references
 
 Layouts, lifecycle and error constants were cross-checked against the upstream

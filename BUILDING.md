@@ -410,6 +410,44 @@ Vulkan probe alone does not prove that those renderer requirements are satisfied
 
 ### Verification
 
+#### Android 0.8 offline startup services
+
+The 0.7 device log reached the configured PRT aperture, physical aliases,
+wheel-module startup and Android Pad opening, then stopped at
+`sceGameLiveStreamingInitialize`. It did not yet contain a rendered game frame,
+audio output or a game pad read. The 0.8 changes address that stop together with
+the related offline startup services:
+
+- GameLiveStreaming owns a local initialization/termination lifecycle and
+  returns a fully initialized, inactive 72-byte status. The supported heap
+  request is `0x4000`; other sizes explicitly report `NOT_SUPPORTED`. There is
+  no broadcast, social publisher or server-side recording backend.
+- SharePlay returns a 56-byte dormant connection result and has an explicit
+  lifecycle. It does not create a peer session or transfer controller ownership.
+- Companion second-screen initialization reports `NOT_CONNECTED`; all other
+  operations report `NOT_INITIALIZED`. It creates no listener or callback.
+- In-game PSN messaging reports `NOT_SIGNED_IN`, creates no context or handle
+  and never invokes a success callback. Lookup request creation reports
+  `NO_LOGIN`. Console hardware identity reports kernel `ENOSYS` and preserves
+  the caller's buffer instead of fabricating a console ID.
+- Facebook dialog status polling returns `NONE` before any dialog is opened.
+  Initialization is explicitly unsupported and `Open` fails. This status query
+  occurs in the regular service update path even without an online user.
+
+These are explicit offline contracts for 31 previously unresolved functions.
+Unsupported raw USB/report and social-dialog APIs remain visible in diagnostics.
+There is no catch-all success resolver. Host tests cover exact buffer footprints,
+allocation failure, lifecycle races and absence of callback/payload side effects.
+`test_android_offline_services.cpp` also loads the game library extracted from the
+APK and checks the shipped providers on ARM64 Bionic. It complements the public
+provider registration test and the packaged FEX execution test; it does not
+certify gameplay. See [service contracts](tools/README-service-contracts.md).
+
+Build and device validation for this revision are pending until the corresponding
+CI results and a new device log are recorded. Existing Turnip, local preparation,
+folder/PKG installation, controls and persistent diagnostics remain part of the
+APK regression gates.
+
 #### Android 0.7 startup and runtime contracts
 
 The 0.7 changes implement sparse PRT aperture state separately from physical
