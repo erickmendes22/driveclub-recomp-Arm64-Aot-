@@ -416,6 +416,86 @@ Vulkan probe alone does not prove that those renderer requirements are satisfied
 
 ### Verification
 
+#### Android 0.11 shared-memory synchronization and image-copy correctness
+
+The new device log from 0.10 records the HUD receiving real game-frame samples and
+accepted `VK_SUBOPTIMAL_KHR` presentations reaching the FPS counter. The user still
+reports the same texture/scene corruption. Those observations confirm the logged FPS
+path and keep the rendering issue open; they are not evidence of a corrected 0.11 race.
+
+The 0.11 APK source is `1e620524598cf163d2c483b2f2e1fe17aaf69b60` (`versionCode 11`). The patch addresses four
+specific renderer hazards:
+
+- The LDS/shared-memory barrier pass now handles partially occupied GCN waves, including
+  groups of 16 and 32 invocations. A barrier at a block's end follows its final shared
+  store. Divergence analysis accounts for lane/global/local IDs, atomic results, subgroup
+  operations, selecting conditions of Phi values and divergent loops. Broadcasts/votes
+  are treated as uniform only within the relevant host subgroup. A divergent early
+  `Return` prevents this pass from synthesizing barriers that exited invocations cannot
+  reach; existing shader barriers are preserved. This guard does not claim full emulation
+  of every shader with an early return.
+- Compute image-copy recognition now derives source/destination validity from each
+  descriptor's writable flag. A source must contain readable GPU data; a destination may
+  be new or dirty because the copy replaces it. Descriptor order no longer allows stale
+  source pixels into the shortcut. A lookup without an eligible image leaves the original
+  compute path in use, with bounded diagnostics identifying the descriptor's role.
+- The image-to-buffer readback miss cache now remembers only the absence of a registered
+  image. A registered image that is dirty, not yet GPU-written or ambiguous is checked
+  again: rendering or copying can make it readable without changing registry generation.
+- On Android, the depth-to-R32 draw shortcut first validates the actual D32 or D32S8
+  backing format against a synthetic 64×64 transfer readback. The comparison is bit for
+  bit against the depth plane after upload, and the result is cached per Runtime and
+  format. A mismatch, unsupported test configuration or nested validation uses the
+  existing buffer-copy path. The fallback checks its 128 MiB scratch limit with `u64`
+  arithmetic before reserving or copying, and rejects oversized copies without wrapping
+  their size. `BB_FORM_COPY_CHECK` records the result and chosen path once per tested
+  format. Desktop defaults remain unchanged; `BB_FORM_COPY_VERIFY` still provides the
+  optional diagnostic comparison without dumping game pixel values.
+
+Shader cache generation **85** prevents translated shaders from the previous LDS pass
+from being reused. The workflow runs the four new regression programs in addition to its
+existing build, native and Android gates.
+
+Local regression results were recorded before publication:
+
+| Local check | Result |
+| --- | --- |
+| `tests/test_shared_memory_barrier.cpp` | Passed: **49** cases using production IR and the production LDS pass, including **3** unsynchronized negative controls, with **0** failures. Covers partial/full waves, subgroup differences, divergence, Phi-selected conditions and the early-Return guard. |
+| `tests/test_compute_image_copy_roles.py` | Passed: **12** cases exercise the production recognizer with both descriptor orders, three source-validity states and two destination-availability states. |
+| `tests/test_image_readback_memo.py` | Passed: the production cache observes dirty-to-GPU-readable transitions without a registry-generation change, while retaining the stable absent-image cache. |
+| `tests/test_depth_form_copy_guard.py` | Passed in Android and desktop configurations: transfer-reference comparison, upload canonicalization, bitwise mismatch, per-format/Runtime reuse, unsupported configurations, nested fallback and oversized-copy rejection. The 8192×8192 and 2³¹×2³¹ cases use small backing allocations with synthetic dimensions. |
+
+The LDS test executes transformed IR under adversarial invocation scheduling. The copy
+and cache tests execute production code with controlled dependency interfaces; the depth
+probe uses Vulkan-Hpp with simulated command dispatch. These host checks require no game
+files and do not exercise a physical Adreno driver. The actual Turnip depth-copy probe
+runs on the device when each format is first used.
+
+The final verification used the APK source commit above:
+
+| Final gate | Result |
+| --- | --- |
+| [ARM64 build and APK audit](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/actions/runs/46177586421/job/141079681237) | Passed, including the four new renderer regressions and the existing package, shader and runtime checks. |
+| [ARM64 Bionic execution](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/actions/runs/46177586421/job/141081760118) | Passed using the packaged ARM64 libraries: FEX, presentation counters, mip ranges, codecs, 101 HLE workers and offline-service contracts. Public bindings: 2,072/2,072 resolved, zero registration failures. |
+| [Android 15 interface and smoke](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/actions/runs/46177586421/job/141079681047) | OK (15 tests), followed by successful launcher smoke checks. |
+| [Linux/AppImage](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/actions/runs/46177592103/job/141079698500) | Native compilation, font regression, AppImage packaging and smoke checks passed. |
+
+The signed **Driveclub-Android-0.11-Turnip-FEX-arm64.apk** is **17,316,400 bytes**,
+SHA-256 `77ec7b09ec574f7384ca2e025cee8805203a817388132bbdc8f084d6bea632ad`. Its package is `org.driveclub.port` and versionCode is **11**.
+Signing verification: **Passed with apksigner**; certificate SHA-256:
+`46068ca7ce4ba21906c06b1b65cbf28ca0dcbbfd16406e67a83c66ecc943eb5b`; comparison with the delivered 0.10 certificate:
+**Identical**. Signed-APK audit and comparison of non-signature
+entries with the tested CI APK: **Passed; all 28 non-signature entries match the tested CI APK, including the exact bundled Turnip driver**.
+
+No corrected-race screenshot or physical-device validation of 0.11 has been produced in
+this workspace. The patch fixes reproduced code-level hazards; whether it removes the
+reported texture corruption remains a device-validation result to establish.
+
+The image-copy recognizer remains a heuristic rather than an IR proof of a pure copy.
+The LDS control analysis covers Phi selection by If merges; Phi dependencies introduced
+by loop exits are not fully modeled. The regression suite does not establish these
+paths as the cause of the reported scene corruption.
+
 #### Android 0.10 racing controls, FPS and rendering
 
 The supplied Android 16 / Adreno 840 screenshot confirms that 0.9 reached an actual
