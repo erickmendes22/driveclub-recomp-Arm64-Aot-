@@ -71,6 +71,15 @@ public final class RacingControls extends View {
     }
     public void setListener(Listener listener) { this.listener=listener; if (listener!=null) listener.onInput(state); }
     public State getState() { return state; }
+    /** Actual reserved area for the upper Options/Menu buttons, in this View's coordinates. */
+    public Rect getTopControlsBounds() {
+        RectF bounds = new RectF();
+        for (Control control : controls)
+            if (control.id == PAUSE || control.id == MODE) bounds.union(control.bounds);
+        Rect result = new Rect();
+        bounds.roundOut(result);
+        return result;
+    }
     public boolean isMenuControlsVisible() { return menu; }
     public void setMenuControlsVisible(boolean visible) {
         if (menu==visible) return;

@@ -26,11 +26,16 @@ on:
       - 'tests/test_import_audit.py'
       - 'tests/test_android_imports.cpp'
       - 'tests/test_android_offline_services.cpp'
+      - 'tests/test_android_performance_options.cpp'
+      - 'tests/test_gpu_performance.cpp'
+      - 'tests/test_hle_thread.cpp'
+      - 'tests/test_android_prepare_options.cpp'
       - 'tests/test_gpu_mapped_ranges.cpp'
       - 'tests/fixtures/**'
       - 'tools/audit-imports.py'
       - 'tools/generate-setcontext.py'
       - 'tools/generate-provider-cases.py'
+      - 'tools/test_intro_pacing.cpp'
       - 'launcher/prepare.*'
       - 'tests/test_update_metadata.cpp'
       - '.github/workflows/android-bootstrap.yml'
@@ -46,6 +51,16 @@ jobs:
         run: |
           c++ -std=c++20 tests/test_update_metadata.cpp launcher/prepare.cpp -o /tmp/test-metadata
           /tmp/test-metadata
+      - name: Test Android performance identity and actual presentation metrics
+        run: |
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror tests/test_android_prepare_options.cpp -o /tmp/test-android-prepare-options
+          /tmp/test-android-prepare-options
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror tests/test_android_performance_options.cpp -o /tmp/test-performance-options
+          /tmp/test-performance-options
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror tests/test_gpu_performance.cpp gpu/shim/bbport_performance.cpp -pthread -o /tmp/test-gpu-performance
+          /tmp/test-gpu-performance
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -Igpu/shim tools/test_intro_pacing.cpp -o /tmp/test-intro-pacing
+          /tmp/test-intro-pacing
       - name: Test native file, input and memory contracts
         run: |
           cc -std=c11 -D__ANDROID__ -DDRIVECLUB_ANDROID_RUNTIME=1 -I. -Isrc tests/test_android_runtime_io.c src/runtime_file.c src/runtime_pad_android.c -pthread -lm -o /tmp/test-android-io
@@ -84,6 +99,8 @@ jobs:
           /tmp/test-runtime-threads
           cc -std=c11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections -I. -Isrc tests/test_runtime_modules.c -Wl,--gc-sections -pthread -lm -o /tmp/test-runtime-modules
           /tmp/test-runtime-modules
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -Igpu/shim tests/test_hle_thread.cpp -o /tmp/test-hle-thread
+          /tmp/test-hle-thread
       - name: Test import auditing with synthetic metadata and public providers
         run: |
           python3 tests/test_import_audit.py
@@ -183,6 +200,9 @@ jobs:
           "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" tests/test_android_fex.cpp "$runtime_archive" -Wl,--gc-sections -Wl,--wrap=mmap -Wl,--wrap=guest_cpu_call -Lout/fex-test -lbbcpu -o out/fex-test/test-fex
           "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 tests/test_android_imports.cpp -ldl -o out/fex-test/test-imports
           "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror tests/test_android_offline_services.cpp -ldl -o out/fex-test/test-offline-services
+          "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror tests/test_android_performance_options.cpp -o out/fex-test/test-performance-options
+          "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror tests/test_gpu_performance.cpp gpu/shim/bbport_performance.cpp -pthread -o out/fex-test/test-gpu-performance
+          "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror -pthread -Igpu/shim tests/test_hle_thread.cpp -o out/fex-test/test-hle-thread
           "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Igpu/shadps4 -Iout/android-gpu/prefix/include tests/test_image_codecs.cpp gpu/bbnet/jpeg_dec.cpp gpu/bbnet/png_enc.cpp out/android-gpu/prefix/lib/libpng16.a -lz -o out/fex-test/test-image-codecs
       - uses: actions/upload-artifact@v4
         with:
@@ -275,6 +295,17 @@ jobs:
           set -o pipefail
           chmod +x fex-test/test-offline-services
           python3 android/tools/run-bionic-test.py --runtime out/android-bionic fex-test/test-offline-services | tee fex-test/offline-service-validation.txt
+      - name: Execute performance configuration and frame measurements on Bionic ARM64
+        run: |
+          set -o pipefail
+          chmod +x fex-test/test-performance-options fex-test/test-gpu-performance
+          python3 android/tools/run-bionic-test.py --runtime out/android-bionic fex-test/test-performance-options | tee fex-test/performance-options-validation.txt
+          python3 android/tools/run-bionic-test.py --runtime out/android-bionic fex-test/test-gpu-performance | tee fex-test/performance-metrics-validation.txt
+      - name: Exercise decoder self-join and concurrent player shutdown on Bionic ARM64
+        run: |
+          set -o pipefail
+          chmod +x fex-test/test-hle-thread
+          python3 android/tools/run-bionic-test.py --runtime out/android-bionic fex-test/test-hle-thread | tee fex-test/hle-thread-validation.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -284,3 +315,6 @@ jobs:
             fex-test/import-validation.txt
             fex-test/codec-validation.txt
             fex-test/offline-service-validation.txt
+            fex-test/performance-options-validation.txt
+            fex-test/performance-metrics-validation.txt
+            fex-test/hle-thread-validation.txt

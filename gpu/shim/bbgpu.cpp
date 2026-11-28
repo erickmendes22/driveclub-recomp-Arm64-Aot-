@@ -4,6 +4,7 @@
 #include "bbport_write_log.h"
 // bbport: glue between the C loader and the vendored shadPS4 video core.
 #include "bbport_overlay.h"
+#include "bbport_performance.h"
 #include "bbport_safe_start.h"
 #include "video_core/renderer_vulkan/vk_anti_lag.h"
 #include "bbport_settings.h"
@@ -308,6 +309,12 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
         _exit(21);
     });
     BbSettings::Load();
+    BbPerformance::Reset();
+#ifdef __ANDROID__
+    // Android owns its accessible HUD and persists its mode across the separate
+    // launcher/runtime processes. Keep ImGui available for dialogs/trophies.
+    BbSettings::Get().show_fps = false;
+#endif
     BbSafeStart::Begin();   // after a start that did not get through, the risky features stay off this time
 #ifdef BB_PGO_GENERATE
     StartProfileWriter();

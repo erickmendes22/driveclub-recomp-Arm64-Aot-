@@ -1,0 +1,191 @@
+package org.driveclub.port;
+
+import android.app.AlertDialog;
+import android.content.Context;
+import android.content.ContextWrapper;
+import android.content.SharedPreferences;
+import android.test.InstrumentationTestCase;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.CheckBox;
+import android.widget.RadioButton;
+import android.widget.Spinner;
+import android.widget.TextView;
+import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Stream;
+
+/** All persistence uses a unique private namespace, never the user's selected game or settings. */
+public final class PerformanceSettingsTest extends InstrumentationTestCase {
+    private Path sandbox;
+    private IsolatedContext context;
+    private PerformanceTestSupport ui;
+    private AlertDialog dialog;
+
+    @Override protected void setUp() throws Exception {
+        super.setUp();
+        Context target = getInstrumentation().getTargetContext();
+        sandbox = Files.createTempDirectory(target.getCacheDir().toPath(), "driveclub-performance-test-");
+        context = new IsolatedContext(target, sandbox);
+        ui = new PerformanceTestSupport(getInstrumentation());
+    }
+
+    @Override protected void tearDown() throws Exception {
+        try {
+            if (dialog != null) ui.onUi(() -> dialog.dismiss());
+            if (ui != null) ui.close();
+            if (context != null) for (String name : context.preferences) context.getBaseContext().deleteSharedPreferences(name);
+            if (sandbox != null) try (Stream<Path> tree = Files.walk(sandbox)) {
+                for (Path item : (Iterable<Path>) tree.sorted(Comparator.reverseOrder())::iterator) Files.delete(item);
+            }
+        } finally { super.tearDown(); }
+    }
+
+    public void testSavedPatchSnapshotAndGenerationIdentityExcludeHudMode() throws Exception {
+        PerformanceSettings original = PerformanceSettings.read(context);
+        assertTrue(original.samePatches(PerformanceSettings.defaults()));
+        PerformanceSettings selected = new PerformanceSettings(PerformanceSettings.FIXED_60, 720, 720, true);
+        selected.save(context);
+        assertTrue(selected.samePatches(PerformanceSettings.read(context)));
+        assertEquals("An earlier preparation snapshot stays immutable", 1080, original.internalHeight);
+        Path generation = generation();
+        Files.write(generation.resolve("work/prep/android-options.txt"), selected.preparationKey().getBytes(StandardCharsets.US_ASCII));
+        assertTrue(LocalGame.complete(generation, selected));
+        assertTrue(selected.samePatches(PerformanceSettings.readPrepared(generation)));
+        assertFalse("A different frame patch must invalidate the cached generation",
+                LocalGame.complete(generation, new PerformanceSettings(PerformanceSettings.ORIGINAL_30, 720, 720, true)));
+        assertFalse("A different internal resolution must invalidate the cached generation",
+                LocalGame.complete(generation, new PerformanceSettings(PerformanceSettings.FIXED_60, 900, 720, true)));
+        assertFalse("A different output resolution must invalidate the cached generation",
+                LocalGame.complete(generation, new PerformanceSettings(PerformanceSettings.FIXED_60, 720, 1080, true)));
+        assertFalse("A different blur patch must invalidate the cached generation",
+                LocalGame.complete(generation, new PerformanceSettings(PerformanceSettings.FIXED_60, 720, 720, false)));
+        PerformanceSettings.saveHudMode(context, PerformanceSettings.HUD_HIDDEN);
+        IsolatedContext freshReader = new IsolatedContext(getInstrumentation().getTargetContext(), sandbox);
+        assertEquals("The HUD file is re-read by another context/process", PerformanceSettings.HUD_HIDDEN,
+                PerformanceSettings.readHudMode(freshReader));
+        assertTrue("Changing only the HUD does not require recompiling game patches", LocalGame.complete(generation, selected));
+    }
+
+    public void testMissingOrMalformedMarkersNeverReuseAnOldPreparation() throws Exception {
+        Path generation = generation();
+        assertFalse("An old generation without an options marker must be rebuilt",
+                LocalGame.complete(generation, PerformanceSettings.defaults()));
+        Path marker = generation.resolve("work/prep/android-options.txt");
+        String canonical = PerformanceSettings.defaults().preparationKey();
+        for (String corrupt : new String[]{canonical.replace("frame_mode=0", "frame_mode=8"),
+                canonical.replace("internal_height=1080", "internal_height=333"),
+                canonical.replace("disable_motion_blur=0", "disable_motion_blur=2"),
+                canonical + "unrecognized=1\n", "android-patches-v0\n"}) {
+            Files.write(marker, corrupt.getBytes(StandardCharsets.US_ASCII));
+            assertFalse("Malformed/unknown options are not a valid generation", LocalGame.complete(generation, PerformanceSettings.defaults()));
+            try { PerformanceSettings.readPrepared(generation); fail("The runtime must not silently substitute defaults"); }
+            catch (IOException expected) { /* No applied configuration can be inferred from a bad marker. */ }
+        }
+        context.getSharedPreferences("performance-settings", Context.MODE_PRIVATE).edit().putInt("internalHeight", 1).commit();
+        assertTrue("A corrupt preference falls back to validated defaults", PerformanceSettings.defaults().samePatches(PerformanceSettings.read(context)));
+        Files.write(context.getNoBackupFilesDir().toPath().resolve("performance-hud-mode"), "999".getBytes(StandardCharsets.US_ASCII));
+        assertEquals(PerformanceSettings.HUD_COMPACT, PerformanceSettings.readHudMode(context));
+
+        // A Java progress failure must cross the real JNI bridge unchanged, before
+        // any guest input is read; CheckJNI catches further calls with a pending exception.
+        System.loadLibrary("driveclub_android");
+        java.lang.reflect.Method prepare = LocalGame.class.getDeclaredMethod("prepareNative", String.class,
+                int.class, int.class, int.class, boolean.class, LocalGame.Progress.class);
+        prepare.setAccessible(true);
+        IllegalStateException expected = new IllegalStateException("test progress failure");
+        LocalGame.Progress rejected = (stage, message) -> { throw expected; };
+        try {
+            prepare.invoke(null, Files.createDirectory(sandbox.resolve("empty-prepare")).toString(),
+                    0, 1080, 1080, false, rejected);
+            fail("A progress callback exception must not be swallowed");
+        } catch (java.lang.reflect.InvocationTargetException failure) {
+            assertSame("JNI must preserve the original Java exception", expected, failure.getCause());
+        }
+        assertFalse("A callback failure must not publish a preparation",
+                Files.exists(sandbox.resolve("empty-prepare/work/prep/android-options.txt")));
+    }
+
+    public void testRealSettingsEditorAppliesAllFourPatchChoicesAndCancelKeepsSelection() throws Exception {
+        ControlsPreviewActivity activity = ui.launch(false);
+        AtomicReference<PerformanceSettings> applied = new AtomicReference<>();
+        ui.onUi(() -> {
+            dialog = PerformanceSettingsDialog.create(activity, PerformanceSettings.defaults(), applied::set);
+            dialog.show();
+            View root = dialog.getWindow().getDecorView();
+            RadioButton fixed = find(root, RadioButton.class, "60 FPS · cadência fixa");
+            assertNotNull(fixed); fixed.performClick();
+            Spinner internal = findDescription(root, "Selecionar resolução interna");
+            Spinner output = findDescription(root, "Selecionar resolução de saída do jogo");
+            assertNotNull(internal); assertNotNull(output);
+            assertEquals(4, internal.getCount()); assertEquals(2, output.getCount());
+            internal.setSelection(1); output.setSelection(0);
+            CheckBox blur = find(root, CheckBox.class, "Desativar desfoque de movimento e de profundidade");
+            assertNotNull(blur); blur.setChecked(true);
+            assertNull("Changing controls alone must not save patches", applied.get());
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+        });
+        assertNotNull(applied.get());
+        PerformanceSettings expected = new PerformanceSettings(PerformanceSettings.FIXED_60, 720, 720, true);
+        assertTrue(expected.samePatches(applied.get()));
+        applied.get().save(context);
+        assertTrue(expected.samePatches(PerformanceSettings.read(context)));
+        ui.onUi(() -> {
+            dialog = PerformanceSettingsDialog.create(activity, expected, value -> fail("Cancel must not apply changes"));
+            dialog.show();
+            RadioButton unlocked = find(dialog.getWindow().getDecorView(), RadioButton.class, "Desbloqueado · experimental");
+            assertNotNull(unlocked); unlocked.performClick();
+            assertNotNull("Experimental timing consequences must remain visible in the editor", find(dialog.getWindow().getDecorView(),
+                    TextView.class, "Experimental: pode afetar câmera, replays e temporização, sobretudo acima de 120 FPS."));
+            dialog.getButton(AlertDialog.BUTTON_NEGATIVE).performClick();
+        });
+        assertTrue(expected.samePatches(PerformanceSettings.read(context)));
+    }
+
+    private Path generation() throws IOException {
+        Path generation = Files.createTempDirectory(sandbox, "generation-");
+        Path prep = Files.createDirectories(generation.resolve("work/prep"));
+        for (String name : new String[]{"boot-linked.bin", "content.bin", "patches.bin"}) Files.write(prep.resolve(name), new byte[0]);
+        Files.write(Files.createDirectories(generation.resolve("update/sce_sys")).resolve("param.sfo"), new byte[0]);
+        return generation;
+    }
+
+    private static <T extends TextView> T find(View view, Class<T> type, String text) {
+        if (type.isInstance(view) && text.contentEquals(((TextView) view).getText())) return type.cast(view);
+        if (view instanceof ViewGroup) for (int i = 0; i < ((ViewGroup) view).getChildCount(); ++i) {
+            T found = find(((ViewGroup) view).getChildAt(i), type, text); if (found != null) return found;
+        }
+        return null;
+    }
+    private static Spinner findDescription(View view, String text) {
+        if (view instanceof Spinner && text.contentEquals(view.getContentDescription())) return (Spinner) view;
+        if (view instanceof ViewGroup) for (int i = 0; i < ((ViewGroup) view).getChildCount(); ++i) {
+            Spinner found = findDescription(((ViewGroup) view).getChildAt(i), text); if (found != null) return found;
+        }
+        return null;
+    }
+
+    private static final class IsolatedContext extends ContextWrapper {
+        final Path root;
+        final String namespace = "performance-test-" + UUID.randomUUID() + "-";
+        final Set<String> preferences = new HashSet<>();
+        IsolatedContext(Context base, Path root) { super(base); this.root = root; }
+        @Override public Context getApplicationContext() { return this; }
+        @Override public File getNoBackupFilesDir() {
+            try { return Files.createDirectories(root.resolve("private")).toFile(); }
+            catch (IOException failure) { throw new IllegalStateException(failure); }
+        }
+        @Override public SharedPreferences getSharedPreferences(String name, int mode) {
+            String scoped = namespace + name; preferences.add(scoped);
+            return getBaseContext().getSharedPreferences(scoped, mode);
+        }
+    }
+}

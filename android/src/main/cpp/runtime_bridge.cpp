@@ -3,6 +3,7 @@
 #include <android/native_window_jni.h>
 #include <jni.h>
 #include "vulkan_driver.h"
+#include "performance_options.h"
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
@@ -24,10 +25,57 @@ jobject files;
 jmethodID open_file, stat_file, list_files, resolve_file;
 jclass missing_file, denied_file;
 std::atomic<bool> started{false};
+std::atomic<int> configured_frame_cap{30};
 thread_local unsigned java_callback_depth;
 std::mutex screenshot_mutex;
 jobject screenshot_activity;
 jmethodID apply_screenshot_policy;
+
+int configure_performance(const std::string& prepared) {
+    const std::string path = prepared + "/work/prep/android-options.txt";
+    FILE* file = std::fopen(path.c_str(), "rb");
+    if (!file) return errno;
+    char data[257];
+    const size_t size = std::fread(data, 1, sizeof(data), file);
+    const bool failed = std::ferror(file);
+    std::fclose(file);
+    AndroidPerformance::Options options;
+    if (failed) return EIO;
+    if (!AndroidPerformance::Parse(std::string_view(data, size), options)) return EINVAL;
+    const auto cap = std::to_string(options.FrameLimit());
+    // Explicitly set the limit and matching game timing patch. Merely ignoring
+    // the guest flip rate changes simulation speed. Intro pacing remains active
+    // while a video is playing and restores this limit after the player stops.
+    if (setenv("BB_FPS_CAP", cap.c_str(), 1) || setenv("BB_FPS_LIMIT", cap.c_str(), 1) ||
+        setenv("BB_VBLANK_HZ", "60", 1) ||
+        setenv("BB_PRESENT_MODE", options.PresentMode(), 1)) return errno;
+    // These variables opt into the renderer's compatibility path for guest
+    // startup resolution patches. Native 1080p keeps the normal path; selecting
+    // a smaller size does not implicitly enable temporal upscaling or AA.
+    if (options.FixedResolution()) {
+        if (setenv("BB_RENDER_RES", options.RenderResolution().c_str(), 1) ||
+            setenv("BB_OUTPUT_RES", options.OutputResolution().c_str(), 1)) return errno;
+    } else if (unsetenv("BB_RENDER_RES") || unsetenv("BB_OUTPUT_RES")) return errno;
+    configured_frame_cap.store(options.FrameLimit(), std::memory_order_relaxed);
+    std::printf("Android: applied performance profile: %s; cap=%d FPS; render=%s; output=%s; "
+                "motion blur/DOF=%s; requested present=%s\n",
+                options.frame_mode == 0 ? "original 30" : options.frame_mode == 1 ? "fixed 60" : "unlocked deltatime (experimental)",
+                options.FrameLimit(), options.RenderResolution().c_str(), options.OutputResolution().c_str(),
+                options.disable_motion_blur ? "off" : "original", options.PresentMode());
+    return 0;
+}
+
+double resident_bytes() {
+    // Current resident process pages, not the guest's reserved virtual address
+    // space or a peak from getrusage. Shared mappings count in this RSS metric.
+    FILE* file = std::fopen("/proc/self/statm", "r");
+    if (!file) return -1;
+    unsigned long long virtual_pages = 0, resident_pages = 0;
+    const bool valid = std::fscanf(file, "%llu %llu", &virtual_pages, &resident_pages) == 2;
+    std::fclose(file);
+    const long page_size = sysconf(_SC_PAGESIZE);
+    return valid && page_size > 0 ? double(resident_pages) * double(page_size) : -1;
+}
 
 class Env {
     JNIEnv *env_ = nullptr;
@@ -330,6 +378,11 @@ extern "C" JNIEXPORT jint JNICALL Java_org_driveclub_port_GameActivity_runNative
     if (fd > STDERR_FILENO) close(fd);
     setvbuf(stdout, nullptr, _IONBF, 0);
     setvbuf(stderr, nullptr, _IONBF, 0);
+    if (int error = configure_performance(prepared)) {
+        std::fprintf(stderr, "Android: configuração de desempenho ausente ou inválida (%d); "
+                             "volte à garagem e prepare o jogo novamente.\n", error);
+        return error;
+    }
     if (!driveclub_vk_is_configured()) {
         std::fprintf(stderr, "Android: driver Vulkan não configurado: %s\n", driveclub_vk_last_error());
         return EINVAL;
@@ -382,4 +435,21 @@ extern "C" JNIEXPORT jint JNICALL Java_org_driveclub_port_GameActivity_runNative
 extern "C" JNIEXPORT void JNICALL Java_org_driveclub_port_GameActivity_inputNative(
         JNIEnv *, jclass, jint buttons, jfloat lx, jfloat ly, jfloat rx, jfloat ry, jfloat l2, jfloat r2) {
     runtime_android_pad_update(static_cast<uint32_t>(buttons), lx, ly, rx, ry, l2, r2);
+}
+
+extern "C" JNIEXPORT jdoubleArray JNICALL Java_org_driveclub_port_GameActivity_performanceNative(
+        JNIEnv* env, jclass) {
+    BbGpuPerformance metrics{};
+    bbgpu_performance_read(&metrics);
+    const jdouble values[] = {
+        1, static_cast<jdouble>(metrics.frame_count), metrics.fps, metrics.mean_frame_ms,
+        metrics.frame_age_ms, static_cast<jdouble>(metrics.frame_width),
+        static_cast<jdouble>(metrics.frame_height), resident_bytes(),
+        static_cast<jdouble>(metrics.state), static_cast<jdouble>(metrics.output_width),
+        static_cast<jdouble>(metrics.output_height),
+        static_cast<jdouble>(configured_frame_cap.load(std::memory_order_relaxed))
+    };
+    const auto result = env->NewDoubleArray(12);
+    if (result) env->SetDoubleArrayRegion(result, 0, 12, values);
+    return result;
 }

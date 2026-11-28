@@ -17,7 +17,6 @@ import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
-import android.widget.TextView;
 import android.widget.Toast;
 import java.io.File;
 import java.nio.file.Files;
@@ -29,12 +28,15 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private native int runNative(String preparedDir, String userDir, String logPath,
                                         RuntimeFiles files, Surface surface);
     private static native void inputNative(int buttons, float lx, float ly, float rx, float ry, float l2, float r2);
+    private static native double[] performanceNative();
     private boolean started, loaded;
     private volatile boolean ending;
     private ScreenshotPolicy screenshotPolicy;
     private PortLog log;
     private RuntimeFiles files;
     private RacingControls controls;
+    private PerformanceHud performanceHud;
+    private Button hudToggle;
     private RacingControls.State touch = RacingControls.State.neutral();
     private int keyButtons, hatButtons;
     private float lx, ly, rx, ry, leftTrigger, rightTrigger;
@@ -61,12 +63,29 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         Button close = button("Sair", "Voltar à garagem");
         close.setOnClickListener(v -> endRuntime("Encerrado pelo usuário"));
         top.addView(close);
-        TextView hint = new TextView(this);
-        hint.setText("Driveclub"); hint.setTextColor(0xccffffff); hint.setPadding(dp(12), 0, 0, 0);
-        top.addView(hint);
+        hudToggle = button("HUD", "Alterar indicador de desempenho");
+        top.addView(hudToggle);
         FrameLayout.LayoutParams topParams = new FrameLayout.LayoutParams(-2, dp(48), Gravity.TOP | Gravity.START);
         topParams.topMargin = dp(8); topParams.leftMargin = dp(12);
         root.addView(top, topParams);
+
+        PerformanceSettings selected = null;
+        try { selected = PerformanceSettings.parse(getIntent().getStringExtra("performance")); }
+        catch (java.io.IOException invalid) { /* The prepared generation is verified in the game worker. */ }
+        performanceHud = new PerformanceHud(this, () -> loaded && !ending ? performanceNative() : null, selected);
+        performanceHud.setMode(PerformanceSettings.readHudMode(this));
+        root.addView(performanceHud, new FrameLayout.LayoutParams(dp(250), -2, Gravity.TOP | Gravity.START));
+        updateHudButton();
+        hudToggle.setOnClickListener(v -> {
+            int mode = (performanceHud.getMode() + 1) % 3;
+            performanceHud.setMode(mode);
+            try { PerformanceSettings.saveHudMode(this, mode); }
+            catch (java.io.IOException e) { log.write("HUD", "Não foi possível salvar o modo: " + e.getMessage()); }
+            updateHudButton();
+            hudToggle.announceForAccessibility("Indicador " + PerformanceSettings.hudLabel(mode).toLowerCase(java.util.Locale.ROOT));
+        });
+        root.addOnLayoutChangeListener((v, left, topEdge, right, bottom, oldLeft, oldTop, oldRight, oldBottom) ->
+                performanceHud.positionBetween(root, top, controls));
 
         root.setOnApplyWindowInsetsListener((v, insets) -> {
             android.graphics.Insets cutout = insets.getInsets(WindowInsets.Type.displayCutout());
@@ -117,6 +136,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                 if (!prepared.startsWith(root) || !Files.isRegularFile(prepared.resolve("work/prep/boot-linked.bin")))
                     throw new java.io.IOException("Preparação local inválida");
                 Path user = Files.createDirectories(root.resolve("user"));
+                PerformanceSettings applied = PerformanceSettings.readPrepared(prepared);
+                runOnUiThread(() -> performanceHud.setSettings(applied));
                 Path current = getFilesDir().toPath().resolve("driveclub-runtime.log");
                 if (Files.exists(current)) Files.move(current, getFilesDir().toPath().resolve("driveclub-runtime.previous.log"),
                         StandardCopyOption.REPLACE_EXISTING);
@@ -143,6 +164,13 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {}
     @Override public void surfaceDestroyed(SurfaceHolder holder) {
         if (started) endRuntime("Superfície do jogo encerrada");
+    }
+
+    private void updateHudButton() {
+        int mode = performanceHud.getMode();
+        hudToggle.setContentDescription("Indicador " + PerformanceSettings.hudLabel(mode)
+                + "; toque para " + PerformanceSettings.hudLabel((mode + 1) % 3).toLowerCase(java.util.Locale.ROOT));
+        hudToggle.setTooltipText("HUD: " + PerformanceSettings.hudLabel(mode));
     }
 
     private void sendInput() {
@@ -226,11 +254,24 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     @Override public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused); if (!focused) clearInput();
     }
-    @Override protected void onPause() { clearInput(); super.onPause(); }
+    @Override protected void onResume() {
+        super.onResume();
+        if (performanceHud != null && !ending) performanceHud.start();
+    }
+    @Override protected void onPause() {
+        clearInput();
+        if (performanceHud != null) performanceHud.stop();
+        super.onPause();
+    }
+    @Override protected void onDestroy() {
+        if (performanceHud != null) performanceHud.stop();
+        super.onDestroy();
+    }
     @Override public void onBackPressed() { endRuntime("Volta à garagem"); }
     private void endRuntime(String reason) {
         if (ending) return;
         clearInput(); ending = true;
+        if (performanceHud != null) performanceHud.stop();
         log.write("Runtime", reason);
         finish();
         // Native loader exit paths and global signal handlers are deliberately confined

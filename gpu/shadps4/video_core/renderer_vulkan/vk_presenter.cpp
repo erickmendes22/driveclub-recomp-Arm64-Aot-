@@ -8,6 +8,7 @@
 #endif
 #include "bbport_frame_info.h"
 #include "bbport_launch_ready.h"
+#include "bbport_performance.h"
 #include "bbport_frametrace.h"
 #include "common/debug.h"
 #include "common/elf_info.h"
@@ -1673,6 +1674,8 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool noti
         std::scoped_lock submit_lock{Scheduler::submit_mutex};
         const bool presented = swapchain.Present();
         if (presented && notify_launcher) {
+            BbPerformance::GameFramePresented(frame->width, frame->height,
+                                              swapchain.GetWidth(), swapchain.GetHeight());
             BbLauncherReady::GameFramePresented(true, false);
         }
         if (!presented && window.GetWidth() != 0 && window.GetHeight() != 0) {

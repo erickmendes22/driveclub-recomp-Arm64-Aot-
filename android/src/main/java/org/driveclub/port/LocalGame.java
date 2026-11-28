@@ -15,7 +15,8 @@ import java.util.stream.Stream;
 /** Prepare selected folders or installed packages entirely on this device. */
 final class LocalGame {
     interface Progress { void update(int stage, String message); }
-    private static native String prepareNative(String root, Progress progress);
+    private static native String prepareNative(String root, int frameMode, int internalHeight,
+                                                int outputHeight, boolean disableMotionBlur, Progress progress);
     private static final String[] MODULES = {"sce_module/libc.prx", "sce_module/libSceFios2.prx", "libtbb.prx",
             "libfmod.prx", "libfmodstudio.prx", "iksemelGNMm.prx", "logiWheel.prx", "oskGNMm.prx"};
 
@@ -34,9 +35,9 @@ final class LocalGame {
         }
     }
 
-    private static String sourceStamp(Context context, Uri base, Uri update) throws IOException {
+    private static String sourceStamp(Context context, Uri base, Uri update, PerformanceSettings settings) throws IOException {
         StringBuilder stamp = new StringBuilder().append(BuildConfig.VERSION_CODE).append('\n')
-                .append(base).append('\n').append(update);
+                .append(base).append('\n').append(update).append('\n').append(settings.preparationKey());
         try (RuntimeFiles baseFiles = new RuntimeFiles(context, base, base);
              RuntimeFiles updateFiles = new RuntimeFiles(context, update, update)) {
             String[] inputs = {"game000.dat", "eboot.bin", "sce_sys/param.sfo", "param.sfo"};
@@ -52,23 +53,25 @@ final class LocalGame {
         return stamp.toString();
     }
 
-    private static boolean complete(Path generation) {
+    static boolean complete(Path generation, PerformanceSettings settings) {
         for (String name : new String[]{"boot-linked.bin", "content.bin", "patches.bin"})
             if (!Files.isRegularFile(generation.resolve("work/prep").resolve(name))) return false;
-        return Files.isRegularFile(generation.resolve("update/sce_sys/param.sfo"));
+        if (!Files.isRegularFile(generation.resolve("update/sce_sys/param.sfo"))) return false;
+        try { return settings.samePatches(PerformanceSettings.readPrepared(generation)); }
+        catch (IOException invalid) { return false; }
     }
 
     static synchronized Path prepare(Context context, GameLibrary library, Uri base, Uri update,
-                                     boolean refresh, PortLog log, Progress progress) throws IOException {
+                                     boolean refresh, PerformanceSettings settings, PortLog log, Progress progress) throws IOException {
         Path root = context.getNoBackupFilesDir().toPath().resolve("driveclub");
         Files.createDirectories(root);
         SharedPreferences state = context.getSharedPreferences("native-runtime", Context.MODE_PRIVATE);
         String active = state.getString("active", "");
-        String stamp = sourceStamp(context, base, update);
+        String stamp = sourceStamp(context, base, update, settings);
         if (!refresh && !active.isEmpty() && base.toString().equals(state.getString("base", ""))
                 && update.toString().equals(state.getString("update", ""))
-                && stamp.equals(state.getString("sourceStamp", "")) && complete(root.resolve(active))) {
-            if (!library.matches(base, update)) return null;
+                && stamp.equals(state.getString("sourceStamp", "")) && complete(root.resolve(active), settings)) {
+            if (!library.matches(base, update) || !settings.samePatches(PerformanceSettings.read(context))) return null;
             log.write("Preparação local", "Reutilizando arquivos preparados neste aparelho");
             library.finishPreparation(log);
             return root.resolve(active);
@@ -104,7 +107,10 @@ final class LocalGame {
             try (InputStream xml = context.getAssets().open("DriveClub.xml")) {
                 Files.copy(xml, next.resolve("patches.xml"));
             }
-            String error = prepareNative(next.toString(), progress);
+            log.write("Desempenho", settings.summary() + "\nDesfoque/DOF: "
+                    + (settings.disableMotionBlur ? "desativados" : "originais"));
+            String error = prepareNative(next.toString(), settings.frameMode, settings.internalHeight,
+                    settings.outputHeight, settings.disableMotionBlur, progress);
             if (!error.isEmpty()) throw new IOException(error);
             remove(baseDir);
             // The loader reads this small metadata file directly at startup. Game
@@ -114,8 +120,8 @@ final class LocalGame {
                     if (!item.getFileName().toString().equals("sce_sys")) remove(item);
             }
             Files.delete(next.resolve("patches.xml"));
-            if (!complete(next)) throw new IOException("A preparação local não gerou todos os arquivos necessários");
-            if (!library.matches(base, update)) return null;
+            if (!complete(next, settings)) throw new IOException("A preparação local não gerou todos os arquivos e opções necessários");
+            if (!library.matches(base, update) || !settings.samePatches(PerformanceSettings.read(context))) return null;
             published = state.edit().putString("active", next.getFileName().toString())
                     .putString("base", base.toString()).putString("update", update.toString())
                     .putString("sourceStamp", stamp).commit();

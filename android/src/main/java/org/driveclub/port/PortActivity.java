@@ -37,6 +37,7 @@ public final class PortActivity extends Activity {
     private GameLibrary library;
     private String localStatus = "Selecione a pasta do jogo ou instale um PKG. A atualização separada é opcional.";
     private java.nio.file.Path prepared;
+    private PerformanceSettings preparedSettings;
     private boolean preparing;
     private boolean gameLaunched;
     private Button play, rebuild;
@@ -202,6 +203,21 @@ public final class PortActivity extends Activity {
             graphics.addView(text("Selecionado: " + DriverManager.label(DriverManager.selected(this)), 15, WHITE, true));
             graphics.addView(text(gpu, 16, WHITE, false));
             action(graphics, "Escolher driver", this::chooseDriver);
+            PerformanceSettings options = PerformanceSettings.read(this);
+            LinearLayout performance = card("Gráficos e desempenho");
+            performance.addView(text(options.summary(), 16, WHITE, true));
+            performance.addView(text("Desfoque de movimento e profundidade: "
+                    + (options.disableMotionBlur ? "desativados" : "originais"), 14, MUTED, false));
+            performance.addView(text(preparing ? "Preparando as opções neste aparelho…"
+                    : prepared != null && options.samePatches(preparedSettings) ? "Aplicado à preparação local."
+                    : "As opções serão aplicadas ao preparar o jogo neste aparelho.", 14, MUTED, false));
+            Button configure = action(performance, "Ajustar FPS e resolução", this::choosePerformance);
+            configure.setContentDescription("Configurar gráficos e desempenho");
+            sourceActions.add(configure);
+            action(performance, "Indicador: " + PerformanceSettings.hudLabel(PerformanceSettings.readHudMode(this)),
+                    this::chooseHud);
+            action(performance, "Testar indicador de desempenho", () -> startActivity(
+                    new Intent(this, ControlsPreviewActivity.class).putExtra("performancePreview", true)));
             LinearLayout logs = card("Diagnóstico");
             action(logs, "Ver logs", this::showLog);
             action(logs, "Exportar logs", () -> startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
@@ -214,6 +230,7 @@ public final class PortActivity extends Activity {
             controls.addView(pad);
             action(card("Metadados do jogo"), "Abrir param.sfo", () -> startActivityForResult(
                     new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), SFO));
+            updateActions();
         } else {
             folderCard("Pasta do jogo", GameLibrary.BASE, BASE);
             folderCard("Atualização separada (opcional)", GameLibrary.UPDATE, UPDATE);
@@ -254,13 +271,16 @@ public final class PortActivity extends Activity {
     private void prepareLocal(boolean refresh) {
         Uri base = library.folder(GameLibrary.BASE);
         Uri update = library.effectiveUpdate();
-        if (!nativeReady || base == null || packageBusy) return;
+        if (!nativeReady || base == null || packageBusy || preparing) return;
+        PerformanceSettings options = PerformanceSettings.read(this);
         prepared = null;
+        preparedSettings = null;
         preparing = true;
         setPreparation("Verificando os arquivos locais…");
+        if (system) body();
         worker.execute(() -> {
             try {
-                java.nio.file.Path ready = LocalGame.prepare(getApplicationContext(), library, base, update, refresh, log,
+                java.nio.file.Path ready = LocalGame.prepare(getApplicationContext(), library, base, update, refresh, options, log,
                         (stage, message) -> {
                             String[] steps = {"Verificando as pastas…", "Lendo os módulos…", "Convertendo o executável…",
                                     "Vinculando os módulos…", "Preparando o conteúdo…", "Aplicando os patches…", "Preparação concluída."};
@@ -272,8 +292,14 @@ public final class PortActivity extends Activity {
                         });
                 runOnUiThread(() -> {
                     if (!isDestroyed() && library.matches(base, update)) {
-                        prepared = ready;
                         preparing = false;
+                        if (!options.samePatches(PerformanceSettings.read(this))) {
+                            setPreparation("As opções mudaram. Atualizando a preparação local…");
+                            prepareLocal(false);
+                            return;
+                        }
+                        prepared = ready;
+                        preparedSettings = ready == null ? null : options;
                         setPreparation(ready == null ? "Selecione novamente as pastas do jogo." :
                                 BuildConfig.GAME_RUNTIME ? (hostPageSize == 4096 ?
                                         "Pronto para iniciar. Os arquivos foram preparados neste aparelho." :
@@ -315,11 +341,25 @@ public final class PortActivity extends Activity {
 
     private void startGame() {
         if (prepared == null || preparing || packageBusy || !BuildConfig.GAME_RUNTIME) return;
+        if (preparedSettings == null || !preparedSettings.samePatches(PerformanceSettings.read(this))) {
+            prepareLocal(false);
+            return;
+        }
+        try {
+            if (!preparedSettings.samePatches(PerformanceSettings.readPrepared(prepared)))
+                throw new IOException("As opções da preparação mudaram. Prepare o jogo novamente.");
+        } catch (IOException error) {
+            prepared = null; preparedSettings = null;
+            notice("Desempenho", error.getMessage());
+            prepareLocal(false);
+            return;
+        }
         log.write("Execução", "Iniciando Driveclub com Bionic e FEX no processo do jogo");
         gameLaunched = true;
         startActivity(new Intent(this, GameActivity.class).putExtra("prepared", prepared.toString())
                 .putExtra("base", library.folder(GameLibrary.BASE).toString())
-                .putExtra("update", library.effectiveUpdate().toString()));
+                .putExtra("update", library.effectiveUpdate().toString())
+                .putExtra("performance", preparedSettings.preparationKey()));
     }
 
     private void folderCard(String title, String key, int request) {
@@ -382,6 +422,35 @@ public final class PortActivity extends Activity {
                         queryGraphics();
                         body();
                     } catch (IOException e) { notice("Driver", e.getMessage()); }
+                }).setNegativeButton("Fechar", null).show();
+    }
+
+    private void choosePerformance() {
+        if (preparing || packageBusy) return;
+        PerformanceSettings current = PerformanceSettings.read(this);
+        PerformanceSettingsDialog.create(this, current, selected -> {
+            if (preparing || packageBusy) { notice("Desempenho", "Aguarde a operação atual terminar."); return; }
+            if (current.samePatches(selected)) return;
+            try {
+                selected.save(this);
+                log.write("Desempenho", "Opções selecionadas: " + selected.summary());
+                prepared = null; preparedSettings = null;
+                setPreparation("Aplicando as opções de desempenho na preparação local…");
+                body();
+                prepareLocal(false);
+            } catch (IOException error) { notice("Desempenho", error.getMessage()); }
+        }).show();
+    }
+
+    private void chooseHud() {
+        String[] modes = {"Compacto", "Detalhado", "Oculto"};
+        new AlertDialog.Builder(this).setTitle("Indicador de desempenho")
+                .setSingleChoiceItems(modes, PerformanceSettings.readHudMode(this), (dialog, selected) -> {
+                    try {
+                        PerformanceSettings.saveHudMode(this, selected);
+                        dialog.dismiss();
+                        body();
+                    } catch (IOException error) { notice("HUD", error.getMessage()); }
                 }).setNegativeButton("Fechar", null).show();
     }
 
@@ -585,6 +654,7 @@ public final class PortActivity extends Activity {
         if (gameLaunched) {
             gameLaunched = false;
             worker.execute(() -> log.recordExits(this));
+            if (system) body(); // HUD preference is re-read from the runtime process's AtomicFile.
         }
     }
 

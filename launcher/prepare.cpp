@@ -7,6 +7,8 @@
 #include "prepare.h"
 
 #include <algorithm>
+#include <atomic>
+#include <charconv>
 #include <cctype>
 #include <tuple>
 #include <cstdio>
@@ -65,6 +67,26 @@ void WriteFile(const fs::path& path, const Bytes& data) {
   out.write(reinterpret_cast<const char*>(data.data()), std::streamsize(data.size()));
   out.close();
   if (!out) Fail("cannot finish writing " + path.string());
+}
+
+// Android publishes an entire new generation from Java. Within that staging
+// generation, publish each final patch/identity file only after a complete
+// write. A failure never truncates an existing destination.
+void WriteFileAtomically(const fs::path& path, const Bytes& data) {
+  static std::atomic<uint64_t> sequence{};
+  fs::path temporary;
+  do {
+    temporary = path;
+    temporary += ".tmp-" + std::to_string(sequence.fetch_add(1));
+  } while (fs::exists(temporary));
+  try {
+    WriteFile(temporary, data);
+    fs::rename(temporary, path);
+  } catch (...) {
+    std::error_code ignored;
+    fs::remove(temporary, ignored);
+    throw;
+  }
 }
 
 // ------------------------------------------------------------------------------------------
@@ -733,7 +755,7 @@ struct PatchLine {
   std::string type, address, value, hash;
 };
 struct PatchEntry {
-  std::string name, note;
+  std::string name, note, app_version, app_elf;
   bool default_on = false;
   bool always = false; // internal fix, applied whatever the launcher selects
   std::vector<PatchLine> lines;
@@ -782,6 +804,8 @@ std::vector<PatchEntry> ParsePatches(const std::string& xml) {
       PatchEntry e;
       e.name = Attr(tag, "Name");
       e.note = Attr(tag, "Note");
+      e.app_version = Attr(tag, "AppVer");
+      e.app_elf = Attr(tag, "AppElf");
       std::string on = Attr(tag, "isEnabled");
       for (auto& c : on) c = char(std::tolower(static_cast<unsigned char>(c)));
       e.default_on = on == "true";
@@ -824,43 +848,78 @@ constexpr uint64_t kPatchBase = 0x400000;
 // The bytes the runtime image holds at `offset` before patching: file data where a load segment has
 // it, zeros elsewhere (bss, padding). Empty when the range is outside the image.
 bool OriginalBytes(const SelfFile& self, uint64_t offset, uint64_t size, uint64_t image_size, Bytes* out) {
+  if (offset > image_size || size > image_size - offset) return false;
   for (const auto& p : self.ph) {
     if (p.type != 1) continue;
-    if (p.vaddr <= offset && offset + size <= p.vaddr + p.memsz) {
+    if (p.vaddr <= offset && offset - p.vaddr <= p.memsz && size <= p.memsz - (offset - p.vaddr)) {
       out->assign(size_t(size), 0);
       for (uint64_t i = 0; i < size; ++i) {
         const uint64_t rel = offset + i - p.vaddr;
-        if (rel < p.filesz && p.offset + rel < self.elf.size()) (*out)[size_t(i)] = self.elf[size_t(p.offset + rel)];
+        if (rel < p.filesz) {
+          if (p.offset > self.elf.size() || rel >= self.elf.size() - p.offset) return false;
+          (*out)[size_t(i)] = self.elf[size_t(p.offset + rel)];
+        }
       }
       return true;
     }
   }
-  if (offset + size <= image_size) {
-    out->assign(size_t(size), 0);
-    return true;
-  }
-  return false;
+  out->assign(size_t(size), 0);
+  return true;
 }
 
 Bytes CompilePatches(const std::vector<PatchEntry>& list, const std::set<std::string>* chosen, const SelfFile& self,
-                     uint64_t image_size) {
+                     uint64_t image_size, bool strict = false) {
   std::vector<std::pair<uint64_t, Bytes>> writes;
+  std::map<uint64_t, uint8_t> assigned;
+  std::set<std::string> selected_names;
   for (const auto& e : list) {
     const bool on = e.always || (chosen ? chosen->count(e.name) != 0 : e.default_on);
     if (!on) continue;
+    auto invalid = [&](const std::string& reason) {
+      if (strict) Fail("Patch '" + e.name + "' cannot be applied: " + reason);
+    };
+    if (strict) {
+      if (!selected_names.insert(e.name).second) invalid("duplicate name");
+      if (e.app_version != "01.28" || e.app_elf != "eboot.bin") invalid("requires a different executable/version");
+      if (e.lines.empty()) invalid("no byte writes");
+    }
     std::vector<std::pair<uint64_t, Bytes>> mine;
     bool skip = false;
     for (const auto& line : e.lines) {
-      if (line.type != "bytes") { skip = true; break; }
-      const uint64_t address = std::strtoull(line.address.c_str(), nullptr, 16);
-      if (address < kPatchBase) { skip = true; break; }
+      if (line.type != "bytes") { invalid("unsupported write type"); skip = true; break; }
+      uint64_t address = 0;
+      if (strict) {
+        const char* first = line.address.data();
+        const char* last = first + line.address.size();
+        if (last - first >= 2 && first[0] == '0' && (first[1] == 'x' || first[1] == 'X')) first += 2;
+        const auto parsed = std::from_chars(first, last, address, 16);
+        if (first == last || parsed.ec != std::errc() || parsed.ptr != last) invalid("invalid address");
+        size_t digits = 0;
+        for (unsigned char c : line.value) {
+          if (std::isspace(c)) continue;
+          if (!std::isxdigit(c)) invalid("invalid hexadecimal bytes");
+          ++digits;
+        }
+        if (!digits || digits % 2) invalid("invalid hexadecimal byte count");
+      } else {
+        address = std::strtoull(line.address.c_str(), nullptr, 16);
+      }
+      if (address < kPatchBase) { invalid("address below the image base"); skip = true; break; }
       const uint64_t offset = address - kPatchBase;
       Bytes data = HexBytes(line.value), before;
-      if (data.empty() || !OriginalBytes(self, offset, data.size(), image_size, &before)) { skip = true; break; }
+      if (data.empty() || !OriginalBytes(self, offset, data.size(), image_size, &before)) {
+        invalid("write outside the executable image"); skip = true; break;
+      }
       if (!line.hash.empty()) {
         std::string want = line.hash;
         for (auto& c : want) c = char(std::tolower(static_cast<unsigned char>(c)));
-        if (Fnv1a64(before) != want) { skip = true; break; }
+        if (Fnv1a64(before) != want) { invalid("original executable signature mismatch"); skip = true; break; }
+      }
+      if (strict) {
+        for (size_t i = 0; i < data.size(); ++i) {
+          const auto [it, inserted] = assigned.emplace(offset + i, data[i]);
+          if (!inserted && it->second != data[i]) invalid("conflicting overlapping byte writes");
+        }
       }
       mine.push_back({offset, std::move(data)});
     }
@@ -877,6 +936,62 @@ Bytes CompilePatches(const std::vector<PatchEntry>& list, const std::set<std::st
     out.insert(out.end(), w.second.begin(), w.second.end());
   }
   return out;
+}
+
+std::vector<PatchEntry> AndroidPatchSelection(const std::vector<PatchEntry>& list,
+                                             const PreparePatchOptions& options) {
+  (void)PreparePatchOptionsIdentity(options); // Reject invalid numeric JNI values before selecting anything.
+  std::vector<PatchEntry> selected;
+  for (const auto& e : list) if (e.always) selected.push_back(e);
+  const auto require = [&](const char* name) {
+    const PatchEntry* found = nullptr;
+    for (const auto& e : list) if (e.name == name) {
+      if (found) Fail(std::string("Duplicate Android patch: ") + name);
+      found = &e;
+    }
+    if (!found) Fail(std::string("Required Android patch is missing: ") + name);
+    PatchEntry entry = *found;
+    entry.default_on = true;
+    return entry;
+  };
+  if (options.frame_mode == 1) selected.push_back(require("60 FPS with fixed tickrate"));
+  if (options.frame_mode == 2) selected.push_back(require("60 FPS with deltatime"));
+
+  // Reuse the public desktop resolution patch locations, changing only the
+  // two little-endian dimensions. No aspect/FOV, widescreen or extra-memory
+  // patch is combined with these 16:9 profiles. 1080p is the unmodified game.
+  const auto resolution = [&](const char* name, int height) {
+    PatchEntry entry = require(name);
+    const auto dimension = [](const std::string& value) {
+      size_t digits = 0;
+      for (unsigned char c : value) {
+        if (std::isspace(c)) continue;
+        if (!std::isxdigit(c)) return false;
+        ++digits;
+      }
+      return digits == 8;
+    };
+    if (entry.lines.size() != 2 || !dimension(entry.lines[0].value) || !dimension(entry.lines[1].value) ||
+        HexBytes(entry.lines[0].value) != Bytes({0x00, 0x05, 0x00, 0x00}) ||
+        HexBytes(entry.lines[1].value) != Bytes({0xd0, 0x02, 0x00, 0x00})) {
+      Fail(std::string("Unexpected resolution patch layout: ") + name);
+    }
+    const uint32_t dimensions[] = {uint32_t(height * 16 / 9), uint32_t(height)};
+    for (unsigned i = 0; i < 2; ++i) {
+      char hex[9];
+      const uint32_t v = dimensions[i];
+      std::snprintf(hex, sizeof(hex), "%02x%02x%02x%02x", unsigned(v & 255), unsigned((v >> 8) & 255),
+                    unsigned((v >> 16) & 255), unsigned(v >> 24));
+      entry.lines[i].value = hex;
+    }
+    return entry;
+  };
+  if (options.internal_height != 1080)
+    selected.push_back(resolution("720p [1280x720] Internal resolution", options.internal_height));
+  if (options.output_height != 1080)
+    selected.push_back(resolution("720p [1280x720] Output resolution", options.output_height));
+  if (options.disable_motion_blur) selected.push_back(require("Disable motion blur and depth of field"));
+  return selected;
 }
 
 std::vector<std::string> ReadLines(const fs::path& path) {
@@ -905,6 +1020,19 @@ const ModuleSource kModules[] = {
 };
 
 }  // namespace
+
+std::string PreparePatchOptionsIdentity(const PreparePatchOptions& options) {
+  if (options.frame_mode < 0 || options.frame_mode > 2) Fail("Invalid Android frame-rate profile.");
+  if (options.internal_height != 540 && options.internal_height != 720 &&
+      options.internal_height != 900 && options.internal_height != 1080)
+    Fail("Android internal resolution must be 540p, 720p, 900p or 1080p.");
+  if (options.output_height != 720 && options.output_height != 1080)
+    Fail("Android output resolution must be 720p or 1080p (16:9).");
+  return "android-patches-v1\nframe_mode=" + std::to_string(options.frame_mode) +
+         "\ninternal_height=" + std::to_string(options.internal_height) +
+         "\noutput_height=" + std::to_string(options.output_height) +
+         "\ndisable_motion_blur=" + (options.disable_motion_blur ? "1\n" : "0\n");
+}
 
 UpdateMetadata InspectUpdateMetadata(const std::vector<uint8_t>& bytes) {
   try {
@@ -947,22 +1075,44 @@ std::string SfoField(const fs::path& param_sfo, const char* key) {
 }
 
 std::string PrepareGame(const fs::path& update, const fs::path& base, const fs::path& work, const fs::path& patch_xml,
-                        bool patches_only, const std::function<void(int, const std::string&)>& progress) {
+                        bool patches_only, const std::function<void(int, const std::string&)>& progress,
+                        const PreparePatchOptions* options) {
   try {
     const fs::path prep = work / "prep", user = work / "user";
+    const std::string options_identity = options ? PreparePatchOptionsIdentity(*options) : std::string();
+    if (options && (patches_only || (fs::exists(prep) && !fs::is_empty(prep))))
+      Fail("Android options require a new preparation generation; the active image was not changed.");
     fs::create_directories(prep);
     fs::create_directories(user);
+    std::string patch_title;
 
     // the patches only need the already converted eboot
-    auto compile_patches = [&](const SelfFile& self, uint64_t image_size) {
-      progress(5, "Compiling the patches");
+    auto compile_patches = [&](const SelfFile& self, uint64_t image_size) -> Bytes {
       const Bytes xml_bytes = ReadFile(patch_xml);
-      const auto list = ParsePatches(std::string(xml_bytes.begin(), xml_bytes.end()));
+      const std::string xml(xml_bytes.begin(), xml_bytes.end());
+      const auto list = ParsePatches(xml);
+      if (options) {
+        const size_t titles = xml.find("<TitleID>"), end = xml.find("</TitleID>", titles);
+        if (titles == std::string::npos || end == std::string::npos ||
+            xml.substr(titles, end - titles).find("<ID>" + patch_title + "</ID>") == std::string::npos)
+          Fail("The Android patch catalogue does not support this Driveclub title.");
+        return CompilePatches(AndroidPatchSelection(list, *options), nullptr, self, image_size, true);
+      }
       std::set<std::string> chosen;
       const fs::path selection = user / "patches_enabled.txt";
       const bool has_selection = fs::exists(selection);
       for (const auto& l : ReadLines(selection)) chosen.insert(l);
-      WriteFile(prep / "patches.bin", CompilePatches(list, has_selection ? &chosen : nullptr, self, image_size));
+      return CompilePatches(list, has_selection ? &chosen : nullptr, self, image_size);
+    };
+    auto publish_patches = [&](const Bytes& bytes) {
+      if (options) {
+        WriteFileAtomically(prep / "patches.bin", bytes);
+        // This is the completion marker for the exact bytes just compiled.
+        // Java publishes the whole generation only after comparing this key.
+        WriteFileAtomically(prep / "android-options.txt", Bytes(options_identity.begin(), options_identity.end()));
+      } else {
+        WriteFile(prep / "patches.bin", bytes);
+      }
     };
 
     if (patches_only) {
@@ -983,7 +1133,8 @@ std::string PrepareGame(const fs::path& update, const fs::path& base, const fs::
         p.filesz = Rd<uint64_t>(meta, pos + 32); p.memsz = Rd<uint64_t>(meta, pos + 40); p.align = Rd<uint64_t>(meta, pos + 48);
         self.ph.push_back(p);
       }
-      compile_patches(self, image_size);
+      progress(5, "Compiling the patches");
+      publish_patches(compile_patches(self, image_size));
       progress(6, "Ready");
       return "";
     }
@@ -1001,6 +1152,7 @@ std::string PrepareGame(const fs::path& update, const fs::path& base, const fs::
       return "The update folder must be DriveClub version 1.28 (its param.sfo says APP_VER " + field("APP_VER") + ", VERSION " + field("VERSION") + ").";
     }
     if (!fs::exists(base / "game000.dat")) return "The base game folder has no game000.dat.";
+    patch_title = title;
 
     progress(1, "Collecting the game modules");
     std::vector<std::pair<std::string, Module>> mods;
@@ -1023,6 +1175,10 @@ std::string PrepareGame(const fs::path& update, const fs::path& base, const fs::
     const Module main = LoadModule(update / "eboot.bin");
     const bool init_env_ret = InitEnvIsRet(libc_path);
     Image img = PrepareImage(main.self, init_env_ret, main);
+    // Validate all selected Android writes before producing a linked image.
+    // A bad catalogue/signature never becomes a silently reduced profile.
+    Bytes android_patches;
+    if (options) android_patches = compile_patches(main.self, img.size);
     WriteFile(prep / "eboot.elf", main.self.elf);
     {
       Bytes meta;
@@ -1051,7 +1207,8 @@ std::string PrepareGame(const fs::path& update, const fs::path& base, const fs::
       WriteFile(prep / "content.bin", content);
     }
 
-    compile_patches(main.self, img.size);
+    progress(5, "Compiling the patches");
+    publish_patches(options ? android_patches : compile_patches(main.self, img.size));
     progress(6, "Ready");
     return "";
   } catch (const std::exception& e) {

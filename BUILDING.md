@@ -215,13 +215,12 @@ To record a new profile after the code has changed a lot: build with `BB_PGO=gen
 
 ## Android ARM64 (Bionic and FEX)
 
-The Android 0.7 target integrates the local preparer, Driveclub loader/HLE, FEXCore,
+The Android 0.9 target integrates the local preparer, Driveclub loader/HLE, FEXCore,
 the existing shadPS4-based renderer, local FPKG installation, a bundled Turnip
 selector and analogue touch controls. It targets `arm64-v8a`, Android 11/API 30
-or later, using Bionic throughout. The 0.7 APK audit, seven host PKG tests,
-eleven synthetic import/provider tests, native ARM64/Bionic FEX regressions,
-all 2,041 declared public providers and the JPEG/PNG behavior tests passed.
-Android integration results are recorded below.
+or later, using Bionic throughout. It also includes Android performance settings
+and a HUD driven by real Vulkan presentation events. Per-version package audits,
+native execution and Android integration results are recorded below.
 Building the APK or passing synthetic tests does not
 establish that the original game reaches its menu or gameplay; that requires an
 Android device run with the user's game files and its startup log.
@@ -232,7 +231,10 @@ initialization of all seven boot modules and entry into the original game code.
 The subsequent 0.6 device log confirms that both displaced heaps now map and
 the game continues through resource, physics, audio and UI initialization and
 archive reads. It stops at the unresolved `sceKernelSetPrtAperture` import.
-Neither device run establishes menu or gameplay rendering.
+Those two device runs did not establish menu or gameplay rendering. The subsequent
+0.8 user report confirms entering the game, but not reaching a race. Its log shows
+AAudio output and race-resource requests before a fatal AvPlayer thread teardown
+exception; the 0.9 work below addresses that observed blocker.
 
 ### Build
 
@@ -410,6 +412,67 @@ Vulkan probe alone does not prove that those renderer requirements are satisfied
 
 ### Verification
 
+#### Android 0.9 video shutdown and performance controls
+
+The supplied 0.8 device log ends with `thread::detach failed: Invalid argument`
+during the transition from the attract video toward a race. AvPlayer decoder and
+demuxer functions call `Join()` on themselves; the previous shim detached the
+same `std::jthread` that an external demuxer/owner could concurrently join. Its
+error handler attempted another detach, allowing the second exception to escape.
+
+The HLE thread wrapper now gives each run a single native-handle owner. A worker's
+self-Join leaves that handle for the external owner; concurrent Join/Stop calls
+share one real join. Captured guest resources, guest TLS and the FEX context are
+cleaned before completion is published, and the owner waits for native thread
+exit. There is no timeout followed by a detach of a still-running worker. The
+host regression covers self-Join, concurrent Join/Stop, stop-callback reentry,
+restart, destruction order and 32 decoder/demuxer shutdown races: 101 workers in
+total. The same regression fails against the previous implementation. The CI
+also builds it with NDK 29 and runs it using the APK's libc++ on ARM64 Bionic.
+
+`Sistema` → `Ajustar FPS e resolução` provides these local preparation profiles:
+
+| Setting | Values | Implementation |
+| --- | --- | --- |
+| Frame rate | Original 30, fixed 60, experimental unlocked | Exactly one existing public game timing patch, paired with caps 30/60/1000 |
+| Internal scene | 960×540, 1280×720, 1600×900, 1920×1080 | Existing 16:9 resolution patch locations |
+| Game output/UI | 1280×720 or 1920×1080 | Existing 16:9 output patch |
+| Motion blur / depth of field | Original or disabled | Existing combined effect patch |
+| Android HUD | Compact, detailed, hidden | A native presentation snapshot, polled at 250 ms |
+
+The unlocked mode uses the existing deltatime patch and requests Immediate
+presentation; the Vulkan renderer reports and uses its supported fallback if
+Immediate is unavailable. It is experimental: the Windows camera/replay
+workaround is not implemented on Android, and high frame rates can affect game
+timing. The fixed 60 mode uses the engine's fixed-tick path. Attract-video pacing
+stays at 30 while that video is active and restores the configured cap afterward.
+Selecting a resolution does not implicitly enable FSR, AA or frame generation.
+
+All patch choices form the canonical `work/prep/android-options.txt` identity.
+The native preparer validates the title/version, selected patch metadata,
+original-byte signatures when supplied, address bounds and conflicting writes.
+Only a new private staging generation can receive an Android profile, and its
+identity is published after the patch file is complete. Java checks that identity
+before cache reuse/publication; the runtime reads it before initializing the GPU.
+The original game folders remain read-only. A failed preparation leaves the
+previous generation available. Forty-eight profile combinations were also
+compiled privately against the supplied 1.28 executable, with no signature,
+address or overlap failures; no game image or game-derived fixture was published.
+
+The HUD counts distinct game images only after a successful Vulkan swapchain
+presentation. Generated and reused frames are excluded. Its rolling FPS includes
+time spent waiting for another frame; after one second without a new one it shows
+zero and the elapsed stall. The detailed HUD reports the measured inter-frame
+interval, actual submitted image and surface dimensions, selected internal/output
+resolutions, configured cap and current resident process memory (RSS). These are
+not CPU/GPU execution timings, nor a guess at the scene resolution. The panel
+passes touches through to the controls. Its mode is persisted with an atomic file
+so the launcher and isolated runtime process see the same choice.
+
+Build, instrumentation and device validation are separate gates. A successful
+package or synthetic thread test does not prove that a full race is playable;
+that remains to be observed with the complete content on the Android device.
+
 #### Android 0.8 offline startup services
 
 The 0.7 device log reached the configured PRT aperture, physical aliases,
@@ -468,8 +531,9 @@ Its certificate matches the delivered 0.7 APK, package ID is
 `org.driveclub.port`, and versionCode increases from 7 to 8. All **28**
 non-signature ZIP entries match the tested CI APK; the full audit passed again
 after signing, including the exact bundled Turnip Gen8 V39-patched driver.
-Menu, first rendered game frame and gameplay remain unconfirmed until observed
-with this APK and the complete game files on the Android device.
+At delivery, menu and gameplay had not been observed. The next user report
+confirmed entering the game, while its new log identified the video-thread crash
+addressed in the 0.9 section. A race was still not reached.
 
 #### Android 0.7 startup and runtime contracts
 

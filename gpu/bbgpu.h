@@ -58,6 +58,16 @@ void bbgpu_overlay_trophy(int id, int grade, const char *title_utf8, const char 
 unsigned bbgpu_symbol_count(void);
 /* Frames presented so far (a freeze watchdog reads it). */
 unsigned long long bbgpu_flip_count(void);
+/* Distinct game frames accepted by the Vulkan swapchain. Repeated/paused and
+ * generated frames are excluded. Dimensions describe the submitted game image
+ * and the output surface, not an inferred internal scene resolution. */
+typedef struct {
+    uint64_t frame_count;
+    double fps, mean_frame_ms, frame_age_ms;
+    int32_t frame_width, frame_height, output_width, output_height;
+    int32_t state; /* 0 awaiting samples, 1 active, 2 no new frame for >= 1 s */
+} BbGpuPerformance;
+void bbgpu_performance_read(BbGpuPerformance *out);
 /* The last draws and dispatches recorded (shader hashes), for crash and freeze reports. */
 void bbgpu_print_recent_passes(void);
 /* BB_SHARED_LOG / BB_SHARED_PAD (gpu/shim/bbport_shared_log.cpp): wrapper for the call sites of the game's SystemShared

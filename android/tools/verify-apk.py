@@ -28,6 +28,8 @@ REQUIRED_EXPORTS = {
     "libdriveclub_game.so": {
         "Java_org_driveclub_port_GameActivity_runNative",
         "Java_org_driveclub_port_GameActivity_inputNative",
+        "Java_org_driveclub_port_GameActivity_performanceNative",
+        "bbgpu_performance_read",
         "Java_org_driveclub_port_DriverManager_configureNative",
     },
     "libdriveclub_vulkan.so": {

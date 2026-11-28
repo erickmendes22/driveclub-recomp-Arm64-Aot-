@@ -18,9 +18,13 @@ import java.util.Locale;
 /** The same live controls as the game, without starting native code or opening game files. */
 public final class ControlsPreviewActivity extends Activity {
     private RacingControls controls;
+    private PerformanceHud performanceHud;
+    private PerformanceHud.Source performanceSource = () -> null;
+    private Button hudToggle;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        boolean performancePreview = getIntent().getBooleanExtra("performancePreview", false);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         getWindow().setDecorFitsSystemWindows(false);
         FrameLayout root = new FrameLayout(this);
@@ -35,20 +39,23 @@ public final class ControlsPreviewActivity extends Activity {
         LinearLayout readout = new LinearLayout(this);
         readout.setOrientation(LinearLayout.VERTICAL);
         readout.setGravity(Gravity.CENTER);
-        TextView heading = text("TESTE DE CONTROLES", 17, 0xfff4f6fa);
+        TextView heading = text(performancePreview ? "PRÉVIA DO INDICADOR" : "TESTE DE CONTROLES", 17, 0xfff4f6fa);
         heading.setTypeface(android.graphics.Typeface.create("sans-serif-medium", 0));
         readout.addView(heading);
-        readout.addView(text("Sem iniciar o jogo · Direção e pedais podem ser usados juntos", 12, 0xffbfc7d4));
+        readout.addView(text(performancePreview ? "Sem iniciar o jogo · Os números aparecem ao receber frames reais"
+                : "Sem iniciar o jogo · Direção e pedais podem ser usados juntos", 12, 0xffbfc7d4));
         TextView values = text("", 15, 0xfff4f6fa);
         values.setPadding(0, dp(10), 0, 0);
         values.setTypeface(android.graphics.Typeface.MONOSPACE);
         readout.addView(values);
+        if (performancePreview) values.setVisibility(android.view.View.GONE);
         TextView instructions = text("Arraste o analógico para virar. Segure R2/L2 e deslize para baixo para dosar.\n"
                 + "MENU mostra os botões usados para navegar no jogo.", 12, 0xffbfc7d4);
         instructions.setPadding(dp(8), dp(9), dp(8), 0);
         readout.addView(instructions);
+        if (performancePreview) instructions.setVisibility(android.view.View.GONE);
         FrameLayout.LayoutParams readoutParams = new FrameLayout.LayoutParams(-1, -2, Gravity.TOP);
-        readoutParams.topMargin = dp(65);
+        readoutParams.topMargin = dp(performancePreview ? 190 : 65);
         root.addView(readout, readoutParams);
 
         controls = new RacingControls(this);
@@ -62,9 +69,29 @@ public final class ControlsPreviewActivity extends Activity {
         back.setContentDescription("Voltar à garagem");
         back.setBackgroundTintList(ColorStateList.valueOf(0x88232c38));
         back.setOnClickListener(v -> finish());
-        FrameLayout.LayoutParams backParams = new FrameLayout.LayoutParams(dp(84), dp(48), Gravity.TOP | Gravity.START);
+        LinearLayout toolbar = new LinearLayout(this);
+        toolbar.addView(back, new LinearLayout.LayoutParams(dp(84), dp(48)));
+        FrameLayout.LayoutParams backParams = new FrameLayout.LayoutParams(-2, dp(48), Gravity.TOP | Gravity.START);
         backParams.setMargins(dp(12), dp(8), 0, 0);
-        root.addView(back, backParams);
+        root.addView(toolbar, backParams);
+        if (performancePreview) {
+            hudToggle = new Button(this);
+            hudToggle.setText("HUD"); hudToggle.setAllCaps(false); hudToggle.setTextColor(Color.WHITE);
+            hudToggle.setPadding(0, 0, 0, 0); hudToggle.setMinWidth(0); hudToggle.setMinimumWidth(0);
+            hudToggle.setBackgroundTintList(ColorStateList.valueOf(0x88232c38));
+            toolbar.addView(hudToggle, new LinearLayout.LayoutParams(dp(52), dp(48)));
+            performanceHud = new PerformanceHud(this, () -> performanceSource.sample(), PerformanceSettings.read(this));
+            // A preview always opens visibly; it never rewrites the preference used in a game.
+            performanceHud.setMode(PerformanceSettings.HUD_COMPACT);
+            root.addView(performanceHud, new FrameLayout.LayoutParams(dp(250), -2, Gravity.TOP | Gravity.START));
+            updateHudButton();
+            hudToggle.setOnClickListener(v -> {
+                performanceHud.setMode((performanceHud.getMode() + 1) % 3);
+                updateHudButton();
+            });
+            root.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) ->
+                    performanceHud.positionBetween(root, toolbar, controls));
+        }
         root.setOnApplyWindowInsetsListener((v, insets) -> {
             android.graphics.Insets cutout = insets.getInsets(WindowInsets.Type.displayCutout());
             v.setPadding(cutout.left, cutout.top, cutout.right, cutout.bottom);
@@ -82,6 +109,20 @@ public final class ControlsPreviewActivity extends Activity {
 
     /** Public view surface for the preview and Android MotionEvent integration tests. */
     public RacingControls getControls() { return controls; }
+
+    PerformanceHud getPerformanceHud() { return performanceHud; }
+    // Instrumentation supplies snapshots without loading the ARM64 runtime.
+    // The normal preview source remains unavailable; it never fabricates a frame rate.
+    void setPerformanceSource(PerformanceHud.Source source) {
+        performanceSource = source;
+        if (performanceHud != null) performanceHud.refresh();
+    }
+
+    private void updateHudButton() {
+        int mode = performanceHud.getMode();
+        hudToggle.setContentDescription("Indicador " + PerformanceSettings.hudLabel(mode)
+                + "; toque para " + PerformanceSettings.hudLabel((mode + 1) % 3).toLowerCase(Locale.ROOT));
+    }
 
     private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }
     private TextView text(String value, int size, int color) {
@@ -106,6 +147,15 @@ public final class ControlsPreviewActivity extends Activity {
     }
     @Override protected void onPause() {
         if (controls != null) controls.releaseAll();
+        if (performanceHud != null) performanceHud.stop();
         super.onPause();
+    }
+    @Override protected void onResume() {
+        super.onResume();
+        if (performanceHud != null) performanceHud.start();
+    }
+    @Override protected void onDestroy() {
+        if (performanceHud != null) performanceHud.stop();
+        super.onDestroy();
     }
 }

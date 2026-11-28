@@ -28,10 +28,12 @@ adb shell wm size 1080x2160
 adb shell wm density 420
 "$adb_binary" logcat -v threadtime DriveclubControlsTest:I '*:S' >out/launcher-preview/control-test-phases.txt 2>&1 &
 controls_log_pid=$!
-phase 'Running nine Android integration tests (180-second deadline)'
+phase 'Running fourteen Android integration tests (180-second deadline)'
 timeout --foreground 180s "$adb_binary" shell am instrument -w -r org.driveclub.port.test/android.test.InstrumentationTestRunner \
     | tee out/launcher-preview/instrumentation.txt
-grep -Fq 'OK (9 tests)' out/launcher-preview/instrumentation.txt
+grep -Fq 'OK (14 tests)' out/launcher-preview/instrumentation.txt
+adb exec-out run-as org.driveclub.port cat files/performance-test-screenshots/hud-detailed-test.png \
+    >out/launcher-preview/hud-amostra-teste.png
 phase 'Opening the game library'
 adb shell am start -W -n org.driveclub.port/.PortActivity
 # Read accessibility labels and tap their bounds independently of screen density.
@@ -109,6 +111,40 @@ phase 'Checking system information'
 node 'Sistema' tap
 node 'Processador gráfico'
 adb exec-out screencap -p > out/launcher-preview/sistema.png
+phase 'Checking real patch options'
+scroll_to 'Configurar gráficos e desempenho' tap
+node 'Gráficos e desempenho'
+node '30 FPS · original'
+node '60 FPS · cadência fixa'
+node 'Desbloqueado · experimental'
+adb exec-out screencap -p >out/launcher-preview/desempenho-opcoes.png
+node 'Selecionar resolução interna' tap
+node '960 × 540'
+node '1280 × 720'
+node '1600 × 900'
+node '1920 × 1080' tap
+node 'Selecionar resolução de saída do jogo' tap
+node '1280 × 720'
+node '1920 × 1080' tap
+node 'Cancelar' tap
+phase 'Checking the performance HUD preview without a game runtime'
+scroll_to 'Testar indicador de desempenho' tap
+node 'PRÉVIA DO INDICADOR'
+node 'Indicador Compacto; toque para detalhado'
+grep -Fq 'Aguardando frames do jogo' /tmp/launcher-window.xml
+adb exec-out screencap -p >out/launcher-preview/hud-compacto.png
+node 'Indicador Compacto; toque para detalhado' tap
+node 'Indicador Detalhado; toque para oculto'
+grep -Fq 'Limite configurado' /tmp/launcher-window.xml
+adb exec-out screencap -p >out/launcher-preview/hud-detalhado.png
+node 'Indicador Detalhado; toque para oculto' tap
+node 'Indicador Oculto; toque para compacto'
+if grep -Fq 'Desempenho do jogo.' /tmp/launcher-window.xml; then
+    echo 'The hidden HUD still appears in the accessibility tree.' >&2
+    exit 1
+fi
+node 'Indicador Oculto; toque para compacto' tap
+node 'Voltar à garagem' tap
 phase 'Checking racing controls'
 scroll_to 'Testar controle na tela' tap
 node 'Mostrar botões de menu'

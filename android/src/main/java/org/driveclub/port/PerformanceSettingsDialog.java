@@ -1,0 +1,109 @@
+package org.driveclub.port;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.graphics.Typeface;
+import android.view.View;
+import android.widget.ArrayAdapter;
+import android.widget.CheckBox;
+import android.widget.LinearLayout;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
+import android.widget.ScrollView;
+import android.widget.Spinner;
+import android.widget.TextView;
+
+/** Edits only options implemented by the local patch compiler. */
+final class PerformanceSettingsDialog {
+    interface Apply { void apply(PerformanceSettings settings); }
+
+    static AlertDialog create(Activity activity, PerformanceSettings current, Apply apply) {
+        float density = activity.getResources().getDisplayMetrics().density;
+        LinearLayout form = new LinearLayout(activity);
+        form.setOrientation(LinearLayout.VERTICAL);
+        int padding = Math.round(20 * density);
+        form.setPadding(padding, Math.round(8 * density), padding, Math.round(16 * density));
+        ScrollView scroll = new ScrollView(activity);
+        scroll.addView(form);
+        label(form, "Limite e cadência", true);
+        RadioGroup modes = new RadioGroup(activity);
+        String[] frames = {"30 FPS · original", "60 FPS · cadência fixa", "Desbloqueado · experimental"};
+        int[] ids = new int[frames.length];
+        for (int i = 0; i < frames.length; ++i) {
+            RadioButton choice = new RadioButton(activity);
+            ids[i] = View.generateViewId();
+            choice.setId(ids[i]); choice.setText(frames[i]); choice.setTextSize(15);
+            choice.setMinHeight(Math.round(48 * density));
+            modes.addView(choice);
+        }
+        modes.check(ids[current.frameMode]);
+        form.addView(modes);
+        TextView timing = label(form, timingNote(current.frameMode), false);
+        modes.setOnCheckedChangeListener((group, id) -> {
+            for (int i = 0; i < ids.length; ++i) if (ids[i] == id) timing.setText(timingNote(i));
+        });
+
+        label(form, "Resolução interna", true);
+        Spinner internal = resolution(form, PerformanceSettings.INTERNAL_HEIGHTS, current.internalHeight,
+                "Selecionar resolução interna");
+        label(form, "Reduzir essa resolução diminui o trabalho de renderização.", false);
+        label(form, "Saída do jogo", true);
+        Spinner output = resolution(form, PerformanceSettings.OUTPUT_HEIGHTS, current.outputHeight,
+                "Selecionar resolução de saída do jogo");
+        label(form, "Imagem entregue pelo jogo. A superfície da tela pode ter outro tamanho.", false);
+
+        CheckBox blur = new CheckBox(activity);
+        blur.setText("Desativar desfoque de movimento e de profundidade");
+        blur.setTextSize(15);
+        blur.setMinHeight(Math.round(64 * density));
+        blur.setChecked(current.disableMotionBlur);
+        form.addView(blur);
+        label(form, "Ao aplicar, o aplicativo prepara os patches neste aparelho. As opções valem na próxima abertura do jogo.", false);
+        return new AlertDialog.Builder(activity).setTitle("Gráficos e desempenho").setView(scroll)
+                .setNegativeButton("Cancelar", null)
+                .setPositiveButton("Aplicar", (dialog, which) -> {
+                    int mode = current.frameMode;
+                    for (int i = 0; i < ids.length; ++i) if (modes.getCheckedRadioButtonId() == ids[i]) mode = i;
+                    apply.apply(new PerformanceSettings(mode,
+                            PerformanceSettings.INTERNAL_HEIGHTS[internal.getSelectedItemPosition()],
+                            PerformanceSettings.OUTPUT_HEIGHTS[output.getSelectedItemPosition()], blur.isChecked()));
+                }).create();
+    }
+
+    private static String timingNote(int mode) {
+        return mode == PerformanceSettings.FIXED_60
+                ? "Cadência de simulação fixa em 60. Se o aparelho não acompanhar, o jogo pode ficar lento."
+                : mode == PerformanceSettings.UNLOCKED
+                ? "Experimental: pode afetar câmera, replays e temporização, sobretudo acima de 120 FPS."
+                : "Preserva a cadência original do jogo. O limite não garante que o aparelho atinja 30 FPS.";
+    }
+
+    private static TextView label(LinearLayout parent, String value, boolean title) {
+        TextView text = new TextView(parent.getContext());
+        text.setText(value); text.setTextSize(title ? 16 : 13);
+        text.setTextColor(title ? 0xfffafafa : 0xffc0c1ca);
+        if (title) text.setTypeface(Typeface.create("sans-serif-medium", 0));
+        float d = parent.getResources().getDisplayMetrics().density;
+        text.setPadding(0, Math.round((title ? 14 : 4) * d), 0, Math.round(5 * d));
+        parent.addView(text, new LinearLayout.LayoutParams(-1, -2));
+        return text;
+    }
+
+    private static Spinner resolution(LinearLayout parent, int[] heights, int selected, String description) {
+        String[] labels = new String[heights.length];
+        int selection = 0;
+        for (int i = 0; i < heights.length; ++i) {
+            labels[i] = PerformanceSettings.resolutionLabel(heights[i]);
+            if (heights[i] == selected) selection = i;
+        }
+        Spinner spinner = new Spinner(parent.getContext());
+        ArrayAdapter<String> adapter = new ArrayAdapter<>(parent.getContext(), android.R.layout.simple_spinner_item, labels);
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        spinner.setAdapter(adapter);
+        spinner.setSelection(selection);
+        spinner.setContentDescription(description);
+        parent.addView(spinner, new LinearLayout.LayoutParams(-1,
+                Math.round(48 * parent.getResources().getDisplayMetrics().density)));
+        return spinner;
+    }
+}
