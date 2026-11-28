@@ -30,7 +30,8 @@ public final class PortActivity extends Activity {
     static boolean nativeAvailable() { return nativeReady; }
     private long hostPageSize;
 
-    private static final int SFO = 1, BASE = 2, UPDATE = 3, EXPORT_LOG = 4, INSTALL_PKG = 5;
+    private static final int SFO = 1, BASE = 2, UPDATE = 3, EXPORT_LOG = 4, INSTALL_PKG = 5,
+            IMPORT_DRIVER = 6;
     private static final int BG = 0xff101116, PANEL = 0xff202128, RED = 0xffff394e,
             WHITE = 0xfffafafa, MUTED = 0xffc0c1ca;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
@@ -50,6 +51,9 @@ public final class PortActivity extends Activity {
     private String packageStatus = "Instale o jogo base ou uma atualização a partir de um arquivo PKG local.";
     private int packageProgress;
     private long graphicsQuery;
+    private boolean driverBusy;
+    private String driverStatus;
+    private String selectedDriverName = "Consultando…";
     private TextView preparation;
     private PortLog log;
     private LinearLayout page, tabs, content;
@@ -200,9 +204,17 @@ public final class PortActivity extends Activity {
             if (hostPageSize != 4096)
                 device.addView(text("O renderizador desta versão exige páginas de 4 KB.", 14, RED, false));
             LinearLayout graphics = card("Processador gráfico");
-            graphics.addView(text("Selecionado: " + DriverManager.label(DriverManager.selected(this)), 15, WHITE, true));
+            graphics.addView(text("Selecionado: " + selectedDriverName, 15, WHITE, true));
             graphics.addView(text(gpu, 16, WHITE, false));
-            action(graphics, "Escolher driver", this::chooseDriver);
+            graphics.addView(text("A troca de driver vale para a próxima abertura do jogo.", 14, MUTED, false));
+            sourceActions.add(action(graphics, "Selecionar driver", this::chooseDriver));
+            sourceActions.add(action(graphics, "Adicionar driver (.zip)", this::addDriver));
+            if (driverBusy) {
+                graphics.addView(text(driverStatus, 14, MUTED, false));
+                ProgressBar progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+                progress.setIndeterminate(true);
+                graphics.addView(progress, -1, dp(12));
+            }
             PerformanceSettings options = PerformanceSettings.read(this);
             LinearLayout performance = card("Gráficos e desempenho");
             performance.addView(text(options.summary(), 16, WHITE, true));
@@ -328,10 +340,10 @@ public final class PortActivity extends Activity {
     }
 
     private void updateActions() {
-        enabled(play, nativeReady && BuildConfig.GAME_RUNTIME && hostPageSize == 4096 && prepared != null && !preparing && !packageBusy);
-        enabled(rebuild, nativeReady && !preparing && !packageBusy && library.folder(GameLibrary.BASE) != null);
-        enabled(installButton, !packageBusy && !preparing);
-        for (Button button : sourceActions) enabled(button, !packageBusy && !preparing);
+        enabled(play, nativeReady && BuildConfig.GAME_RUNTIME && hostPageSize == 4096 && prepared != null && !preparing && !packageBusy && !driverBusy);
+        enabled(rebuild, nativeReady && !preparing && !packageBusy && !driverBusy && library.folder(GameLibrary.BASE) != null);
+        enabled(installButton, !packageBusy && !preparing && !driverBusy);
+        for (Button button : sourceActions) enabled(button, !packageBusy && !preparing && !driverBusy);
         enabled(cancelInstallButton, packageBusy && !cancelInstall.get());
     }
 
@@ -340,7 +352,7 @@ public final class PortActivity extends Activity {
     }
 
     private void startGame() {
-        if (prepared == null || preparing || packageBusy || !BuildConfig.GAME_RUNTIME) return;
+        if (prepared == null || preparing || packageBusy || driverBusy || !BuildConfig.GAME_RUNTIME) return;
         if (preparedSettings == null || !preparedSettings.samePatches(PerformanceSettings.read(this))) {
             prepareLocal(false);
             return;
@@ -388,23 +400,30 @@ public final class PortActivity extends Activity {
     }
 
     private void queryGraphics() {
-        if (!nativeReady) return;
+        if (!nativeReady) {
+            selectedDriverName = DriverManager.label(this, DriverManager.selected(this));
+            gpu = "Biblioteca nativa indisponível. Consulte os logs.";
+            if (system) body();
+            return;
+        }
         final long query = ++graphicsQuery;
         final String choice = DriverManager.selected(this);
-        gpu = "Consultando " + DriverManager.label(choice) + "…";
+        gpu = "Consultando o driver…";
         worker.execute(() -> {
             String result;
+            String label = DriverManager.label(this, choice);
             try {
                 DriverManager.configure(this, log, choice);
-                log.write("Vulkan", "Consultando dispositivos com " + DriverManager.label(choice));
+                log.write("Vulkan", "Consultando dispositivos com " + label);
                 result = probeGraphics();
             } catch (IOException | RuntimeException | LinkageError e) {
                 result = "Não foi possível iniciar o driver selecionado: " + e.getMessage();
             }
-            log.write("Vulkan", DriverManager.label(choice) + ": " + result);
+            log.write("Vulkan", label + ": " + result);
             String value = result;
             runOnUiThread(() -> {
                 if (query != graphicsQuery || isDestroyed()) return;
+                selectedDriverName = label;
                 gpu = value;
                 if (system) body();
             });
@@ -412,17 +431,102 @@ public final class PortActivity extends Activity {
     }
 
     private void chooseDriver() {
-        String[] labels = {DriverManager.TURNIP_LABEL + " (incluído)", "Driver do sistema"};
-        int selected = DriverManager.SYSTEM.equals(DriverManager.selected(this)) ? 1 : 0;
-        new AlertDialog.Builder(this).setTitle("Driver Vulkan")
-                .setSingleChoiceItems(labels, selected, (dialog, index) -> {
-                    try {
-                        DriverManager.select(this, index == 0 ? DriverManager.TURNIP : DriverManager.SYSTEM);
-                        dialog.dismiss();
-                        queryGraphics();
-                        body();
-                    } catch (IOException e) { notice("Driver", e.getMessage()); }
-                }).setNegativeButton("Fechar", null).show();
+        driverTask("Consultando os drivers instalados…", () -> DriverManager.list(this), drivers -> {
+            String selected = DriverManager.selected(this);
+            String[] labels = new String[drivers.size()];
+            for (int i = 0; i < drivers.size(); ++i) {
+                DriverManager.Driver driver = drivers.get(i);
+                labels[i] = driver.name
+                        + (driver.imported && driver.version != null && !driver.version.isEmpty() ? "\n" + driver.version : "")
+                        + (driver.id.equals(selected) ? " · selecionado" : "")
+                        + (driver.available ? "" : " · indisponível");
+            }
+            new AlertDialog.Builder(this).setTitle("Drivers Vulkan")
+                    .setItems(labels, (dialog, index) -> showDriver(drivers.get(index), false))
+                    .setPositiveButton("Adicionar (.zip)", (dialog, which) -> addDriver())
+                    .setNegativeButton("Fechar", null).show();
+        });
+    }
+
+    private void addDriver() {
+        if (driverBusy || preparing || packageBusy) return;
+        try {
+            startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                    .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), IMPORT_DRIVER);
+        } catch (RuntimeException error) { notice("Driver", "Não foi possível abrir o seletor de arquivos: " + error.getMessage()); }
+    }
+
+    private void importDriver(Uri uri) {
+        driverTask("Importando e verificando o pacote do driver…",
+                () -> DriverManager.importDriver(this, uri, log), driver -> showDriver(driver, true));
+    }
+
+    private void showDriver(DriverManager.Driver driver, boolean importedNow) {
+        StringBuilder description = new StringBuilder(driver.name);
+        if (driver.version != null && !driver.version.isEmpty()) description.append("\nVersão: ").append(driver.version);
+        if (driver.author != null && !driver.author.isEmpty()) description.append("\nAutor: ").append(driver.author);
+        if (driver.description != null && !driver.description.isEmpty()) description.append("\n\n").append(driver.description);
+        if (!driver.available) description.append("\n\n").append(driver.unavailableReason);
+        else description.append(importedNow ? "\n\nDriver adicionado. Selecione Usar driver para ativá-lo."
+                : "\n\nA seleção será usada na próxima abertura do jogo.");
+        AlertDialog.Builder dialog = new AlertDialog.Builder(this)
+                .setTitle(importedNow ? "Driver adicionado" : "Driver Vulkan")
+                .setMessage(description.toString()).setNegativeButton("Fechar", null);
+        if (driver.available) dialog.setPositiveButton("Usar driver", (value, which) ->
+                driverTask("Validando o driver neste aparelho…", () -> {
+                    DriverManager.activate(this, driver.id, log);
+                    return driver;
+                }, activated -> {
+                    selectedDriverName = activated.name;
+                    queryGraphics();
+                    if (system) body();
+                    Toast.makeText(this, "Driver selecionado: " + activated.name, Toast.LENGTH_LONG).show();
+                }));
+        if (driver.imported) dialog.setNeutralButton("Remover", (value, which) ->
+                new AlertDialog.Builder(this).setTitle("Remover driver?")
+                        .setMessage("Remover " + driver.name + " do aplicativo? Se estiver selecionado, o driver padrão será restaurado.")
+                        .setNegativeButton("Cancelar", null).setPositiveButton("Remover", (confirm, button) ->
+                                driverTask("Removendo o driver…", () -> {
+                                    DriverManager.remove(this, driver.id, log);
+                                    return driver.name;
+                                }, name -> {
+                                    queryGraphics();
+                                    if (system) body();
+                                    Toast.makeText(this, "Driver removido: " + name, Toast.LENGTH_LONG).show();
+                                })).show());
+        dialog.show();
+    }
+
+    private interface DriverWork<T> { T run() throws IOException; }
+
+    /** All ZIP reads, hashes and native driver validation stay off the UI thread. */
+    private <T> void driverTask(String status, DriverWork<T> task, java.util.function.Consumer<T> completed) {
+        // A document picker can return after Android recreates this activity.
+        // Queue its result behind local preparation instead of dropping the URI.
+        if (driverBusy || packageBusy || isFinishing() || isDestroyed()) return;
+        driverBusy = true;
+        driverStatus = status;
+        if (system) body(); else updateActions();
+        worker.execute(() -> {
+            T result = null;
+            String failure = null;
+            try { result = task.run(); }
+            catch (IOException | RuntimeException | LinkageError error) {
+                failure = error.getMessage() == null ? "Não foi possível concluir a operação do driver." : error.getMessage();
+                log.write("Driver", failure);
+            }
+            T value = result;
+            String message = failure;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                driverBusy = false;
+                driverStatus = null;
+                if (system) body(); else updateActions();
+                if (message == null) completed.accept(value);
+                else Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+            });
+        });
     }
 
     private void choosePerformance() {
@@ -597,6 +701,8 @@ public final class PortActivity extends Activity {
             body();
         } else if (request == INSTALL_PKG) {
             inspectPackage(uri);
+        } else if (request == IMPORT_DRIVER) {
+            importDriver(uri);
         } else if (request == SFO) worker.execute(() -> {
             String status;
             try { status = library.inspectFile(uri); }

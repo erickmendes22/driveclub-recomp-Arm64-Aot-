@@ -27,8 +27,8 @@ static u32 ShaderBinaryVersion() {
         // 82: four-phase convex repeat sampling without the coarsest-mip mean/gain.
         // 83: vehicle motion vectors for DLSS (the motion shaders changed).
         // 84: floating-point atomic fallback branches before modifying memory.
-        // 85: synchronize LDS exchanges in partial GCN waves and divergent control flow.
-        return (85u << 16) +
+        // 86: atomically record BDA faults without losing concurrent page requests.
+        return (86u << 16) +
                (BbSettings::Get().startup_texture_repetition ? 1024u : 0u) +
                (nan && std::atoi(nan) != 0 ? 1u : 0u) +
                (undef && std::atoi(undef) != 0 ? 2u : 0u) +

@@ -687,9 +687,10 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
             NotePendingGpuWrite(address, size);
             continue;
         }
-        // The stream path of BufferCache::ObtainBuffer, taken here: small, read-only, not
-        // written by the GPU (now or by work still queued for the recording thread).
-        if (size == 0 || size > VideoCore::BufferCache::STREAM_THRESHOLD ||
+        // Match BufferCache's ordinary-buffer stream path. A formatted buffer
+        // can alias a GPU-written image or metadata even if this buffer tracker
+        // is clean; leave its synchronization to the cache-owning thread.
+        if (desc.is_formatted || size == 0 || size > VideoCore::BufferCache::STREAM_THRESHOLD ||
             buffer_cache.IsRegionGpuModified(address, size) || PendingWriteOverlaps(address, size)) {
             continue;
         }
@@ -2780,8 +2781,15 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {
             if (logged++ < 8) {
                 LOG_WARNING(Render_Vulkan,
                             "Compute image copy fallback: source buffer 0 at {:#x}, {} bytes "
-                            "has no uniquely readable cached image (dirty/unmodified or ambiguous)",
-                            buf0.base_address, buf0.GetSize());
+                            "has no uniquely readable cached image (dirty/unmodified or ambiguous); "
+                            "shader={:#x} dispatch={}x{}x{} local={}x{}x{} dst={:#x} "
+                            "src_format={}/{} dst_format={}/{}",
+                            buf0.base_address, buf0.GetSize(), info.pgm_hash,
+                            cs_pgm.dim_x, cs_pgm.dim_y, cs_pgm.dim_z,
+                            cs_pgm.num_thread_x.full, cs_pgm.num_thread_y.full, cs_pgm.num_thread_z.full,
+                            buf1.base_address, static_cast<u32>(buf0.GetDataFmt()),
+                            static_cast<u32>(buf0.GetNumberFmt()), static_cast<u32>(buf1.GetDataFmt()),
+                            static_cast<u32>(buf1.GetNumberFmt()));
             }
         }
         return false;
@@ -2795,8 +2803,15 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {
             if (logged++ < 8) {
                 LOG_WARNING(Render_Vulkan,
                             "Compute image copy fallback: source buffer 1 at {:#x}, {} bytes "
-                            "has no uniquely readable cached image (dirty/unmodified or ambiguous)",
-                            buf1.base_address, buf1.GetSize());
+                            "has no uniquely readable cached image (dirty/unmodified or ambiguous); "
+                            "shader={:#x} dispatch={}x{}x{} local={}x{}x{} dst={:#x} "
+                            "src_format={}/{} dst_format={}/{}",
+                            buf1.base_address, buf1.GetSize(), info.pgm_hash,
+                            cs_pgm.dim_x, cs_pgm.dim_y, cs_pgm.dim_z,
+                            cs_pgm.num_thread_x.full, cs_pgm.num_thread_y.full, cs_pgm.num_thread_z.full,
+                            buf0.base_address, static_cast<u32>(buf1.GetDataFmt()),
+                            static_cast<u32>(buf1.GetNumberFmt()), static_cast<u32>(buf0.GetDataFmt()),
+                            static_cast<u32>(buf0.GetNumberFmt()));
             }
         }
         return false;

@@ -1298,8 +1298,8 @@ bool BufferCache::IsHostWrittenBuffer(const Buffer* buffer) const noexcept {
     return buffer == &stream_buffer;
 }
 
-std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 size,
-                                                        bool is_written, bool is_texel_buffer) {
+std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 size, bool is_written,
+                                                    bool is_texel_buffer, BufferRequest request) {
     BB_PIPE_CHECK("BufferCache::ObtainBuffer");
     BbStats::CheckCeConflict(device_addr, size, "a buffer binding");
     const bool stats = BufferStatsEnabled();
@@ -1307,8 +1307,13 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         PrintBufferStats();
         NoteHotUse(device_addr, size);
     }
-    // For read-only buffers use device local stream buffer to reduce renderpass breaks.
-    if (!is_written && size <= STREAM_THRESHOLD && !IsRegionGpuModified(device_addr, size)) {
+    // Small ordinary buffers can be copied from guest memory. Formatted buffers
+    // may instead read GPU-owned image texels or compression metadata: image
+    // writes are not reflected by the buffer memory tracker. They must reach
+    // SynchronizeMemoryFromImage even when the buffer range has no GPU writes.
+    if (request == BufferRequest::AllowStream && !is_written && !is_texel_buffer &&
+        size <= STREAM_THRESHOLD &&
+        !IsRegionGpuModified(device_addr, size)) {
         if (stats) {
             auto& region = Stats().regions[RegionKey(device_addr)];
             ++region.stream_count;
@@ -1817,6 +1822,19 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
     }
     auto& tile_manager = texture_cache.GetTileManager();
     tile_manager.TileImage(image, buffer_copies, arena, arena_offset);
+    if (size <= STREAM_THRESHOLD) {
+        static std::atomic<u32> small_image_read_reports{};
+        if (small_image_read_reports.fetch_add(1, std::memory_order_relaxed) < 8) {
+            LOG_WARNING(Render_Vulkan,
+                        "Small texel buffer synchronized from GPU image: addr={:#x}, "
+                        "requested_bytes={}, image_bytes={}, uid={}, {} {}x{} pitch={} "
+                        "mips={} tile={} (first 8 small-image reads logged)",
+                        device_addr, size, image.info.guest_size, image.image_uid,
+                        vk::to_string(image.info.pixel_format), image.info.size.width,
+                        image.info.size.height, image.info.pitch, image.info.resources.levels,
+                        static_cast<u32>(image.info.tile_mode));
+        }
+    }
     return true;
 }
 

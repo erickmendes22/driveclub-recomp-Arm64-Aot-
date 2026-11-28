@@ -34,10 +34,10 @@ adb shell wm size 1080x2160
 adb shell wm density 420
 "$adb_binary" logcat -v threadtime DriveclubControlsTest:I '*:S' >out/launcher-preview/control-test-phases.txt 2>&1 &
 controls_log_pid=$!
-phase 'Running fifteen Android integration tests (180-second deadline)'
+phase 'Running twenty-one Android integration tests (180-second deadline)'
 timeout --foreground 180s "$adb_binary" shell am instrument -w -r org.driveclub.port.test/android.test.InstrumentationTestRunner \
     | tee out/launcher-preview/instrumentation.txt
-grep -Fq 'OK (15 tests)' out/launcher-preview/instrumentation.txt
+grep -Fq 'OK (21 tests)' out/launcher-preview/instrumentation.txt
 phase 'Opening the game library'
 adb shell am start -W -n org.driveclub.port/.PortActivity
 # Read accessibility labels and tap their bounds independently of screen density.
@@ -115,6 +115,23 @@ phase 'Checking system information'
 node 'Sistema' tap
 node 'Processador gráfico'
 adb exec-out screencap -p > out/launcher-preview/sistema.png
+phase 'Checking custom Vulkan driver selection and the ZIP picker'
+scroll_to 'Selecionar driver' tap
+node 'Drivers Vulkan'
+grep -Fq 'Turnip Gen8 V39-patched' /tmp/launcher-window.xml
+grep -Fq 'Driver do sistema' /tmp/launcher-window.xml
+adb exec-out screencap -p >out/launcher-preview/drivers-instalados.png
+node 'Fechar' tap
+scroll_to 'Adicionar driver (.zip)' tap
+for attempt in 1 2 3 4 5; do
+    adb shell uiautomator dump /sdcard/launcher-window.xml >/dev/null
+    adb pull /sdcard/launcher-window.xml /tmp/launcher-window.xml >/dev/null
+    if grep -qi 'package="[^"]*documentsui"' /tmp/launcher-window.xml; then break; fi
+    sleep 1
+done
+grep -qi 'package="[^"]*documentsui"' /tmp/launcher-window.xml
+adb exec-out screencap -p >out/launcher-preview/driver-importar.png
+adb shell input keyevent BACK
 phase 'Checking real patch options'
 scroll_to 'Configurar gráficos e desempenho' tap
 node 'Gráficos e desempenho'

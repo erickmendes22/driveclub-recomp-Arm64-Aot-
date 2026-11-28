@@ -145,10 +145,16 @@ public:
     /// Flushes any GPU modified buffer in the logical page range back to CPU memory.
     void ReadMemory(VAddr device_addr, u64 size, bool is_write = false, bool assume_locks = false);
 
-    /// Finds a buffer for the specified region.
-    [[nodiscard]] std::pair<const Buffer*, u64> ObtainBuffer(VAddr device_addr, u32 size,
-                                                             bool is_written,
-                                                             bool is_texel_buffer = false);
+    enum class BufferRequest {
+        AllowStream,
+        RequireResident,
+    };
+
+    /// Finds a buffer for the specified region. BDA fault resolution requires
+    /// arena residency; a transient stream upload cannot populate the page table.
+    [[nodiscard]] std::pair<const Buffer*, u64> ObtainBuffer(
+        VAddr device_addr, u32 size, bool is_written, bool is_texel_buffer = false,
+        BufferRequest request = BufferRequest::AllowStream);
 
     /// Attempts to obtain a buffer without modifying the cache contents.
     [[nodiscard]] std::pair<const Buffer*, u64> ObtainBufferForImage(VAddr device_addr, u32 size);

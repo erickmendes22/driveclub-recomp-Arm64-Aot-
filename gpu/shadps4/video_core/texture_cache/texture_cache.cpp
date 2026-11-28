@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <map>
 #include <tuple>
 #include <vector>
@@ -887,9 +888,29 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
 ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure_valid,
                                          bool* has_registered_image, const char* purpose) {
     ImageIds image_ids;
+    size_t registered_candidates = 0;
     if (has_registered_image) {
         *has_registered_image = false;
     }
+    const auto describe_candidate = [](size_t index, const Image& image) {
+        const auto& info = image.info;
+        LOG_WARNING(Render_Vulkan,
+                    "  alias {} uid={} range=[{:#x},{:#x}) {} {}x{}x{} pitch={} "
+                    "mips={} layers={} samples={} tile={} mip0_bytes={:#x} "
+                    "cpu_dirty={} gpu_dirty={} maybe_cpu_dirty={} gpu_modified={} "
+                    "safe_to_download={} last_tick={} render_target={} depth_target={}",
+                    index, image.image_uid, info.guest_address,
+                    info.guest_address + info.guest_size, vk::to_string(info.pixel_format),
+                    info.size.width, info.size.height, info.size.depth, info.pitch,
+                    info.resources.levels, info.resources.layers, info.num_samples,
+                    static_cast<u32>(info.tile_mode), info.mips_layout[0].size,
+                    True(image.flags & ImageFlagBits::CpuDirty),
+                    True(image.flags & ImageFlagBits::GpuDirty),
+                    True(image.flags & ImageFlagBits::MaybeCpuDirty),
+                    True(image.flags & ImageFlagBits::GpuModified), image.SafeToDownload(),
+                    image.tick_accessed_last, bool(image.usage.render_target),
+                    bool(image.usage.depth_target));
+    };
     // bbport (upstream shadPS4 #5240): only images that start at `address` qualify, and an image is registered on
     // every page it covers, its first one included: that page alone holds all of them. Walking every page of a
     // large texel buffer range cost tens of microseconds per bind (inFAMOUS: 23.2 -> 30.7 FPS).
@@ -899,6 +920,7 @@ ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure
             if (image.info.guest_address != address) {
                 continue;
             }
+            ++registered_candidates;
             if (has_registered_image) {
                 *has_registered_image = true;
             }
@@ -934,28 +956,54 @@ ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure
                         scheduler.CurrentTick());
             const size_t limit = std::min<size_t>(image_ids.size(), 8);
             for (size_t i = 0; i < limit; ++i) {
-                const Image& image = slot_images[image_ids[i]];
-                const auto& info = image.info;
-                LOG_WARNING(Render_Vulkan,
-                            "  alias {} uid={} range=[{:#x},{:#x}) {} {}x{}x{} pitch={} "
-                            "mips={} layers={} samples={} tile={} mip0_bytes={:#x} "
-                            "cpu_dirty={} gpu_dirty={} maybe_cpu_dirty={} gpu_modified={} "
-                            "safe_to_download={} last_tick={} render_target={} depth_target={}",
-                            i, image.image_uid, info.guest_address,
-                            info.guest_address + info.guest_size, vk::to_string(info.pixel_format),
-                            info.size.width, info.size.height, info.size.depth, info.pitch,
-                            info.resources.levels, info.resources.layers, info.num_samples,
-                            static_cast<u32>(info.tile_mode), info.mips_layout[0].size,
-                            True(image.flags & ImageFlagBits::CpuDirty),
-                            True(image.flags & ImageFlagBits::GpuDirty),
-                            True(image.flags & ImageFlagBits::MaybeCpuDirty),
-                            True(image.flags & ImageFlagBits::GpuModified), image.SafeToDownload(),
-                            image.tick_accessed_last, bool(image.usage.render_target),
-                            bool(image.usage.depth_target));
+                describe_candidate(i, slot_images[image_ids[i]]);
             }
         } else if (miss == 9 || miss % 4096 == 0) {
             LOG_WARNING(Render_Vulkan,
                         "Image copy alias misses total={}; further candidate details suppressed", miss);
+        }
+    } else if (ensure_valid && registered_candidates != 0) {
+        // These candidates were filtered out before alias selection. Keep this
+        // reason separate from ambiguous shapes, and sample distinct ranges so
+        // a repeating early read cannot consume every diagnostic slot.
+        struct UnreadableReports {
+            std::atomic<u64> misses{};
+            std::mutex mutex;
+            std::array<std::pair<VAddr, size_t>, 8> ranges{};
+            size_t used = 0;
+        };
+        static UnreadableReports reports;
+        const u64 miss = reports.misses.fetch_add(1, std::memory_order_relaxed) + 1;
+        bool report_details = false;
+        {
+            std::scoped_lock lock{reports.mutex};
+            const auto range = std::pair{address, size};
+            const auto end = reports.ranges.begin() + reports.used;
+            if (reports.used < reports.ranges.size() &&
+                std::find(reports.ranges.begin(), end, range) == end) {
+                reports.ranges[reports.used++] = range;
+                report_details = true;
+            }
+        }
+        if (report_details) {
+            LOG_WARNING(Render_Vulkan,
+                        "Image range has no GPU-readable candidate: addr={:#x}, size={:#x}, "
+                        "registered={}, purpose={}, tick={}, misses={} "
+                        "(first 8 distinct unreadable ranges logged)",
+                        address, size, registered_candidates, purpose, scheduler.CurrentTick(), miss);
+            if (const auto it = page_table.find(address >> Traits::PageBits); it != nullptr) {
+                size_t index = 0;
+                for (const ImageId id : *it) {
+                    const Image& image = slot_images[id];
+                    if (image.info.guest_address == address && index < 8) {
+                        describe_candidate(index++, image);
+                    }
+                }
+            }
+        } else if (miss % 4096 == 0) {
+            LOG_WARNING(Render_Vulkan,
+                        "Image ranges without a GPU-readable candidate total={}; "
+                        "repeated candidate details suppressed", miss);
         }
     }
     return {};
