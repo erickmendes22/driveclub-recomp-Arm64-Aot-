@@ -215,19 +215,21 @@ To record a new profile after the code has changed a lot: build with `BB_PGO=gen
 
 ## Android ARM64 (Bionic and FEX)
 
-The Android 0.10 target integrates the local preparer, Driveclub loader/HLE, FEXCore,
-the existing shadPS4-based renderer, local FPKG installation, a bundled Turnip
-selector and analogue touch controls. It targets `arm64-v8a`, Android 11/API 30
-or later, using Bionic throughout. It also includes Android performance settings
-and a HUD driven by real Vulkan presentation events. Per-version package audits,
-native execution and Android integration results are recorded below.
-Building the APK or passing synthetic tests does not
-establish that the original game reaches its menu or gameplay; that requires an
-Android device run with the user's game files and its startup log. The supplied
-0.9 screenshot now confirms an actual race on Android 16 / Adreno 840, with
-rectangular rendering corruption and a reported non-updating Android FPS HUD.
-The 0.10 changes address the controls, HUD and concrete renderer hazards below;
-their visual result during a race still requires a device run.
+The Android 0.12 target integrates the local preparer, Driveclub loader/HLE, FEXCore,
+the existing shadPS4-based renderer, local FPKG installation, Vulkan driver selection
+and ZIP import, and analogue touch controls. It targets `arm64-v8a`, Android 11/API 30
+or later, using Bionic throughout. It includes the bundled Turnip Gen8 V39-patched
+driver, performance settings and a HUD driven by real Vulkan presentation events.
+Per-version package audits, native execution and Android integration results are
+recorded below.
+
+The supplied 0.9 screenshot confirms an actual race on Android 16 / Adreno 840,
+with rectangular rendering corruption and a reported non-updating Android FPS HUD.
+The subsequent 0.10 log confirms that game-frame samples reach the FPS counter;
+the user reports that scene/texture corruption still persists in 0.11. Version
+0.12 addresses reproduced buffer synchronization and BDA residency defects and
+adds imported-driver management. Its CI results and signed APK are verified below;
+the visual result during a race still requires a run on the user's device.
 
 The supplied 0.5 device log confirms local preparation of update 1.28, loading
 Turnip Gen8 V39-patched on Adreno 840, creation of the native Vulkan swapchain,
@@ -366,20 +368,25 @@ are supported within the integration's size limits.
 ### Graphics selection and controls
 
 The ARM64 build defaults to **Turnip Gen8 V39-patched**. In **Sistema → Processador
-gráfico → Escolher driver**, select the included Turnip or **Driver do sistema**.
-The x86_64 launcher test build defaults to the system driver and cannot load the
-ARM64 Turnip library. The app bundles the exact `Turnip_Gen8_V39_Patched.zip`
-release asset as `assets/drivers/turnip-gen8-v39-patched/driver.zip`, preserving
-the upstream ZIP and checking its SHA-256 before installation. It contains
-`libvulkan_freedreno.so`; it is a Vulkan HAL loaded through the pinned AdrenoTools
-integration, not a replacement system `libvulkan.so`.
+gráfico → Selecionar driver**, select the bundled Turnip, **Driver do sistema** or
+an imported driver. **Adicionar driver (.zip)** opens Android's file picker for a
+local driver package. After import, inspect the driver details and use **Usar
+driver** to validate and save the choice. Importing a package alone does not
+activate it. The saved choice applies to the next game launch. **Remover** is
+available for imported drivers; removing the selected one restores the default
+choice. Files used by a loaded driver remain available until the processes that
+loaded it exit. The x86_64 launcher test build uses the system driver and cannot
+activate ARM64 custom drivers.
 
-The launcher probe and game renderer use the selected loader, including direct
-Vulkan calls. A failed custom-driver load is reported and blocks that choice;
-it never silently switches to the system driver. Choosing the system driver
-explicitly remains available. Bundling Turnip does not establish compatibility
-with a particular GPU or Android version; the exact asset's ABI note and release
-metadata differ, as recorded in its `NOTICE.txt`.
+The app bundles the exact `Turnip_Gen8_V39_Patched.zip` release asset as
+`assets/drivers/turnip-gen8-v39-patched/driver.zip`, verifies its SHA-256, and loads
+the `libvulkan_freedreno.so` HAL through the pinned AdrenoTools integration. The
+launcher probe and game renderer use the selected loader, including direct Vulkan
+calls. A failed activation reports the error and preserves the saved selection,
+with an attempted restore of the previous loader. Bundling or importing a driver
+does not establish compatibility with a particular GPU or Android version; the
+exact bundled asset's ABI note and release metadata remain recorded in its
+`NOTICE.txt`.
 
 On-screen racing controls provide analogue steering, separately adjustable
 accelerator/brake pedals and simultaneous multitouch. The menu toggle exposes
@@ -415,6 +422,122 @@ required device extensions: `VK_KHR_swapchain`, `VK_KHR_push_descriptor`,
 Vulkan probe alone does not prove that those renderer requirements are satisfied.
 
 ### Verification
+
+#### Android 0.12 buffer synchronization, BDA residency and imported drivers
+
+The user reports that the rectangular scene/texture corruption remains in 0.11.
+The supplied diagnostic log (8) contains successful `BB_FORM_COPY_CHECK` results
+for both D32 and D32S8 in both native sessions: each test checks 4,096 synthetic
+texels, with zero upload changes and zero draw/transfer mismatches. These results
+validate the tested depth-copy operation on the selected Turnip driver; they do
+not validate every image layout, shader or rendering pass used by the game.
+
+That log does not establish that BDA page faults occurred in the affected scene.
+The previous fault manager logged individual requests at INFO level, so their
+absence from the exported log is not proof that the path was unused. The BDA
+changes below fix reproduced defects; they are not a confirmed explanation of
+the screenshot. The observed source-copy fallback ranges also exceed 16 KiB,
+so the small-buffer regression alone does not explain those warnings.
+
+The 0.12 APK source is `94a3659bf6ab7bc3b3fe532950ac6174f6aad17c`
+(`versionCode 12`). Its changes cover these concrete paths:
+
+- Small read-only formatted buffers no longer use the ordinary guest-RAM stream
+  shortcut in either `BufferCache::ObtainBuffer` or the draw-preparation ring.
+  Image writes are not represented by the buffer tracker's GPU-write flag, so
+  that shortcut could read stale RAM instead of synchronizing GPU-owned texels
+  or expanding image metadata. These buffers now reach the existing image and
+  metadata synchronization path. Ordinary constant-buffer streams and pending
+  GPU-write tracking remain covered by the regression.
+- BDA fault resolution explicitly requests persistent arena residency through
+  `BufferRequest::RequireResident`. A single 16 KiB cache page could previously
+  take the read-only stream path, which does not update the BDA page table.
+  Resolution now reaches `GetArena`, `EnsureResident` and read synchronization
+  without pretending the buffer was written or formatted. These are GPU-cache
+  page sizes; this change does not add support for Android kernels with 16 KiB
+  host pages.
+- Shader-side BDA fault recording uses an atomic OR. Concurrent invocations
+  setting different bits in the same bitmap word can no longer lose requests
+  through an intervening load/OR/store. The bitmap is explicitly zeroed before
+  use. The parser retains requests that exceed a batch, and CPU readback clamps
+  the count to the 1,023 payload slots following the counter. Counter resets are
+  flushed, shader accesses are ordered, and GPU results receive a HostRead
+  barrier and mapped-memory invalidation after completion of their submission.
+- Bounded diagnostics report small texel reads synchronized from GPU images,
+  distinct image ranges without a readable candidate, copy roles and shader/
+  dispatch metadata. BDA diagnostics report page size, queued requests and batch
+  overflow. They do not dump image pixels or guest-memory contents, and the new
+  alias diagnostics do not change image-selection or invalidation heuristics.
+- The driver manager imports local ZIP packages, lists installed choices,
+  validates a choice before saving it and removes imported entries. Import
+  checks package metadata, bounds, paths, ELF architecture, API compatibility,
+  packaged dependencies and hashes. Installations are published atomically;
+  identical reimports preserve files that an existing native loader may use.
+  Driver work is queued off the UI thread. A document-picker result received
+  while local preparation is running is queued rather than discarded.
+
+Driver activation configures and validates Vulkan before publishing the selected
+ID. A failed activation preserves the saved selection and attempts to restore
+the previous loader; a restoration failure is logged separately. Removing a
+selected imported driver restores the default selection. Removal hides the
+entry immediately, while process-held file leases preserve libraries and their
+dependencies until the processes that loaded them exit. Switching to another
+driver does not release those retained loaders. Deferred cleanup can then remove
+the marked installation. The bundled Turnip and system choices are not removable.
+
+Shader cache generation **86** separates newly translated shaders from cached
+code using the non-atomic BDA recorder. The three new regressions passed locally
+and again in the final ARM64-build CI job:
+
+| Regression | Observed result |
+| --- | --- |
+| `tests/test_texel_buffer_stream.py` | **21 cases passed, 0 failures.** Compiles the production buffer and ring functions against controlled dependencies. Covers current GPU-image texels, expanded metadata, ordinary stream preservation, writable tracking and explicit residency of an isolated 16 KiB page in synchronous/deferred modes. The local 0.11 negative control fails 12 of the same 21 cases; the intermediate change without explicit residency still fails the 2 isolated-page cases. |
+| `tests/test_bda_fault_drain.py` | **84 cases passed.** Executes the production integer parser and extracted CPU readback/resolution code, including the actual callback's `RequireResident` request. Covers 4/16/64 KiB cache pages, coherent and separated host/device views, both invocation orders and capacity boundaries. Across **72 overflow batches**, every unqueued page remains pending, with no lost or duplicated request. |
+| `tests/test_bda_fault_atomic.cpp` | **16 emitted-SPIR-V cases passed.** Adversarial instruction interleaving checks the production atomic fault recorder; the previous non-atomic recorder loses page bits in 15 of the 16 cases. |
+
+These are host regressions with controlled dependencies and synthetic inputs.
+The drain harness executes integer GLSL as C++; the SPIR-V harness models emitted
+instructions. They do not execute a physical Adreno driver or reproduce the
+game's whole rendering workload. No game code or assets are required by them.
+
+The final Android run used the APK source commit above. The Linux job tested PR
+merge commit `38e8217f206f08fe64b202bf2558f740bdc99b46`, whose tree is identical to
+the APK source tree, `fee698c2e228425b67c2687ea846b87391d80e39`.
+
+| Final gate | Result |
+| --- | --- |
+| [ARM64 build and APK audit](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/actions/runs/46186653818/job/141107983061) | Passed, including the 21 cache/ring, 84 BDA drain and 16 BDA SPIR-V cases, the existing 49 LDS cases, depth-copy guards, package tests and runtime checks. |
+| [ARM64 Bionic execution](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/actions/runs/46186653818/job/141110325321) | Passed using the packaged ARM64 libraries: FEX ABI, 39-bit heaps, PRT, controls, shutdown, libunwind, codecs, offline services, presentation counters and tiling bounds. Public bindings: **2,072/2,072** resolved, zero registration failures. **101 native threads** joined and cleaned exactly once. |
+| [Android 15 interface and smoke](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/actions/runs/46186653818/job/141107983178) | **OK (21 tests)**, followed by successful launcher smoke checks, including the driver catalogue/ZIP picker and session/Vulkan records in the exported diagnostic document. |
+| [Linux/AppImage](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/actions/runs/46186657807/job/141107995515) | Native compilation, font regression, AppImage packaging and smoke checks passed on the identical source tree. |
+
+The Android instrumentation suite includes the previous 15 checks, five new
+driver-manager checks and one launcher driver-selection/picker-cancellation
+check. The manager checks exercise valid imports and dependencies,
+malformed/oversized packages, API/ELF/dependency rejections,
+leases/removal/reinstallation and activation rollback. They also import the
+actual bundled Turnip ZIP and check its hashes, metadata and catalogue entry.
+The x86_64 emulator uses the system Vulkan loader; it does not activate the
+ARM64 Turnip library, and the rollback check uses controlled configuration
+operations. These tests do not prove that an arbitrary imported ARM64 driver
+works on a physical GPU.
+
+The signed **Driveclub-Android-0.12-Turnip-FEX-arm64.apk** is **17,373,744 bytes**,
+SHA-256 `abd7ec316a6f5ca02d8f2f853d2da5bbd85a954cd237ac18f0db506604886952`.
+Its package is `org.driveclub.port`, versionName is **0.12**, and versionCode is
+**12**. Signing verification passed with `apksigner`; certificate SHA-256:
+`46068ca7ce4ba21906c06b1b65cbf28ca0dcbbfd16406e67a83c66ecc943eb5b`.
+The certificate is identical to the delivered 0.11 certificate. The signed APK
+passed the package audit again: all **28 non-signature entries** match the tested
+CI APK, including the exact bundled Turnip driver. Its **nine packaged runtime
+libraries** are AArch64 ELF files with 16 KiB load alignment; the runtime's
+4 KiB host-page requirement remains unchanged.
+
+The fixes address reproducible code-level failures and improve the next log's
+ability to distinguish image synchronization from BDA residency problems.
+Visual validation of a 0.12 race on the user's device is still outstanding; the
+CI checks and signed-package audit do not establish that the reported corruption
+has been removed.
 
 #### Android 0.11 shared-memory synchronization and image-copy correctness
 
@@ -487,9 +610,10 @@ Signing verification: **Passed with apksigner**; certificate SHA-256:
 **Identical**. Signed-APK audit and comparison of non-signature
 entries with the tested CI APK: **Passed; all 28 non-signature entries match the tested CI APK, including the exact bundled Turnip driver**.
 
-No corrected-race screenshot or physical-device validation of 0.11 has been produced in
-this workspace. The patch fixes reproduced code-level hazards; whether it removes the
-reported texture corruption remains a device-validation result to establish.
+At 0.11 publication, no corrected-race screenshot or physical-device result was
+available in this workspace. The subsequent user report confirms that scene/texture
+corruption persists in 0.11. Its diagnostic log (8) passes the D32/D32S8 probes;
+the 0.12 investigation and corrections are recorded above.
 
 The image-copy recognizer remains a heuristic rather than an IR proof of a pure copy.
 The LDS control analysis covers Phi selection by If merges; Phi dependencies introduced
