@@ -215,7 +215,7 @@ To record a new profile after the code has changed a lot: build with `BB_PGO=gen
 
 ## Android ARM64 (Bionic and FEX)
 
-The Android 0.9 target integrates the local preparer, Driveclub loader/HLE, FEXCore,
+The Android 0.10 target integrates the local preparer, Driveclub loader/HLE, FEXCore,
 the existing shadPS4-based renderer, local FPKG installation, a bundled Turnip
 selector and analogue touch controls. It targets `arm64-v8a`, Android 11/API 30
 or later, using Bionic throughout. It also includes Android performance settings
@@ -223,7 +223,11 @@ and a HUD driven by real Vulkan presentation events. Per-version package audits,
 native execution and Android integration results are recorded below.
 Building the APK or passing synthetic tests does not
 establish that the original game reaches its menu or gameplay; that requires an
-Android device run with the user's game files and its startup log.
+Android device run with the user's game files and its startup log. The supplied
+0.9 screenshot now confirms an actual race on Android 16 / Adreno 840, with
+rectangular rendering corruption and a reported non-updating Android FPS HUD.
+The 0.10 changes address the controls, HUD and concrete renderer hazards below;
+their visual result during a race still requires a device run.
 
 The supplied 0.5 device log confirms local preparation of update 1.28, loading
 Turnip Gen8 V39-patched on Adreno 840, creation of the native Vulkan swapchain,
@@ -412,6 +416,95 @@ Vulkan probe alone does not prove that those renderer requirements are satisfied
 
 ### Verification
 
+#### Android 0.10 racing controls, FPS and rendering
+
+The supplied Android 16 / Adreno 840 screenshot confirms that 0.9 reached an actual
+race. The 43 FPS badge in that image belongs to the external device overlay, not this
+application HUD. The second session used fixed 60 FPS, internal/output 1280×720 and
+disabled motion blur/DOF; its native status windows report 41.2–45.3 game FPS. The
+screenshot still contains rectangular scene corruption, and the user reports that the
+Android HUD did not show FPS.
+
+The implementation is in `99fc49dd0f1b1930bb324f0bcbcf32a0a372bb3f`. The final APK
+source is `a2d397ec8a2390a836307084039a6b90718ee62e`, which also fixes the compact
+toolbar label clipping found during screenshot review:
+
+- Racing controls now use a compact steering wheel, separate pedal shapes and small
+  handbrake/camera/look controls. Steering is relative to the initial touch and only
+  horizontal in racing mode; the full two-axis pad remains available for menus.
+  Independent multitouch and fractional L2/R2 values are preserved.
+- The compact FPS display follows the single white FPS/frametime row with a translucent
+  dark background used by the user's GoW3, TLOU and Uncharted ports. Large controller
+  labels, the permanent right stick and the dashboard-style HUD graph are removed. Touch
+  targets remain larger than their painted icons. The Voltar/HUD buttons explicitly
+  center single-line labels without theme padding or shared baseline displacement;
+  instrumentation checks the label bounds and alignment.
+- `Swapchain::Present` now separates an accepted image from a requested swapchain
+  recreation. `VK_SUBOPTIMAL_KHR` is a successful presentation and now reaches the
+  counter for game frames. A suboptimal acquisition is consumed before recreation. Failed,
+  generated and repeated presentations remain excluded.
+- The delivered 0.9 native binary was checked: its old boolean gate excluded suboptimal
+  frames, and the JNI reader and presenter writer referenced the same tracker. The
+  existing device log did not record the Vulkan return code, so the exact cause on this
+  device is still an inference. The new code logs this condition and the HUD's first
+  real sample; JNI failures become explicit, rate-limited diagnostics.
+- Tiler/detiler source and parameter reads now participate in dependency tracking.
+  Partial mip conversions use only the copied mip prefix for dispatches, staging and
+  descriptor ranges; the shader checks excess invocations before reading a nonexistent
+  mip descriptor.
+- The floating-point atomic min/max fallback executes one integer atomic branch instead
+  of eagerly executing both sides of an `OpSelect`. The shader cache generation is
+  incremented to 84 so stale translated code cannot bypass the fix. This preserves the
+  existing non-NaN ordering fallback; it does not add a general NaN emulation strategy.
+- Ambiguous image-copy candidates now produce bounded descriptor/state diagnostics
+  instead of an uninformative repeated warning. No arbitrary cache candidate is
+  substituted and no game bytes are logged.
+
+The host regressions exercise the integer mip walker extracted from the production GLSL,
+compiled as C++ with checked descriptor accesses, and the emitted SPIR-V control flow:
+the old shader fails its descriptor bounds check, and the old atomic fallback fails 80
+of the 242 tested value pairs. The presentation regression covers a complete session of
+accepted suboptimal frames, pending recreation after acquisition, and failed/repeated
+presentations. Android instrumentation adds real Handler scheduling, hide/show,
+detach/attach, stall and restart coverage.
+
+Phone validation remains required to determine whether the scene corruption has been
+fully removed. The APK contains fixes for demonstrable hazards; no screenshot of a
+corrected race has been produced in this workspace. ARM64/Bionic/FEX, Turnip Gen8
+V39-patched, local preparation/FPKG installation and persistent diagnostics remain the
+same architecture.
+
+The compact HUD design was compared with the user's existing
+[GoW3](https://github.com/erickmendes22/gow3_android_daedalus_fork/blob/b3a7c3d5e916cf8f4622192c0faa9383ebd77c00/gpu/shim/gow3_overlay.cpp),
+[TLOU](https://github.com/erickmendes22/tlou-remastered-android/blob/315670272b319ca1e77ed417d5839f64fcf049a5/gow3_pc/gpu/shim/gow3_overlay.cpp)
+and [Uncharted](https://github.com/erickmendes22/uncharted-android/blob/148656bc7ae1b8b482d95e33d49f0729421ff477/gpu/shim/bbport_overlay.cpp)
+implementations. The Android compact mode adopts their white FPS/frame-interval
+row on a translucent dark strip; its data still comes from Driveclub's own
+accepted game presentations.
+
+The final verification uses the APK source commit above:
+
+| Final gate | Result |
+| --- | --- |
+| [ARM64 build and APK audit](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/actions/runs/46155614831/job/141011483977) | Passed, including texture bounds, presentation counting, emitted atomic-shader regression, Vulkan 1.3 SPIR-V validation and the existing contracts. |
+| [ARM64 Bionic execution](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/actions/runs/46155614831/job/141013367208) | Passed: accepted/suboptimal presentations, mip prefixes, frame stalls, packaged FEX, 101 HLE workers, codecs and offline services. Public bindings: 2,072/2,072 resolved, zero registration failures. |
+| [Android 15 interface and smoke](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/actions/runs/46155614831/job/141011483702) | **OK (15 tests)**, including actual Handler scheduling, source errors/recovery, toolbar label bounds and racing multitouch. |
+| [Linux/AppImage](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/actions/runs/46155619178/job/141011563606) | Native compilation, font regression, packaging and smoke passed. |
+
+The final controls and compact/detailed HUD preview screenshots were inspected:
+Voltar/HUD labels are complete and aligned; the panels are legible and do not
+overlap the Pause/Menu controls. No emulator dialog covers those captures.
+The separate synthetic-sample screenshot was a solid gray frame in this run
+and is not used as visual evidence; the instrumentation checks of numeric
+values and periodic HUD updates passed. None of these previews is gameplay.
+
+The signed **Driveclub-Android-0.10-Turnip-FEX-arm64.apk** is **17,312,304 bytes**,
+SHA-256 `89611bb7747592ab1153210762c2c91fd12fb4ea11e6a4869967e0f52c45dc1d`.
+Its certificate matches the delivered 0.9 APK, its package is
+`org.driveclub.port`, and its versionCode is **10**. All **28** non-signature
+ZIP entries match the tested CI APK. The full audit passed again after signing,
+including the native/JNI exports and the exact bundled Turnip driver.
+
 #### Android 0.9 video shutdown and performance controls
 
 The supplied 0.8 device log ends with `thread::detach failed: Invalid argument`
@@ -494,10 +587,11 @@ and its versionCode is **9**. All **28** non-signature ZIP entries match the tes
 CI APK. The full audit passed again after signing, including the new telemetry
 JNI export and the exact bundled Turnip Gen8 V39-patched driver.
 
-Build, instrumentation and device validation are separate gates. These results
-do not prove that a full race is playable. The 0.8 game entry is confirmed by the
-user; the 0.9 transition into a race remains to be observed with the complete
-content on the Android device.
+Build, instrumentation and device validation are separate gates. At the time of
+the 0.9 delivery, the transition into a race had not been observed. The subsequent
+user screenshot confirms that it reached a race; the new rendering and FPS-HUD
+issues are addressed in the 0.10 section above. Completing a full race without
+faults has not been established by these build and interface tests.
 
 #### Android 0.8 offline startup services
 
