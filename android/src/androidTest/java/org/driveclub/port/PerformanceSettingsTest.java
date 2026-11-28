@@ -20,6 +20,8 @@ import java.util.Comparator;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
@@ -117,8 +119,14 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
     public void testRealSettingsEditorAppliesAllFourPatchChoicesAndCancelKeepsSelection() throws Exception {
         ControlsPreviewActivity activity = ui.launch(false);
         AtomicReference<PerformanceSettings> applied = new AtomicReference<>();
+        CountDownLatch applyDelivered = new CountDownLatch(1);
+        CountDownLatch applyDismissed = new CountDownLatch(1);
         ui.onUi(() -> {
-            dialog = PerformanceSettingsDialog.create(activity, PerformanceSettings.defaults(), applied::set);
+            dialog = PerformanceSettingsDialog.create(activity, PerformanceSettings.defaults(), selected -> {
+                applied.set(selected);
+                applyDelivered.countDown();
+            });
+            dialog.setOnDismissListener(ignored -> applyDismissed.countDown());
             dialog.show();
             View root = dialog.getWindow().getDecorView();
             RadioButton fixed = find(root, RadioButton.class, "60 FPS · cadência fixa");
@@ -133,13 +141,20 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
             assertNull("Changing controls alone must not save patches", applied.get());
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
         });
-        assertNotNull(applied.get());
+        // AlertDialog posts its listener/dismiss messages. Returning from the UI
+        // operation above does not mean either message has been delivered yet.
+        assertTrue("Apply must deliver its selected settings within 10 seconds", applyDelivered.await(10, TimeUnit.SECONDS));
+        assertTrue("The applied editor must close within 10 seconds", applyDismissed.await(10, TimeUnit.SECONDS));
+        assertNotNull("The Apply callback must contain a settings snapshot", applied.get());
         PerformanceSettings expected = new PerformanceSettings(PerformanceSettings.FIXED_60, 720, 720, true);
         assertTrue(expected.samePatches(applied.get()));
         applied.get().save(context);
         assertTrue(expected.samePatches(PerformanceSettings.read(context)));
+        AtomicReference<PerformanceSettings> cancelledApply = new AtomicReference<>();
+        CountDownLatch cancelDismissed = new CountDownLatch(1);
         ui.onUi(() -> {
-            dialog = PerformanceSettingsDialog.create(activity, expected, value -> fail("Cancel must not apply changes"));
+            dialog = PerformanceSettingsDialog.create(activity, expected, cancelledApply::set);
+            dialog.setOnDismissListener(ignored -> cancelDismissed.countDown());
             dialog.show();
             RadioButton unlocked = find(dialog.getWindow().getDecorView(), RadioButton.class, "Desbloqueado · experimental");
             assertNotNull(unlocked); unlocked.performClick();
@@ -147,6 +162,8 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
                     TextView.class, "Experimental: pode afetar câmera, replays e temporização, sobretudo acima de 120 FPS."));
             dialog.getButton(AlertDialog.BUTTON_NEGATIVE).performClick();
         });
+        assertTrue("Cancel must finish dismissing the editor within 10 seconds", cancelDismissed.await(10, TimeUnit.SECONDS));
+        assertNull("Cancel must not deliver an Apply callback", cancelledApply.get());
         assertTrue(expected.samePatches(PerformanceSettings.read(context)));
     }
 

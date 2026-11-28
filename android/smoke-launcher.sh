@@ -12,6 +12,12 @@ phase() {
 finish() {
     local result=$1
     if [ -n "${controls_log_pid:-}" ]; then kill "$controls_log_pid" 2>/dev/null || true; fi
+    # Keep the test-labelled HUD capture even if a later assertion stops the gate.
+    adb exec-out run-as org.driveclub.port cat files/performance-test-screenshots/hud-detailed-test.png \
+        >/tmp/driveclub-hud-test.png 2>/dev/null || true
+    if [ -s /tmp/driveclub-hud-test.png ]; then
+        cp /tmp/driveclub-hud-test.png out/launcher-preview/hud-amostra-teste.png || true
+    fi
     if [ "$result" -ne 0 ]; then
         adb exec-out screencap -p >out/launcher-preview/failure.png 2>/dev/null || true
         adb shell dumpsys activity activities >out/launcher-preview/activities.txt 2>&1 || true
@@ -32,8 +38,6 @@ phase 'Running fourteen Android integration tests (180-second deadline)'
 timeout --foreground 180s "$adb_binary" shell am instrument -w -r org.driveclub.port.test/android.test.InstrumentationTestRunner \
     | tee out/launcher-preview/instrumentation.txt
 grep -Fq 'OK (14 tests)' out/launcher-preview/instrumentation.txt
-adb exec-out run-as org.driveclub.port cat files/performance-test-screenshots/hud-detailed-test.png \
-    >out/launcher-preview/hud-amostra-teste.png
 phase 'Opening the game library'
 adb shell am start -W -n org.driveclub.port/.PortActivity
 # Read accessibility labels and tap their bounds independently of screen density.
