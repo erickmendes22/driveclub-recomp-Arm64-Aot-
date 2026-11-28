@@ -202,6 +202,57 @@ public final class DriverManagerTest extends InstrumentationTestCase {
         assertEquals(1, store.list().size()); noStaging();
     }
 
+    public void testRunpathPreparationPreservesCodeDependenciesHashesAndReinstall() throws Exception {
+        DriverPackage.Info previous = install(basic("Previously selected", "driver.so"));
+        store.select(previous.id);
+        String[] paths = {"/home/builder/mesa/build", "$ORIGIN:/usr/lib", "${ORIGIN}/../lib",
+                "/data/data/com.termux/files/usr/lib", "$ORIGIN/../../outside", ":", "dependency.so"};
+        for (int i = 0; i < paths.length; ++i) {
+            // The final case shares the RUNPATH string with DT_NEEDED: changing
+            // bytes in .dynstr instead of the dynamic entry would break linkage.
+            byte[] main = searchPaths(elf("driver.so", "dependency.so"), paths[i]);
+            byte[] dependency = searchPaths(elf("dependency.so", "libc.so"), "$ORIGIN:/system/lib64");
+            byte[] archive = zip(new Part("meta.json", metadata("Search paths " + i, "driver.so", 28)),
+                    new Part("driver.so", main), new Part("dependency.so", dependency));
+            Path input = sandbox.resolve("search-paths-" + i + ".zip"); Files.write(input, archive);
+            DriverManager.Driver driver = DriverManager.importDriver(context, Uri.fromFile(input.toFile()), new PortLog(context));
+            DriverPackage.Info installed = store.read(driver.id);
+            Path directory = store.root.resolve(driver.id), mainPath = directory.resolve("driver.so");
+            assertEquals(previous.id, store.selected());
+            assertTrue(Arrays.equals(archive, Files.readAllBytes(input)));
+            assertEquals(DriverPackage.hash(input), installed.archiveSha256);
+            assertEquals(2, installed.originalLibraries.size());
+            assertEquals(hash(main), installed.originalLibraries.get("driver.so"));
+            assertEquals(hash(dependency), installed.originalLibraries.get("dependency.so"));
+            assertEquals(DriverPackage.hash(mainPath), installed.librarySha256);
+            assertFalse(installed.librarySha256.equals(installed.originalLibraries.get("driver.so")));
+            assertEquals(Collections.singletonList("dependency.so"), DriverElf.inspect(mainPath, true).needed);
+            assertEquals("driver.so", DriverElf.inspect(mainPath, true).soname);
+            assertOnlySearchIndicesChanged(main, Files.readAllBytes(mainPath));
+            assertOnlySearchIndicesChanged(dependency, Files.readAllBytes(directory.resolve("dependency.so")));
+            DriverPackage.verify(directory, installed);
+            try (DriverStorage.Lease lease = store.lease(driver.id)) {
+                assertEquals(driver.id, install(archive).id); // no rewrite of a loaded installation
+                assertEquals(installed.originalLibraries, store.read(driver.id).originalLibraries);
+                assertEquals(installed.librarySha256, DriverPackage.hash(mainPath));
+            }
+        }
+        String log = new String(new PortLog(context).snapshot(), StandardCharsets.UTF_8);
+        assertTrue(log.contains("RPATH/RUNPATH preparado para busca no diretório privado"));
+        assertTrue(log.contains("ELF original SHA-256")); assertTrue(log.contains("ELF instalado SHA-256"));
+        // Malformed dynamic indexes/mappings remain errors and never publish.
+        byte[] malformed = searchPaths(elf("driver.so"), "/build/host");
+        ByteBuffer b = ByteBuffer.wrap(malformed).order(ByteOrder.LITTLE_ENDIAN);
+        b.putLong(256 + 6 * 16 + 8, Long.MAX_VALUE);
+        reject(zip(new Part("meta.json", metadata("Invalid path index", "driver.so", 28)), new Part("driver.so", malformed)), previous.id);
+        malformed = searchPaths(elf("driver.so"), "/build/host"); malformed[1024] = 1;
+        reject(zip(new Part("meta.json", metadata("Invalid empty string", "driver.so", 28)), new Part("driver.so", malformed)), previous.id);
+        malformed = searchPaths(elf("driver.so"), "/build/host");
+        ByteBuffer.wrap(malformed).order(ByteOrder.LITTLE_ENDIAN).putLong(136, 264);
+        reject(zip(new Part("meta.json", metadata("Invalid dynamic mapping", "driver.so", 28)), new Part("driver.so", malformed)), previous.id);
+        noStaging();
+    }
+
     public void testActivationPublishesOnlyAfterValidationAndRollsBackOnFailure() throws Exception {
         DriverPackage.Info first = install(basic("First", "driver.so"));
         DriverPackage.Info second = install(basic("Second", "driver.so")); store.select(first.id);
@@ -267,6 +318,41 @@ public final class DriverManagerTest extends InstrumentationTestCase {
                 + "\"minApi\":" + api + ",\"libraryName\":\"" + library + "\"}").getBytes(StandardCharsets.UTF_8);
     }
     private static int littleInt(byte[] data, int offset) { return ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN).getInt(offset); }
+    private static String hash(byte[] data) throws Exception {
+        byte[] digest = java.security.MessageDigest.getInstance("SHA-256").digest(data);
+        StringBuilder value = new StringBuilder();
+        for (byte b : digest) value.append(String.format(java.util.Locale.ROOT, "%02x", b & 255));
+        return value.toString();
+    }
+    private static byte[] searchPaths(byte[] data, String path) {
+        ByteBuffer b = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);
+        int size = (int) b.getLong(256 + 16 + 8), index = -1;
+        byte[] search = (path + "\0").getBytes(StandardCharsets.UTF_8);
+        for (int i = 0; i + search.length <= size; ++i) {
+            boolean same = true;
+            for (int j = 0; j < search.length; ++j) same &= data[1024 + i + j] == search[j];
+            if (same) { index = i; break; }
+        }
+        if (index < 0) {
+            index = size; System.arraycopy(search, 0, data, 1024 + size, search.length);
+            b.putLong(256 + 16 + 8, size + search.length);
+        }
+        int at = 256;
+        while (b.getLong(at) != 0) at += 16;
+        for (long tag : new long[]{15, 29}) {
+            b.putLong(at, tag); b.putLong(at + 8, index); at += 16;
+        }
+        b.putLong(at, 0); b.putLong(at + 8, 0);
+        b.putLong(120 + 32, at + 16 - 256); b.putLong(120 + 40, at + 16 - 256);
+        return data;
+    }
+    private static void assertOnlySearchIndicesChanged(byte[] before, byte[] after) {
+        assertEquals(before.length, after.length);
+        byte[] expected = before.clone(); ByteBuffer b = ByteBuffer.wrap(expected).order(ByteOrder.LITTLE_ENDIAN);
+        for (int at = 256; b.getLong(at) != 0; at += 16)
+            if (b.getLong(at) == 15 || b.getLong(at) == 29) b.putLong(at + 8, 0);
+        assertTrue("Only RPATH/RUNPATH string indexes may change", Arrays.equals(expected, after));
+    }
     private static void replace(byte[] bytes, String from, String to) {
         byte[] a = from.getBytes(StandardCharsets.UTF_8), b = to.getBytes(StandardCharsets.UTF_8);
         if (a.length != b.length) throw new IllegalArgumentException();

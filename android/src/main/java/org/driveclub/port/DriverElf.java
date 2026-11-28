@@ -15,9 +15,11 @@ final class DriverElf {
     static final class Info {
         final List<String> needed;
         final String soname;
-        Info(List<String> needed, String soname) {
+        final int normalizedSearchPaths;
+        Info(List<String> needed, String soname, int normalizedSearchPaths) {
             this.needed = Collections.unmodifiableList(needed);
             this.soname = soname;
+            this.normalizedSearchPaths = normalizedSearchPaths;
         }
     }
     private static final class Segment {
@@ -50,7 +52,14 @@ final class DriverElf {
                 && name.matches("[A-Za-z0-9_][A-Za-z0-9._-]*\\.so(?:\\.[A-Za-z0-9._-]+)?");
     }
     static Info inspect(Path path, boolean mainDriver) throws IOException {
-        try (RandomAccessFile file = new RandomAccessFile(path.toFile(), "r")) {
+        return inspect(path, mainDriver, false);
+    }
+    /** Prepare only the private staging copy. The namespace already searches its driver directory. */
+    static Info prepare(Path path, boolean mainDriver) throws IOException {
+        return inspect(path, mainDriver, true);
+    }
+    private static Info inspect(Path path, boolean mainDriver, boolean prepare) throws IOException {
+        try (RandomAccessFile file = new RandomAccessFile(path.toFile(), prepare ? "rw" : "r")) {
             ByteBuffer h = read(file, 0, 64);
             if (h.getInt(0) != 0x464c457f || h.get(4) != 2 || h.get(5) != 1 || h.get(6) != 1
                     || h.getShort(16) != 3 || h.getShort(18) != 183 || h.getInt(20) != 1
@@ -85,9 +94,11 @@ final class DriverElf {
             if (loads.isEmpty() || !executable || dynamic == null || dynamic.bytes < 16
                     || dynamic.bytes > 1024 * 1024 || dynamic.bytes % 16 != 0)
                 throw invalid("segmentos de código/dinâmicos ausentes");
+            if (mapped(loads, dynamic.address, dynamic.bytes) != dynamic.offset)
+                throw invalid("tabela dinâmica não corresponde ao segmento carregável");
             long stringsAddress = -1, stringsSize = -1, symbolsAddress = -1, symbolSize = -1;
             long hashAddress = -1, gnuHashAddress = -1, soname = -1;
-            List<Long> needed = new ArrayList<>(), paths = new ArrayList<>();
+            List<Long> needed = new ArrayList<>(), paths = new ArrayList<>(), pathValues = new ArrayList<>();
             boolean terminated = false;
             for (long at = dynamic.offset; at < dynamic.offset + dynamic.bytes; at += 16) {
                 ByteBuffer d = read(file, at, 16); long tag = d.getLong(), value = d.getLong();
@@ -100,21 +111,25 @@ final class DriverElf {
                 else if (tag == 4) hashAddress = value;
                 else if (tag == 0x6ffffef5L) gnuHashAddress = value;
                 else if (tag == 14) soname = value;
-                else if (tag == 15 || tag == 29) paths.add(value);
+                else if (tag == 15 || tag == 29) { paths.add(value); pathValues.add(at + 8); }
             }
             if (!terminated || stringsSize <= 0 || stringsSize > 16 * 1024 * 1024)
                 throw invalid("tabela de textos inválida");
             byte[] strings = read(file, mapped(loads, stringsAddress, stringsSize), (int) stringsSize).array();
+            if (strings[0] != 0) throw invalid("índice zero da tabela de textos não está vazio");
             List<String> dependencies = new ArrayList<>();
             for (long offset : needed) {
                 String name = string(strings, offset);
                 if (!libraryName(name)) throw invalid("dependência com caminho/nome inválido");
                 if (!dependencies.contains(name)) dependencies.add(name);
             }
-            for (long offset : paths) {
-                String search = string(strings, offset);
-                if (!search.isEmpty() && !search.equals("$ORIGIN") && !search.equals("${ORIGIN}"))
-                    throw invalid("RPATH/RUNPATH deve usar apenas $ORIGIN");
+            List<Long> normalize = new ArrayList<>();
+            for (int i = 0; i < paths.size(); ++i) {
+                String search = string(strings, paths.get(i));
+                if (!search.isEmpty() && !search.equals("$ORIGIN") && !search.equals("${ORIGIN}")) {
+                    if (!prepare) throw invalid("caminho de busca ainda não preparado para a instalação privada");
+                    normalize.add(pathValues.get(i));
+                }
             }
             String ownName = soname < 0 ? "" : string(strings, soname);
             if (!ownName.isEmpty() && !libraryName(ownName)) throw invalid("SONAME inválido");
@@ -159,7 +174,17 @@ final class DriverElf {
                 }
                 if (!hal) throw invalid("entrada Android Vulkan HAL (HMI) ausente");
             }
-            return new Info(dependencies, ownName);
+            // Turnip packages may retain build-host RPATH/RUNPATH, colon-separated
+            // lists, or ${ORIGIN}/... paths. Do not reject an otherwise valid HAL,
+            // and do not let those paths add search locations. All packaged .so
+            // dependencies live beside meta.json and the native namespace puts
+            // that directory first. Blank only each dynamic entry's string index:
+            // editing the string itself could corrupt a shared NEEDED/SONAME.
+            // Validation is complete before the first write; ELF offsets, strings,
+            // code and dependencies remain unchanged. Empty and plain ORIGIN
+            // entries already accepted by 0.12 remain byte-identical on reinstall.
+            for (long at : normalize) { file.seek(at); file.writeLong(0); }
+            return new Info(dependencies, ownName, normalize.size());
         }
     }
 }

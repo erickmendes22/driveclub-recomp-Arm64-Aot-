@@ -25,6 +25,7 @@
 #include "video_core/host_shaders/tiling_micro_96_comp.h"
 
 #include <magic_enum/magic_enum.hpp>
+#include <tuple>
 #include <vk_mem_alloc.h>
 
 namespace VideoCore {
@@ -293,8 +294,9 @@ std::pair<const Buffer*, u64> TileManager::DetileImage(const VideoCore::Buffer* 
 }
 
 void TileManager::TileImage(Image& in_image, std::span<vk::BufferImageCopy> buffer_copies,
-                            const VideoCore::Buffer* out_buffer, u64 out_offset) {
-    const auto& info = in_image.info;
+                            const VideoCore::Buffer* out_buffer, u64 out_offset,
+                            const ImageInfo* guest_layout) {
+    const auto& info = guest_layout ? *guest_layout : in_image.info;
     if (buffer_copies.empty()) {
         return;
     }
@@ -335,12 +337,23 @@ void TileManager::TileImage(Image& in_image, std::span<vk::BufferImageCopy> buff
         .range = sizeof(params),
     };
 
-    const auto staging = runtime.GetStagingPool().Request(dispatch->bytes, MemoryType::DeviceLocal);
+    const Buffer* staging_buffer;
+    u64 staging_offset;
+    if (guest_layout) {
+        // A single-aspect download overwrites only visible texels. Seed the
+        // linear staging with the guest plane so row/slice padding survives the
+        // retiling dispatch rather than copying uninitialized staging bytes.
+        std::tie(staging_buffer, staging_offset) = DetileImage(out_buffer, out_offset, info);
+    } else {
+        const auto staging = runtime.GetStagingPool().Request(dispatch->bytes, MemoryType::DeviceLocal);
+        staging_buffer = staging.buffer;
+        staging_offset = staging.offset;
+    }
     for (auto& copy : buffer_copies) {
-        copy.bufferOffset += staging.offset;
+        copy.bufferOffset += staging_offset;
     }
 
-    runtime.DownloadImage(&in_image, staging.buffer, buffer_copies);
+    runtime.DownloadImage(&in_image, staging_buffer, buffer_copies);
     runtime.FlushBarriers();
 
     const vk::DescriptorBufferInfo tiled_buffer_info{
@@ -349,15 +362,15 @@ void TileManager::TileImage(Image& in_image, std::span<vk::BufferImageCopy> buff
         .range = dispatch->bytes,
     };
     const vk::DescriptorBufferInfo linear_buffer_info{
-        .buffer = staging.buffer->Handle(),
-        .offset = staging.offset,
+        .buffer = staging_buffer->Handle(),
+        .offset = staging_offset,
         .range = dispatch->bytes,
     };
     // bbport: recorded with copies of the descriptor infos (threaded recording).
     RecordTilingDispatch(GetTilingPipeline(info, true), tiled_buffer_info, linear_buffer_info,
                          params_buffer_info, dispatch->groups);
 
-    runtime.AccessBuffer(staging.buffer, staging.offset, dispatch->bytes,
+    runtime.AccessBuffer(staging_buffer, staging_offset, dispatch->bytes,
                          vk::PipelineStageFlagBits2::eComputeShader,
                          vk::AccessFlagBits2::eShaderRead);
     runtime.AccessBuffer(&stream_buffer, params_buffer_info.offset, params_buffer_info.range,

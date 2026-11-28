@@ -3,6 +3,7 @@ package org.driveclub.port;
 import android.app.Activity;
 import android.app.Instrumentation;
 import android.content.Intent;
+import android.net.Uri;
 import android.os.SystemClock;
 import android.test.ActivityInstrumentationTestCase2;
 import android.view.KeyEvent;
@@ -10,6 +11,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.Button;
+import java.io.File;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -60,6 +62,57 @@ public final class DriverSelectionUiTest extends ActivityInstrumentationTestCase
             getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
             getInstrumentation().waitForIdleSync();
             assertEquals("Browsing the installed list must not change the selected driver", previous, DriverManager.selected(activity));
+        } finally {
+            getInstrumentation().removeMonitor(picker);
+        }
+    }
+
+    public void testFailedImportKeepsFullErrorVisibleAndCopyable() throws Exception {
+        PortActivity activity = getActivity();
+        PerformanceTestSupport ui = new PerformanceTestSupport(getInstrumentation());
+        String previous = DriverManager.selected(activity);
+        String filename = "driver-inexistente-" + new String(new char[160]).replace('\0', 'x') + ".zip";
+        File missing = new File(activity.getCacheDir(), filename);
+        assertFalse("The document must fail to open through the real import path", missing.exists());
+        Instrumentation.ActivityMonitor picker = new Instrumentation.ActivityMonitor() {
+            @Override public Instrumentation.ActivityResult onStartActivity(Intent intent) {
+                if (!Intent.ACTION_OPEN_DOCUMENT.equals(intent.getAction())) return null;
+                return new Instrumentation.ActivityResult(Activity.RESULT_OK,
+                        new Intent().setData(Uri.fromFile(missing)));
+            }
+        };
+        getInstrumentation().addMonitor(picker);
+        try {
+            ui.onUi(() -> {
+                assertTrue(described(activity.getWindow().getDecorView(), "Sistema").performClick());
+                Button add = button(activity.getWindow().getDecorView(), "Adicionar driver (.zip)");
+                assertNotNull(add);
+                assertTrue(add.isEnabled());
+                assertTrue(add.performClick());
+            });
+            assertTrue("A rejected import needs a persistent error dialog", waitForText("Não foi possível usar o driver"));
+            assertTrue("The error must contain the entire long filename", waitForText(filename));
+            AccessibilityNodeInfo root = getInstrumentation().getUiAutomation().getRootInActiveWindow();
+            assertNotNull(root);
+            List<AccessibilityNodeInfo> copy = root.findAccessibilityNodeInfosByText("Copiar erro");
+            assertFalse(copy.isEmpty());
+            assertTrue(copy.get(0).performAction(AccessibilityNodeInfo.ACTION_CLICK));
+            for (AccessibilityNodeInfo node : copy) node.recycle();
+            root.recycle();
+            getInstrumentation().waitForIdleSync();
+            ui.onUi(() -> {
+                android.content.ClipboardManager clipboard = activity.getSystemService(android.content.ClipboardManager.class);
+                assertNotNull(clipboard);
+                assertNotNull("Copy must preserve the entire error", clipboard.getPrimaryClip());
+                String copied = clipboard.getPrimaryClip().getItemAt(0).coerceToText(activity).toString();
+                assertTrue(copied.contains(filename));
+                assertTrue("Exercise a message exceeding the previous two-line toast", copied.length() > 200);
+            });
+            assertTrue("Copying must leave the details available", waitForText("Não foi possível usar o driver"));
+            getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
+            getInstrumentation().waitForIdleSync();
+            assertEquals(previous, DriverManager.selected(activity));
+            ui.onUi(() -> assertTrue(button(activity.getWindow().getDecorView(), "Adicionar driver (.zip)").isEnabled()));
         } finally {
             getInstrumentation().removeMonitor(picker);
         }

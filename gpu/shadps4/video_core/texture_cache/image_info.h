@@ -62,6 +62,9 @@ struct ImageInfo {
     bool IsCompatible(const ImageInfo& info) const;
     void UpdateSize();
 
+    /// Guest storage of the separate, 8-bit stencil plane (including padding and layers).
+    ImageInfo StencilPlane() const;
+
     struct {
         VAddr cmask_addr;
         VAddr fmask_addr;
@@ -94,6 +97,7 @@ struct ImageInfo {
 
     VAddr stencil_addr{};
     u32 stencil_size{};
+    MipInfo stencil_mip{};
 };
 
 } // namespace VideoCore

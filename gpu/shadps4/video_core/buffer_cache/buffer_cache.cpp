@@ -1781,6 +1781,12 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
     const ImageId image_id =
         texture_cache.FindImageFromRange(device_addr, size, true, &has_registered_image);
     if (!image_id) {
+        // Stencil has its own guest address but lives in the depth VkImage.
+        // Its placeholder is deliberately not a downloadable color/depth image.
+        if (has_registered_image &&
+            texture_cache.ReadStencilMemory(device_addr, size, arena, arena->Offset(device_addr))) {
+            return true;
+        }
         if (!has_registered_image) {
             miss = {device_addr, size, generation};
         }

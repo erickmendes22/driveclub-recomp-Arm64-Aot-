@@ -68,18 +68,31 @@ final class DriverPackage {
         final Metadata metadata;
         final String archiveSha256, librarySha256, id;
         final Map<String, String> files;
+        final Map<String, String> originalLibraries;
         Info(Metadata metadata, String archiveSha256, Map<String, String> files) throws IOException {
+            this(metadata, archiveSha256, files, Collections.emptyMap());
+        }
+        Info(Metadata metadata, String archiveSha256, Map<String, String> files,
+             Map<String, String> originalLibraries) throws IOException {
             if (!digest(archiveSha256) || !digest(files.get(metadata.libraryName))) throw new IOException("Registro do driver inválido");
+            if (originalLibraries.size() > 64) throw new IOException("Registro de preparação inválido");
+            for (Map.Entry<String, String> original : originalLibraries.entrySet())
+                if (!DriverElf.libraryName(original.getKey()) || !files.containsKey(original.getKey()) || !digest(original.getValue()))
+                    throw new IOException("Registro de preparação inválido");
             this.metadata = metadata; this.archiveSha256 = archiveSha256;
             this.librarySha256 = files.get(metadata.libraryName); this.id = "import-" + archiveSha256;
             this.files = Collections.unmodifiableMap(new LinkedHashMap<>(files));
+            this.originalLibraries = Collections.unmodifiableMap(new LinkedHashMap<>(originalLibraries));
         }
         byte[] record() throws IOException {
             try {
                 JSONObject hashes = new JSONObject();
                 for (Map.Entry<String, String> file : files.entrySet()) hashes.put(file.getKey(), file.getValue());
+                JSONObject originals = new JSONObject();
+                for (Map.Entry<String, String> file : originalLibraries.entrySet()) originals.put(file.getKey(), file.getValue());
                 return new JSONObject().put("schemaVersion", 1).put("archiveSha256", archiveSha256)
-                        .put("metadata", metadata.json()).put("files", hashes).toString(2).getBytes(StandardCharsets.UTF_8);
+                        .put("metadata", metadata.json()).put("files", hashes).put("originalLibraries", originals)
+                        .toString(2).getBytes(StandardCharsets.UTF_8);
             } catch (JSONException e) { throw new IOException("Não foi possível registrar o driver", e); }
         }
     }
@@ -193,12 +206,17 @@ final class DriverPackage {
                 }
             }
             if (libraries.size() > 64) throw new IOException("Bibliotecas demais no driver");
+            Map<String, String> originals = new LinkedHashMap<>();
             for (String name : libraries) {
-                DriverElf.Info elf = DriverElf.inspect(stage.resolve(name), name.equals(metadata.libraryName));
+                DriverElf.Info elf = DriverElf.prepare(stage.resolve(name), name.equals(metadata.libraryName));
                 for (String needed : elf.needed) if (!libraries.contains(needed) && !externalLibraries.contains(needed))
                     throw new IOException("Dependência ausente no pacote/aparelho: " + needed + " (" + name + ")");
+                if (elf.normalizedSearchPaths != 0) {
+                    originals.put(name, hashes.get(name));
+                    hashes.put(name, hash(stage.resolve(name)));
+                }
             }
-            Info info = new Info(metadata, archiveHash, hashes);
+            Info info = new Info(metadata, archiveHash, hashes, originals);
             Files.write(stage.resolve(RECORD), info.record(), StandardOpenOption.CREATE_NEW);
             Files.createFile(stage.resolve(LEASE));
             return info;
@@ -220,7 +238,16 @@ final class DriverPackage {
                 if (!digest(hash)) throw new IOException("Hash inválido no registro do driver");
                 hashes.put(key, hash);
             }
-            Info info = new Info(metadata, value.getString("archiveSha256"), hashes);
+            Map<String, String> originals = new LinkedHashMap<>();
+            if (value.has("originalLibraries")) {
+                JSONObject source = value.getJSONObject("originalLibraries");
+                if (source.length() > 64) throw new IOException("Registro de preparação inválido");
+                java.util.Iterator<String> originalKeys = source.keys();
+                while (originalKeys.hasNext()) {
+                    String key = originalKeys.next(); originals.put(key, source.getString(key));
+                }
+            }
+            Info info = new Info(metadata, value.getString("archiveSha256"), hashes, originals);
             if (!directory.getFileName().toString().equals(info.id)) throw new IOException("Identidade da instalação não corresponde ao pacote");
             return info;
         } catch (JSONException e) { throw new IOException("Registro do driver inválido", e); }

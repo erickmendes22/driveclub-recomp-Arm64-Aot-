@@ -39,6 +39,10 @@ on:
       - 'tests/test_texel_buffer_stream.py'
       - 'tests/test_bda_fault_atomic.cpp'
       - 'tests/test_bda_fault_drain.py'
+      - 'tests/test_driver_runpath.py'
+      - 'tests/test_stencil_plane.py'
+      - 'tests/test_stencil_cache.py'
+      - 'tests/test_stencil_vulkan.cpp'
       - 'tests/test_hle_thread.cpp'
       - 'tests/test_android_prepare_options.cpp'
       - 'tests/test_gpu_mapped_ranges.cpp'
@@ -146,7 +150,7 @@ jobs:
       - name: Install native build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build pkg-config spirv-tools libvulkan-dev
+          sudo apt-get install -y ninja-build pkg-config spirv-tools libvulkan-dev mesa-vulkan-drivers
           spirv-val --target-env vulkan1.3 out/atomic-shaders/min.spv
           spirv-val --target-env vulkan1.3 out/atomic-shaders/max.spv
           spirv-val --target-env vulkan1.3 out/bda-fault-shader/bda-fault.spv
@@ -208,6 +212,8 @@ jobs:
           key: android-bionic-r29-${{ hashFiles('android/tools/fetch-gpu-deps.sh', 'android/tools/build-fex.sh', 'cpu/**') }}
       - name: Test selected Vulkan dispatch and driver switching
         run: bash android/tools/test-vulkan-dispatch.sh
+      - name: Test driver RUNPATH compatibility and private installation
+        run: python3 tests/test_driver_runpath.py --driver-zip out/android-driver/source/Turnip_Gen8_V39_Patched.zip
       - name: Test shader LDS synchronization and depth-copy fallback
         run: |
           c++ -std=c++20 -O1 -ffunction-sections -fdata-sections -DFMT_HEADER_ONLY -Iout/android-gpu/prefix/include -Igpu/shim -Igpu/shadps4 -Igpu/third_party/magic_enum/include tests/test_shared_memory_barrier.cpp gpu/shadps4/shader_recompiler/ir/{basic_block,microinstruction,ir_emitter,value,opcodes,type}.cpp gpu/shadps4/shader_recompiler/ir/passes/shared_memory_barrier_pass.cpp -Wl,--gc-sections -o out/test-shared-memory-barrier
@@ -217,6 +223,12 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -Wall -Wextra -Iout/android-gpu/prefix/include tests/test_gpu_mapped_ranges.cpp -o out/test-gpu-mapped-ranges
           out/test-gpu-mapped-ranges
+      - name: Test separate stencil layout, transfers and cache coherence
+        run: |
+          python3 tests/test_stencil_plane.py --vulkan-headers out/android-gpu/prefix/include
+          python3 tests/test_stencil_cache.py
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror tests/test_stencil_vulkan.cpp -lvulkan -o out/test-stencil-vulkan
+          out/test-stencil-vulkan
       - run: ./gradlew assembleDebug
         working-directory: android
       - name: Verify packaged Bionic runtime and dependency closure

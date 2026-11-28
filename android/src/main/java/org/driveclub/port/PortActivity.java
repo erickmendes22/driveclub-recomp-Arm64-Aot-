@@ -454,7 +454,11 @@ public final class PortActivity extends Activity {
             startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
                     .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
                     .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), IMPORT_DRIVER);
-        } catch (RuntimeException error) { notice("Driver", "Não foi possível abrir o seletor de arquivos: " + error.getMessage()); }
+        } catch (RuntimeException error) {
+            String message = "Não foi possível abrir o seletor de arquivos: " + error.getMessage();
+            log.write("Driver", message);
+            showDriverError(message);
+        }
     }
 
     private void importDriver(Uri uri) {
@@ -524,9 +528,28 @@ public final class PortActivity extends Activity {
                 driverStatus = null;
                 if (system) body(); else updateActions();
                 if (message == null) completed.accept(value);
-                else Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+                else showDriverError(message);
             });
         });
+    }
+
+    /** Android truncates long toast messages; keep the complete import/probe failure readable. */
+    private void showDriverError(String message) {
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Não foi possível usar o driver")
+                .setMessage(message)
+                .setPositiveButton("Fechar", null)
+                .setNeutralButton("Copiar erro", null)
+                .create();
+        dialog.setOnShowListener(ignored -> {
+            TextView details = dialog.findViewById(android.R.id.message);
+            if (details != null) details.setTextIsSelectable(true);
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(view -> {
+                android.content.ClipboardManager clipboard = getSystemService(android.content.ClipboardManager.class);
+                if (clipboard != null) clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Erro do driver", message));
+            });
+        });
+        dialog.show();
     }
 
     private void choosePerformance() {

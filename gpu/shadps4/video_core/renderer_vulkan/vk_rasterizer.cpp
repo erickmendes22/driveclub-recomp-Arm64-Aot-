@@ -4355,8 +4355,14 @@ void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
         regs.depth_buffer, regs.depth_view, regs.depth_control,
         regs.depth_htile_data_base.GetAddress(), DbExtent(), true);
 
-    auto& read_image = texture_cache.GetImage(texture_cache.FindImage(read_desc));
-    auto& write_image = texture_cache.GetImage(texture_cache.FindImage(write_desc));
+    const auto read_id = texture_cache.FindImage(read_desc);
+    const auto write_id = texture_cache.FindImage(write_desc);
+    // These destinations may never be bound as depth targets. Their separate
+    // stencil allocation must still resolve to the copied host stencil aspect.
+    texture_cache.AssociateStencil(read_id, read_desc.info);
+    texture_cache.AssociateStencil(write_id, write_desc.info);
+    auto& read_image = texture_cache.GetImage(read_id);
+    auto& write_image = texture_cache.GetImage(write_id);
 
     VideoCore::SubresourceRange sub_range;
     sub_range.base.layer = Regs().depth_view.slice_start;

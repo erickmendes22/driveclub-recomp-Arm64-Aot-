@@ -41,14 +41,23 @@ struct TextureCache {
     unsigned lookups = 0;
     bool registered = false;
     bool safe_to_download = false;
+    bool stencil_ready = false;
+    unsigned stencil_lookups = 0;
     u64 RegistryGeneration() const { return generation; }
     ImageId FindImageFromRange(VAddr, u32, bool = true, bool* has_registered = nullptr) {
         ++lookups;
         if (has_registered) *has_registered = registered;
         return registered && safe_to_download ? 1u : 0u;
     }
+    template<class Buffer>
+    bool ReadStencilMemory(VAddr, u32, const Buffer*, u64) {
+        ++stencil_lookups;
+        return stencil_ready;
+    }
 };
 struct BufferCache {
+    struct Buffer { u64 Offset(VAddr) const { return 0; } } backing;
+    const Buffer* arena = &backing;
     struct ImageMiss {
         VAddr address = 0;
         u32 size = 0;
@@ -85,6 +94,14 @@ int main() {
     assert(!cache.NeedsReadback(address, bytes));
     cache.texture_cache.safe_to_download = true;
     assert(cache.NeedsReadback(address, bytes));
+    // Stencil is represented by a placeholder linked to a depth image. Its
+    // changing availability must not be hidden by a color-image miss cache.
+    cache.texture_cache.safe_to_download = false;
+    assert(!cache.NeedsReadback(address, bytes));
+    cache.texture_cache.stencil_ready = true;
+    assert(cache.NeedsReadback(address, bytes));
+    cache.texture_cache.stencil_ready = false;
+    assert(!cache.NeedsReadback(address, bytes));
     // Removing it changes membership; the stable absent case is cached again.
     cache.texture_cache.registered = false;
     ++cache.texture_cache.generation;

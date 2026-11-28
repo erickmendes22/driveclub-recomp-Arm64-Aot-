@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdio>
@@ -94,7 +95,27 @@ static std::pair<u32, u32> SanitizeCopyLayers(const VideoCore::ImageInfo& src_in
     return std::make_pair(src_layers, dst_layers);
 }
 
-static u32 BufferImageCopySize(const vk::BufferImageCopy& copy, const vk::Format pixel_format) {
+static u32 BufferImageCopySize(const vk::BufferImageCopy& copy, vk::Format pixel_format) {
+    // A buffer copy contains one aspect, not interleaved depth+stencil texels.
+    // D32S8 therefore occupies four bytes for depth or one byte for stencil,
+    // never the five-byte combined format. Size the buffer hazard range likewise.
+    if (copy.imageSubresource.aspectMask == vk::ImageAspectFlagBits::eStencil) {
+        pixel_format = vk::Format::eS8Uint;
+    } else if (copy.imageSubresource.aspectMask == vk::ImageAspectFlagBits::eDepth) {
+        switch (pixel_format) {
+        case vk::Format::eD16UnormS8Uint:
+            pixel_format = vk::Format::eD16Unorm;
+            break;
+        case vk::Format::eD24UnormS8Uint:
+            pixel_format = vk::Format::eX8D24UnormPack32;
+            break;
+        case vk::Format::eD32SfloatS8Uint:
+            pixel_format = vk::Format::eD32Sfloat;
+            break;
+        default:
+            break;
+        }
+    }
     const u32 row_length = copy.bufferRowLength ? copy.bufferRowLength : copy.imageExtent.width;
     const u32 height = copy.bufferImageHeight ? copy.bufferImageHeight : copy.imageExtent.height;
 
@@ -281,9 +302,23 @@ void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
         const auto copy_size = BufferImageCopySize(copy, dst->info.pixel_format);
         AccessBuffer(src, copy.bufferOffset, copy_size, vk::PipelineStageFlagBits2::eCopy,
                      vk::AccessFlagBits2::eTransferRead);
+        if (copy.imageSubresource.aspectMask == vk::ImageAspectFlagBits::eStencil &&
+            copy.imageSubresource.mipLevel == 0 && copy.imageSubresource.baseArrayLayer == 0 &&
+            copy.imageSubresource.layerCount == dst->info.resources.layers &&
+            copy.imageOffset == vk::Offset3D{0, 0, 0} &&
+            copy.imageExtent == vk::Extent3D{dst->info.size.width, dst->info.size.height, 1}) {
+            dst->backing->stencil_valid = true;
+        }
     }
 
-    dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
+    const bool writes_depth_or_color =
+        !(dst->aspect_mask & vk::ImageAspectFlagBits::eDepth) ||
+        std::ranges::any_of(upload_copies, [](const auto& copy) {
+            return copy.imageSubresource.aspectMask != vk::ImageAspectFlagBits::eStencil;
+        });
+    if (writes_depth_or_color) {
+        dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
+    }
 }
 
 void Runtime::DownloadImage(VideoCore::Image* src, const VideoCore::Buffer* dst,
@@ -415,6 +450,11 @@ void Runtime::CopyImage(VideoCore::Image* src, VideoCore::Image* dst) {
 
     dst->flags |= (src->flags & VideoCore::ImageFlagBits::GpuModified);
     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
+    if ((src->aspect_mask & dst->aspect_mask & vk::ImageAspectFlagBits::eStencil) &&
+        src->info.size == dst->info.size && src->info.resources == dst->info.resources) {
+        dst->backing->stencil_valid = src->backing->stencil_valid;
+        dst->flags &= ~VideoCore::ImageFlagBits::StencilDirty;
+    }
 }
 
 void Runtime::CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,
@@ -1051,7 +1091,16 @@ void Runtime::CopyDepthStencil(VideoCore::Image* src, VideoCore::Image* dst, vk:
     });
 
     dst->flags |= VideoCore::ImageFlagBits::GpuModified;
-    dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
+    if ((aspect_mask & vk::ImageAspectFlagBits::eDepth) ||
+        !(dst->aspect_mask & vk::ImageAspectFlagBits::eDepth)) {
+        dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
+    }
+    if ((aspect_mask & vk::ImageAspectFlagBits::eStencil) &&
+        sub_range.base.layer == 0 && sub_range.extent.layers == dst->info.resources.layers &&
+        src->info.size == dst->info.size) {
+        dst->backing->stencil_valid = src->backing->stencil_valid;
+        dst->flags &= ~VideoCore::ImageFlagBits::StencilDirty;
+    }
 }
 
 void Runtime::ResolveImage(VideoCore::Image* src, VideoCore::Image* dst,

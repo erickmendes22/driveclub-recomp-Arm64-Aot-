@@ -119,9 +119,18 @@ final class DriverManager {
             DriverPackage.Info info = storage(context, true).install(input);
             log.write("Driver", "Importado: " + info.metadata.name + " · id=" + info.id
                     + " · ZIP SHA-256 " + info.archiveSha256 + " · ELF SHA-256 " + info.librarySha256);
+            logPreparation(info, log);
             return new Driver(info);
         } catch (IOException error) {
             log.write("Driver", "Importação recusada: " + error.getMessage()); throw error;
+        }
+    }
+    private static void logPreparation(DriverPackage.Info info, PortLog log) {
+        for (Map.Entry<String, String> original : info.originalLibraries.entrySet()) {
+            log.write("Driver", "RPATH/RUNPATH preparado para busca no diretório privado: " + original.getKey()
+                    + " · ELF original SHA-256 " + original.getValue()
+                    + " · ELF instalado SHA-256 " + info.files.get(original.getKey())
+                    + "; código e dependências preservados; ZIP original não alterado");
         }
     }
     static void remove(Context context, String choice, PortLog log) throws IOException {
@@ -193,6 +202,7 @@ final class DriverManager {
         if (imported != null) for (Map.Entry<String, String> file : imported.files.entrySet()) {
             if (DriverElf.libraryName(file.getKey())) log.write("Driver", "Biblioteca " + file.getKey() + " · SHA-256 " + file.getValue());
         }
+        if (imported != null) logPreparation(imported, log);
         String error;
         try {
             error = configureNative(context.getApplicationInfo().nativeLibraryDir + "/", directory,
