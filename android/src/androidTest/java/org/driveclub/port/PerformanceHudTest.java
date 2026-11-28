@@ -157,12 +157,26 @@ public final class PerformanceHudTest extends InstrumentationTestCase {
             assertEquals("— FPS   — ms", visibleText(hud));
             float density = hud.getResources().getDisplayMetrics().density;
             assertTrue("The compact readout must remain a thin strip", hud.getHeight() <= 42 * density);
+            Button back = button(root, "‹"), toggle = button(root, "HUD");
+            assertNotNull(back); assertNotNull(toggle);
+            assertEquals("Toolbar actions must align by their targets, not their different text baselines",
+                    back.getTop(), toggle.getTop());
+            for (Button action : new Button[]{back, toggle}) {
+                assertNotNull(action.getLayout());
+                assertEquals("Toolbar labels must never wrap", 1, action.getLayout().getLineCount());
+                assertEquals("Toolbar labels must remain complete", 0, action.getLayout().getEllipsisCount(0));
+                assertTrue("Theme or drawable padding must not clip the button text horizontally",
+                        action.getLayout().getLineWidth(0) <= action.getWidth()
+                                - action.getCompoundPaddingLeft() - action.getCompoundPaddingRight() + 1);
+                assertTrue("Theme or drawable padding must not clip the button text vertically",
+                        action.getLayout().getHeight() <= action.getHeight()
+                                - action.getCompoundPaddingTop() - action.getCompoundPaddingBottom());
+            }
             preview.setPerformanceSource(() -> sample(600, 59.8, 16.7, 2, 1));
             hud.stop(); // Freeze only the test scheduler; explicit refresh still exercises native-shaped data.
             hud.refresh();
             assertEquals(PerformanceSettings.HUD_COMPACT, hud.getMode());
-            Button toggle = button(root, "HUD");
-            assertNotNull(toggle); toggle.performClick();
+            toggle.performClick();
             assertEquals(PerformanceSettings.HUD_DETAILED, hud.getMode());
             root.setPadding(48, 12, 32, 0); // Simulated asymmetric cutout, using actual View layout.
         });

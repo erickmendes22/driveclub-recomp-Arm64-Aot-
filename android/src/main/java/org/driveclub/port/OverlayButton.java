@@ -6,6 +6,7 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.InsetDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.view.Gravity;
 import android.widget.Button;
 import android.widget.LinearLayout;
 
@@ -19,10 +20,11 @@ final class OverlayButton extends Button {
         setTextSize("HUD".equals(label) ? 10 : 26);
         setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         setAllCaps(false);
+        setSingleLine(true);
+        setGravity(Gravity.CENTER);
         setTextColor(0xfff0f2f5);
         setIncludeFontPadding(false);
         setMinWidth(0); setMinimumWidth(0); setMinHeight(0); setMinimumHeight(0);
-        setPadding(0, 0, 0, 0);
         GradientDrawable fill = new GradientDrawable();
         fill.setColor(0x660b1017);
         fill.setCornerRadius(dp(6));
@@ -31,6 +33,10 @@ final class OverlayButton extends Button {
         mask.setCornerRadius(dp(6));
         setBackground(new RippleDrawable(ColorStateList.valueOf(0x446f8db2),
                 new InsetDrawable(fill, dp(8)), new InsetDrawable(mask, dp(8))));
+        // The inset belongs to the background, not the text. Apply this after
+        // setBackground and override the theme's relative Button padding too.
+        setPadding(0, 0, 0, 0);
+        setPaddingRelative(0, 0, 0, 0);
         setStateListAnimator(null);
         setLayoutParams(new LinearLayout.LayoutParams(dp(48), dp(48)));
     }

@@ -60,6 +60,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
 
         LinearLayout top = new LinearLayout(this);
         top.setGravity(Gravity.CENTER_VERTICAL);
+        top.setBaselineAligned(false);
         Button close = new OverlayButton(this, "‹", "Voltar à garagem");
         close.setOnClickListener(v -> endRuntime("Encerrado pelo usuário"));
         top.addView(close);

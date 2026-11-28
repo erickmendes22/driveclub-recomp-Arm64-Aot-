@@ -65,6 +65,8 @@ public final class ControlsPreviewActivity extends Activity {
         Button back = new OverlayButton(this, "‹", "Voltar à garagem");
         back.setOnClickListener(v -> finish());
         LinearLayout toolbar = new LinearLayout(this);
+        toolbar.setBaselineAligned(false);
+        toolbar.setGravity(Gravity.CENTER_VERTICAL);
         toolbar.addView(back);
         FrameLayout.LayoutParams backParams = new FrameLayout.LayoutParams(-2, dp(48), Gravity.TOP | Gravity.START);
         backParams.setMargins(dp(12), dp(8), 0, 0);
