@@ -443,10 +443,33 @@ APK and checks the shipped providers on ARM64 Bionic. It complements the public
 provider registration test and the packaged FEX execution test; it does not
 certify gameplay. See [service contracts](tools/README-service-contracts.md).
 
-Build and device validation for this revision are pending until the corresponding
-CI results and a new device log are recorded. Existing Turnip, local preparation,
-folder/PKG installation, controls and persistent diagnostics remain part of the
-APK regression gates.
+The delivered APK was built from commit
+`2b8f80dff57586caec70bcb93d94be037c68d460`. The
+[ARM64 build and package audit](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/actions/runs/46146788000/job/140984478164)
+passed, including all five new service tests, seven PKG tests and eleven public
+provider/synthetic import tests. The
+[ARM64 Bionic execution job](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/actions/runs/46146788000/job/140986109851)
+passed the packaged FEX regressions, JPEG/PNG contracts, and the new service
+behavior test against the actual APK library. All **2,072 of 2,072** declared
+public providers resolved (2,069 functions and three data bindings), with zero
+registration failures. Registration counts do not establish complete console
+behavior.
+
+The [Android 15 launcher job](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/actions/runs/46146788000/job/140984478382)
+passed **OK (9 tests)** and the complete folder/PKG picker, racing/menu controls,
+persistent diagnostics and log-export smoke. The
+[Linux/AppImage build and smoke](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/actions/runs/46146792472/job/140984491027)
+also passed. Existing Turnip, local preparation, folder/PKG installation,
+controls and persistent diagnostics remain covered by these regression gates.
+
+The signed **Driveclub-Android-0.8-Turnip-FEX-arm64.apk** is **17,250,864 bytes**,
+SHA-256 `3845d7d9f5ce175186704822e301358acd953f7f2708154ce8e5db255be942ac`.
+Its certificate matches the delivered 0.7 APK, package ID is
+`org.driveclub.port`, and versionCode increases from 7 to 8. All **28**
+non-signature ZIP entries match the tested CI APK; the full audit passed again
+after signing, including the exact bundled Turnip Gen8 V39-patched driver.
+Menu, first rendered game frame and gameplay remain unconfirmed until observed
+with this APK and the complete game files on the Android device.
 
 #### Android 0.7 startup and runtime contracts
 
