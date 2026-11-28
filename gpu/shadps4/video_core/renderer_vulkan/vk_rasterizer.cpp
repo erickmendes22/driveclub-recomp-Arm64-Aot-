@@ -2766,14 +2766,39 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {
         return false;
     }
 
-    // Find images the buffer alias
-    const auto image0_id = texture_cache.FindImageFromRange(buf0.base_address, buf0.GetSize());
+    // Descriptor order does not imply copy direction. A source must hold valid
+    // GPU pixels; a destination is allowed to be new or dirty, since the copy
+    // replaces it. The old fixed (true, false) lookup order could read stale
+    // source pixels when the shader listed its writable buffer first.
+    bool registered0 = false, registered1 = false;
+    const auto image0_id = texture_cache.FindImageFromRange(
+        buf0.base_address, buf0.GetSize(), !desc0.is_written, &registered0,
+        desc0.is_written ? "compute copy destination (buffer 0)" : "compute copy source (buffer 0)");
     if (!image0_id) {
+        if (!desc0.is_written && registered0) {
+            static u32 logged{};
+            if (logged++ < 8) {
+                LOG_WARNING(Render_Vulkan,
+                            "Compute image copy fallback: source buffer 0 at {:#x}, {} bytes "
+                            "has no uniquely readable cached image (dirty/unmodified or ambiguous)",
+                            buf0.base_address, buf0.GetSize());
+            }
+        }
         return false;
     }
-    const auto image1_id =
-        texture_cache.FindImageFromRange(buf1.base_address, buf1.GetSize(), false);
+    const auto image1_id = texture_cache.FindImageFromRange(
+        buf1.base_address, buf1.GetSize(), !desc1.is_written, &registered1,
+        desc1.is_written ? "compute copy destination (buffer 1)" : "compute copy source (buffer 1)");
     if (!image1_id) {
+        if (!desc1.is_written && registered1) {
+            static u32 logged{};
+            if (logged++ < 8) {
+                LOG_WARNING(Render_Vulkan,
+                            "Compute image copy fallback: source buffer 1 at {:#x}, {} bytes "
+                            "has no uniquely readable cached image (dirty/unmodified or ambiguous)",
+                            buf1.base_address, buf1.GetSize());
+            }
+        }
         return false;
     }
 

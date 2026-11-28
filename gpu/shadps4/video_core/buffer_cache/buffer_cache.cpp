@@ -1763,16 +1763,22 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
                         magic_enum::enum_name(*type));
         }
     }
-    // bbport: most texel buffers alias no image; remember misses until images change.
+    // Most texel buffers alias no registered image; only that absence is stable
+    // until the registry changes. Dirty/unmodified images can become readable
+    // after a render or copy without a registration or generation change.
     const u64 generation = texture_cache.RegistryGeneration();
     auto& miss = image_miss_cache[((device_addr >> 6) ^ size * 0x9E3779B1u) % image_miss_cache.size()];
     if (miss.address == device_addr && miss.size == size && miss.generation == generation &&
         !BbToggle::Disabled(BbToggle::TextureBindingMemo)) {
         return false;
     }
-    const ImageId image_id = texture_cache.FindImageFromRange(device_addr, size);
+    bool has_registered_image = false;
+    const ImageId image_id =
+        texture_cache.FindImageFromRange(device_addr, size, true, &has_registered_image);
     if (!image_id) {
-        miss = {device_addr, size, generation};
+        if (!has_registered_image) {
+            miss = {device_addr, size, generation};
+        }
         return false;
     }
     // bbport: the lookups above only read what the texture binding helper leaves alone; the

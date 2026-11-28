@@ -14,6 +14,7 @@
 #include <ctime>
 #include <boost/container/small_vector.hpp>
 #include "bbport_toggles.h"
+#include "common/scope_exit.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -554,13 +555,72 @@ vk::ImageMemoryBarrier2 LayoutBarrier(vk::Image image, vk::ImageAspectFlags aspe
 }
 } // namespace
 
-// bbport: run once by BB_FORM_COPY_VERIFY: D32 and D32S8 depth planes loaded through a buffer copy with chosen bits
-// (+0, -0, subnormals, the smallest normals, values next to 0.5 and 1, then a sweep of [0, 1] with varied low bits),
-// then the depth->R32F draw; its result must equal the depth plane read back by a transfer.
-// Depth images hold [0, 1] only without VK_EXT_depth_range_unrestricted (vkCmdCopyBufferToImage), so no NaN or Inf:
-// the game cannot have them in a depth buffer either.
-void Runtime::SelfTestFormCopy() {
+// Validate only the depth format actually used by a copy. The transfer readback is the
+// reference: an upload may canonicalize signed zero/subnormals without making the draw wrong.
+// The synthetic pattern stays in [0, 1] (required without depth_range_unrestricted).
+// Results belong to this Runtime/device, so a new driver/device cannot inherit an old pass.
+bool Runtime::SelfTestFormCopy(vk::Format format) {
+    const size_t index = format == vk::Format::eD32Sfloat ? 0
+                       : format == vk::Format::eD32SfloatS8Uint ? 1 : 2;
+    if (index >= form_copy_tests.size()) {
+        return false;
+    }
+    auto& result = form_copy_tests[index];
+    if (result != FormCopyTestState::Unchecked) {
+        return result == FormCopyTestState::Passed;
+    }
+    // Finish submits through callbacks. A nested copy must use the buffer, not start
+    // another synchronous probe while submission/recording is already in progress.
+    if (form_copy_test_active) {
+        return false;
+    }
+    result = FormCopyTestState::Testing;
+    form_copy_test_active = true;
+    SCOPE_EXIT {
+        form_copy_test_active = false;
+        if (result == FormCopyTestState::Testing) {
+            result = FormCopyTestState::Failed;
+        }
+    };
+
     constexpr u32 W = 64, H = 64, N = W * H;
+    constexpr auto depth_usage = vk::ImageUsageFlagBits::eTransferDst |
+                                 vk::ImageUsageFlagBits::eTransferSrc |
+                                 vk::ImageUsageFlagBits::eSampled |
+                                 vk::ImageUsageFlagBits::eDepthStencilAttachment;
+    constexpr auto color_usage = vk::ImageUsageFlagBits::eColorAttachment |
+                                 vk::ImageUsageFlagBits::eTransferSrc;
+    const auto supports_test_image = [&](vk::Format image_format, vk::ImageUsageFlags usage) {
+        const vk::PhysicalDeviceImageFormatInfo2 info{
+            .format = image_format,
+            .type = vk::ImageType::e2D,
+            .tiling = vk::ImageTiling::eOptimal,
+            .usage = usage,
+        };
+        const auto properties = instance.GetPhysicalDevice().getImageFormatProperties2(info);
+        if (properties.result != vk::Result::eSuccess) {
+            return false;
+        }
+        const auto& limits = properties.value.imageFormatProperties;
+        return limits.maxExtent.width >= W && limits.maxExtent.height >= H &&
+               limits.maxExtent.depth >= 1 && limits.maxMipLevels >= 1 &&
+               limits.maxArrayLayers >= 1 &&
+               bool(limits.sampleCounts & vk::SampleCountFlagBits::e1);
+    };
+    if (!supports_test_image(format, depth_usage) ||
+        !supports_test_image(vk::Format::eR32Sfloat, color_usage)) {
+        std::printf("BB_FORM_COPY_CHECK %s: synthetic image configuration unsupported; draw unverified%s\n",
+                    DepthName(format),
+#ifdef __ANDROID__
+                    "; using buffer copy"
+#else
+                    "; diagnostic only, desktop policy unchanged"
+#endif
+        );
+        std::fflush(stdout);
+        return false;
+    }
+
     static constexpr u32 special[] = {0x00000000u, 0x80000000u, 0x00000001u, 0x00000002u, 0x003fffffu,
                                       0x007fffffu, 0x00800000u, 0x00800001u, 0x33800000u, 0x3dcccccdu,
                                       0x3effffffu, 0x3f000000u, 0x3f000001u, 0x3f7ffffeu, 0x3f7fffffu,
@@ -570,114 +630,122 @@ void Runtime::SelfTestFormCopy() {
         pattern[i] = i < std::size(special) ? special[i]
                                             : u32(u64(i) * 0x3f800000ull / N) ^ ((i * 2654435761u) >> 22);
     }
+    // These are standalone synthetic images, outside the guest image registry. Join
+    // image binding and flush its tracked barriers before recording/submitting them.
+    FlushBarriers();
+    scheduler.EndRendering();
     const auto device = instance.GetDevice();
-    for (const vk::Format format : {vk::Format::eD32Sfloat, vk::Format::eD32SfloatS8Uint}) {
-        const vk::ImageAspectFlags all = format == vk::Format::eD32SfloatS8Uint
-                                             ? vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil
-                                             : vk::ImageAspectFlags{vk::ImageAspectFlagBits::eDepth};
-        VideoCore::UniqueImage depth{device, instance.GetAllocator()};
-        VideoCore::UniqueImage color{device, instance.GetAllocator()};
-        depth.Create(vk::ImageCreateInfo{
-            .imageType = vk::ImageType::e2D,
-            .format = format,
-            .extent = {W, H, 1},
-            .mipLevels = 1,
-            .arrayLayers = 1,
-            .samples = vk::SampleCountFlagBits::e1,
-            .tiling = vk::ImageTiling::eOptimal,
-            .usage = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eTransferSrc |
-                     vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eDepthStencilAttachment,
-            .initialLayout = vk::ImageLayout::eUndefined});
-        color.Create(vk::ImageCreateInfo{
-            .imageType = vk::ImageType::e2D,
-            .format = vk::Format::eR32Sfloat,
-            .extent = {W, H, 1},
-            .mipLevels = 1,
-            .arrayLayers = 1,
-            .samples = vk::SampleCountFlagBits::e1,
-            .tiling = vk::ImageTiling::eOptimal,
-            .usage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eTransferSrc,
-            .initialLayout = vk::ImageLayout::eUndefined});
-        const auto up = staging_pool.Request(N * 4, VideoCore::MemoryType::HostCached, 0, true);
-        const auto down_depth = staging_pool.Request(N * 4, VideoCore::MemoryType::HostCached, 0, true);
-        const auto down_color = staging_pool.Request(N * 4, VideoCore::MemoryType::HostCached, 0, true);
-        std::memcpy(up.mapped, pattern.data(), N * 4);
-        up.Flush();
-        const auto region = [](vk::ImageAspectFlags aspect, u64 offset) {
-            return vk::BufferImageCopy{.bufferOffset = offset,
-                                       .imageSubresource{aspect, 0U, 0U, 1U},
-                                       .imageExtent = {W, H, 1}};
-        };
-        const vk::Image d_image = depth;
-        const vk::Image c_image = color;
-        scheduler.EndRendering();
-        scheduler.Record([d = d_image, c = c_image, all, up_buf = up.buffer->Handle(),
-                          ur = region(vk::ImageAspectFlagBits::eDepth, up.offset)](vk::CommandBuffer cmdbuf) {
-            const auto to_dst =
-                LayoutBarrier(d, all, vk::ImageLayout::eUndefined, vk::ImageLayout::eTransferDstOptimal,
-                              vk::PipelineStageFlagBits2::eNone, vk::AccessFlagBits2::eNone,
-                              vk::PipelineStageFlagBits2::eCopy, vk::AccessFlagBits2::eTransferWrite);
-            cmdbuf.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_dst});
-            cmdbuf.copyBufferToImage(up_buf, d, vk::ImageLayout::eTransferDstOptimal, ur);
-            const std::array barriers{
-                LayoutBarrier(d, all, vk::ImageLayout::eTransferDstOptimal,
-                              vk::ImageLayout::eDepthStencilReadOnlyOptimal, vk::PipelineStageFlagBits2::eCopy,
-                              vk::AccessFlagBits2::eTransferWrite, vk::PipelineStageFlagBits2::eFragmentShader,
-                              vk::AccessFlagBits2::eShaderRead),
-                LayoutBarrier(c, vk::ImageAspectFlagBits::eColor, vk::ImageLayout::eUndefined,
-                              vk::ImageLayout::eColorAttachmentOptimal, vk::PipelineStageFlagBits2::eNone,
-                              vk::AccessFlagBits2::eNone, vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-                              vk::AccessFlagBits2::eColorAttachmentWrite)};
-            cmdbuf.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount = u32(barriers.size()),
-                                                       .pImageMemoryBarriers = barriers.data()});
-        });
-        blit_helper->CopyDepthToColor(W, H, format, vk::Format::eR32Sfloat, d_image, c_image);
-        scheduler.Record([d = d_image, c = c_image, all, dd = down_depth.buffer->Handle(),
-                          dc = down_color.buffer->Handle(),
-                          dr = region(vk::ImageAspectFlagBits::eDepth, down_depth.offset),
-                          cr = region(vk::ImageAspectFlagBits::eColor, down_color.offset)](vk::CommandBuffer cmdbuf) {
-            const std::array barriers{
-                LayoutBarrier(d, all, vk::ImageLayout::eDepthStencilReadOnlyOptimal,
-                              vk::ImageLayout::eTransferSrcOptimal, vk::PipelineStageFlagBits2::eFragmentShader,
-                              vk::AccessFlagBits2::eShaderRead, vk::PipelineStageFlagBits2::eCopy,
-                              vk::AccessFlagBits2::eTransferRead),
-                LayoutBarrier(c, vk::ImageAspectFlagBits::eColor, vk::ImageLayout::eColorAttachmentOptimal,
-                              vk::ImageLayout::eTransferSrcOptimal, vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-                              vk::AccessFlagBits2::eColorAttachmentWrite, vk::PipelineStageFlagBits2::eCopy,
-                              vk::AccessFlagBits2::eTransferRead)};
-            cmdbuf.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount = u32(barriers.size()),
-                                                       .pImageMemoryBarriers = barriers.data()});
-            cmdbuf.copyImageToBuffer(d, vk::ImageLayout::eTransferSrcOptimal, dd, dr);
-            cmdbuf.copyImageToBuffer(c, vk::ImageLayout::eTransferSrcOptimal, dc, cr);
-            const vk::MemoryBarrier2 to_host{.srcStageMask = vk::PipelineStageFlagBits2::eCopy,
-                                             .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
-                                             .dstStageMask = vk::PipelineStageFlagBits2::eHost,
-                                             .dstAccessMask = vk::AccessFlagBits2::eHostRead};
-            cmdbuf.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &to_host});
-        });
-        scheduler.Finish();
-        down_depth.Invalidate();
-        down_color.Invalidate();
-        const auto* stored = reinterpret_cast<const u32*>(down_depth.mapped);
-        const auto* drawn = reinterpret_cast<const u32*>(down_color.mapped);
-        u32 changed_on_upload = 0, draw_differs = 0;
-        for (u32 i = 0; i < N; ++i) {
-            if (stored[i] != pattern[i] && changed_on_upload++ < 4) {
-                std::printf("BB_FORM_COPY_VERIFY self-test %s: texel %u loaded %08x, depth plane holds %08x\n",
-                            DepthName(format), i, pattern[i], stored[i]);
-            }
-            if (drawn[i] != stored[i] && draw_differs++ < 8) {
-                std::printf("BB_FORM_COPY_VERIFY self-test %s: texel %u depth %08x, draw wrote %08x\n",
-                            DepthName(format), i, stored[i], drawn[i]);
-            }
+    const vk::ImageAspectFlags all = format == vk::Format::eD32SfloatS8Uint
+                                         ? vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil
+                                         : vk::ImageAspectFlags{vk::ImageAspectFlagBits::eDepth};
+    VideoCore::UniqueImage depth{device, instance.GetAllocator()};
+    VideoCore::UniqueImage color{device, instance.GetAllocator()};
+    depth.Create(vk::ImageCreateInfo{
+        .imageType = vk::ImageType::e2D,
+        .format = format,
+        .extent = {W, H, 1},
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = vk::SampleCountFlagBits::e1,
+        .tiling = vk::ImageTiling::eOptimal,
+        .usage = depth_usage,
+        .initialLayout = vk::ImageLayout::eUndefined});
+    color.Create(vk::ImageCreateInfo{
+        .imageType = vk::ImageType::e2D,
+        .format = vk::Format::eR32Sfloat,
+        .extent = {W, H, 1},
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = vk::SampleCountFlagBits::e1,
+        .tiling = vk::ImageTiling::eOptimal,
+        .usage = color_usage,
+        .initialLayout = vk::ImageLayout::eUndefined});
+    const auto up = staging_pool.Request(N * 4, VideoCore::MemoryType::HostCached, 0, true);
+    const auto down_depth = staging_pool.Request(N * 4, VideoCore::MemoryType::HostCached, 0, true);
+    const auto down_color = staging_pool.Request(N * 4, VideoCore::MemoryType::HostCached, 0, true);
+    std::memcpy(up.mapped, pattern.data(), N * 4);
+    up.Flush();
+    const auto region = [](vk::ImageAspectFlags aspect, u64 offset) {
+        return vk::BufferImageCopy{.bufferOffset = offset,
+                                   .imageSubresource{aspect, 0U, 0U, 1U},
+                                   .imageExtent = {W, H, 1}};
+    };
+    const vk::Image d_image = depth;
+    const vk::Image c_image = color;
+    scheduler.Record([d = d_image, c = c_image, all, up_buf = up.buffer->Handle(),
+                      ur = region(vk::ImageAspectFlagBits::eDepth, up.offset)](vk::CommandBuffer cmdbuf) {
+        const auto to_dst =
+            LayoutBarrier(d, all, vk::ImageLayout::eUndefined, vk::ImageLayout::eTransferDstOptimal,
+                          vk::PipelineStageFlagBits2::eNone, vk::AccessFlagBits2::eNone,
+                          vk::PipelineStageFlagBits2::eCopy, vk::AccessFlagBits2::eTransferWrite);
+        cmdbuf.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_dst});
+        cmdbuf.copyBufferToImage(up_buf, d, vk::ImageLayout::eTransferDstOptimal, ur);
+        const std::array barriers{
+            LayoutBarrier(d, all, vk::ImageLayout::eTransferDstOptimal,
+                          vk::ImageLayout::eDepthStencilReadOnlyOptimal, vk::PipelineStageFlagBits2::eCopy,
+                          vk::AccessFlagBits2::eTransferWrite, vk::PipelineStageFlagBits2::eFragmentShader,
+                          vk::AccessFlagBits2::eShaderRead),
+            LayoutBarrier(c, vk::ImageAspectFlagBits::eColor, vk::ImageLayout::eUndefined,
+                          vk::ImageLayout::eColorAttachmentOptimal, vk::PipelineStageFlagBits2::eNone,
+                          vk::AccessFlagBits2::eNone, vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                          vk::AccessFlagBits2::eColorAttachmentWrite)};
+        cmdbuf.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount = u32(barriers.size()),
+                                                   .pImageMemoryBarriers = barriers.data()});
+    });
+    blit_helper->CopyDepthToColor(W, H, format, vk::Format::eR32Sfloat, d_image, c_image);
+    scheduler.Record([d = d_image, c = c_image, all, dd = down_depth.buffer->Handle(),
+                      dc = down_color.buffer->Handle(),
+                      dr = region(vk::ImageAspectFlagBits::eDepth, down_depth.offset),
+                      cr = region(vk::ImageAspectFlagBits::eColor, down_color.offset)](vk::CommandBuffer cmdbuf) {
+        const std::array barriers{
+            LayoutBarrier(d, all, vk::ImageLayout::eDepthStencilReadOnlyOptimal,
+                          vk::ImageLayout::eTransferSrcOptimal, vk::PipelineStageFlagBits2::eFragmentShader,
+                          vk::AccessFlagBits2::eShaderRead, vk::PipelineStageFlagBits2::eCopy,
+                          vk::AccessFlagBits2::eTransferRead),
+            LayoutBarrier(c, vk::ImageAspectFlagBits::eColor, vk::ImageLayout::eColorAttachmentOptimal,
+                          vk::ImageLayout::eTransferSrcOptimal, vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                          vk::AccessFlagBits2::eColorAttachmentWrite, vk::PipelineStageFlagBits2::eCopy,
+                          vk::AccessFlagBits2::eTransferRead)};
+        cmdbuf.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount = u32(barriers.size()),
+                                                   .pImageMemoryBarriers = barriers.data()});
+        cmdbuf.copyImageToBuffer(d, vk::ImageLayout::eTransferSrcOptimal, dd, dr);
+        cmdbuf.copyImageToBuffer(c, vk::ImageLayout::eTransferSrcOptimal, dc, cr);
+        const vk::MemoryBarrier2 to_host{.srcStageMask = vk::PipelineStageFlagBits2::eCopy,
+                                         .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                                         .dstStageMask = vk::PipelineStageFlagBits2::eHost,
+                                         .dstAccessMask = vk::AccessFlagBits2::eHostRead};
+        cmdbuf.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &to_host});
+    });
+    scheduler.Finish();
+    down_depth.Invalidate();
+    down_color.Invalidate();
+    const auto* stored = reinterpret_cast<const u32*>(down_depth.mapped);
+    const auto* drawn = reinterpret_cast<const u32*>(down_color.mapped);
+    u32 changed_on_upload = 0, draw_differs = 0;
+    for (u32 i = 0; i < N; ++i) {
+        if (stored[i] != pattern[i] && changed_on_upload++ < 4) {
+            std::printf("BB_FORM_COPY_VERIFY self-test %s: texel %u loaded %08x, depth plane holds %08x\n",
+                        DepthName(format), i, pattern[i], stored[i]);
         }
-        std::printf("BB_FORM_COPY_VERIFY self-test %s: %u texels, %u changed by the upload, %u differ after the draw\n",
-                    DepthName(format), N, changed_on_upload, draw_differs);
-        std::fflush(stdout);
-        staging_pool.FreeDeferred(up);
-        staging_pool.FreeDeferred(down_depth);
-        staging_pool.FreeDeferred(down_color);
+        if (drawn[i] != stored[i] && draw_differs++ < 8) {
+            std::printf("BB_FORM_COPY_VERIFY self-test %s: texel %u depth %08x, draw wrote %08x\n",
+                        DepthName(format), i, stored[i], drawn[i]);
+        }
     }
+    staging_pool.FreeDeferred(up);
+    staging_pool.FreeDeferred(down_depth);
+    staging_pool.FreeDeferred(down_color);
+    result = draw_differs == 0 ? FormCopyTestState::Passed : FormCopyTestState::Failed;
+    std::printf("BB_FORM_COPY_CHECK %s: %u synthetic texels, %u changed on upload, %u draw/transfer mismatches%s\n",
+                DepthName(format), N, changed_on_upload, draw_differs,
+#ifdef __ANDROID__
+                draw_differs == 0 ? "; using validated draw" : "; using buffer copy"
+#else
+                "; diagnostic only, desktop policy unchanged"
+#endif
+    );
+    std::fflush(stdout);
+    return result == FormCopyTestState::Passed;
 }
 
 // bbport: BB_FORM_COPY_VERIFY=<n> (diagnostic, off by default): the depth->R32F draws are also read back, the
@@ -701,15 +769,12 @@ void Runtime::VerifyFormCopy(VideoCore::Image* src, VideoCore::Image* dst) {
     static std::vector<Pending> pending;
     static std::vector<u64> seen; // target address ^ format: the first copy of each is checked
     static u64 copies = 0, queued = 0, skipped = 0, checked = 0, differing = 0, texels_differing = 0;
-    static bool self_tested = false, reported = false;
+    static bool reported = false;
     if (!every) {
         return;
     }
+    SelfTestFormCopy(src->backing->image.image_ci.format);
     std::scoped_lock lk{mutex};
-    if (!self_tested) {
-        self_tested = true;
-        SelfTestFormCopy();
-    }
     // Results of earlier checks whose submission the GPU has finished.
     for (auto it = pending.begin(); it != pending.end();) {
         if (!scheduler.IsFree(it->tick)) {
@@ -722,13 +787,7 @@ void Runtime::VerifyFormCopy(VideoCore::Image* src, VideoCore::Image* dst) {
         const auto* c = reinterpret_cast<const u32*>(it->color.mapped);
         u64 bad = 0;
         for (u64 i = 0; i < it->texels; ++i) {
-            if (d[i] != c[i]) {
-                if (bad < 8) {
-                    std::printf("BB_FORM_COPY_VERIFY: %s %ux%u texel %llu: depth bits %08x, draw wrote %08x\n",
-                                it->format, it->width, it->height, static_cast<unsigned long long>(i), d[i], c[i]);
-                }
-                ++bad;
-            }
+            bad += d[i] != c[i];
         }
         ++checked;
         differing += bad != 0;
@@ -848,6 +907,26 @@ bool Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
         src->info.resources.levels == 1 && dst->info.resources.levels == 1 && src->info.resources.layers == 1 &&
         dst->info.resources.layers == 1 && src->info.type == dst->info.type &&
         ConvertImageType(src->info.type) == vk::ImageType::e2D) {
+#ifdef __ANDROID__
+        // Sampling depth through a shader is an optimization, not a bit-preserving
+        // transfer guarantee. Validate the actual Vulkan backing format once before
+        // any game image uses it; a failed/unsupported probe always takes the buffer
+        // path, including on devices exposing maintenance8.
+        if (!SelfTestFormCopy(src->backing->image.image_ci.format)) {
+            static constexpr size_t COPY_BUFFER_SIZE = 128_MB;
+            const u64 texels_per_slice = u64(src->info.size.width) * src->info.size.height;
+            // Divide the budget before multiplying by depth/bytes, so oversized
+            // dimensions cannot wrap the size or overrun the fixed scratch buffer.
+            if (src->info.size.depth == 0 ||
+                texels_per_slice > COPY_BUFFER_SIZE / sizeof(u32) / src->info.size.depth) {
+                return false;
+            }
+            const auto copy_ref =
+                staging_pool.Request(COPY_BUFFER_SIZE, VideoCore::MemoryType::DeviceLocal);
+            CopyImageWithBuffer(src, dst, copy_ref.buffer, copy_ref.offset);
+            return true;
+        }
+#endif
         scheduler.EndRendering();
         bool needs_flush = Transit(src, vk::ImageLayout::eDepthStencilReadOnlyOptimal,
                                    vk::PipelineStageFlagBits2::eFragmentShader, vk::AccessFlagBits2::eShaderRead);

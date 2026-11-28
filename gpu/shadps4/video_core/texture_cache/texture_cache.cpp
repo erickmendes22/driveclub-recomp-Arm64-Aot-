@@ -884,8 +884,12 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     return image_id;
 }
 
-ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure_valid) {
+ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure_valid,
+                                         bool* has_registered_image, const char* purpose) {
     ImageIds image_ids;
+    if (has_registered_image) {
+        *has_registered_image = false;
+    }
     // bbport (upstream shadPS4 #5240): only images that start at `address` qualify, and an image is registered on
     // every page it covers, its first one included: that page alone holds all of them. Walking every page of a
     // large texel buffer range cost tens of microseconds per bind (inFAMOUS: 23.2 -> 30.7 FPS).
@@ -894,6 +898,9 @@ ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure
             Image& image = slot_images[image_id];
             if (image.info.guest_address != address) {
                 continue;
+            }
+            if (has_registered_image) {
+                *has_registered_image = true;
             }
             if (ensure_valid && !image.SafeToDownload()) {
                 continue;
@@ -922,8 +929,8 @@ ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure
         if (miss <= 8) {
             LOG_WARNING(Render_Vulkan,
                         "Image copy alias miss #{} addr={:#x}, size={:#x}, candidates={}, "
-                        "require_valid={}, tick={} (details limited to first 8 misses)",
-                        miss, address, size, image_ids.size(), ensure_valid,
+                        "require_valid={}, purpose={}, tick={} (details limited to first 8 misses)",
+                        miss, address, size, image_ids.size(), ensure_valid, purpose,
                         scheduler.CurrentTick());
             const size_t limit = std::min<size_t>(image_ids.size(), 8);
             for (size_t i = 0; i < limit; ++i) {

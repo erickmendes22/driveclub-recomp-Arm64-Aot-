@@ -32,6 +32,10 @@ on:
       - 'tests/test_tiling_dispatch.cpp'
       - 'tests/test_tiling_shader_bounds.py'
       - 'tests/test_shader_atomic_minmax.cpp'
+      - 'tests/test_compute_image_copy_roles.py'
+      - 'tests/test_image_readback_memo.py'
+      - 'tests/test_shared_memory_barrier.cpp'
+      - 'tests/test_depth_form_copy_guard.py'
       - 'tests/test_hle_thread.cpp'
       - 'tests/test_android_prepare_options.cpp'
       - 'tests/test_gpu_mapped_ranges.cpp'
@@ -76,6 +80,8 @@ jobs:
           c++ -std=c++20 -O2 -Wall -Wextra -Werror tests/test_tiling_dispatch.cpp -o /tmp/test-tiling-dispatch
           /tmp/test-tiling-dispatch
           python3 tests/test_tiling_shader_bounds.py
+          python3 tests/test_compute_image_copy_roles.py
+          python3 tests/test_image_readback_memo.py
           c++ -std=c++20 -O1 -Wall -Wextra -Werror -Igpu/third_party/sirit/include -Igpu/third_party/sirit/src -Igpu/third_party/sirit/externals/SPIRV-Headers/include tests/test_shader_atomic_minmax.cpp gpu/third_party/sirit/src/sirit.cpp gpu/third_party/sirit/src/instructions/*.cpp -o /tmp/test-shader-atomic-minmax
           /tmp/test-shader-atomic-minmax out/atomic-shaders
       - name: Test service, content, dialog, RTC and USB contracts
@@ -194,6 +200,11 @@ jobs:
           key: android-bionic-r29-${{ hashFiles('android/tools/fetch-gpu-deps.sh', 'android/tools/build-fex.sh', 'cpu/**') }}
       - name: Test selected Vulkan dispatch and driver switching
         run: bash android/tools/test-vulkan-dispatch.sh
+      - name: Test shader LDS synchronization and depth-copy fallback
+        run: |
+          c++ -std=c++20 -O1 -ffunction-sections -fdata-sections -DFMT_HEADER_ONLY -Iout/android-gpu/prefix/include -Igpu/shim -Igpu/shadps4 -Igpu/third_party/magic_enum/include tests/test_shared_memory_barrier.cpp gpu/shadps4/shader_recompiler/ir/{basic_block,microinstruction,ir_emitter,value,opcodes,type}.cpp gpu/shadps4/shader_recompiler/ir/passes/shared_memory_barrier_pass.cpp -Wl,--gc-sections -o out/test-shared-memory-barrier
+          out/test-shared-memory-barrier
+          python3 tests/test_depth_form_copy_guard.py --vulkan-headers out/android-gpu/prefix/include
       - name: Test physical mappings and sparse PRT coverage
         run: |
           c++ -std=c++20 -O2 -Wall -Wextra -Iout/android-gpu/prefix/include tests/test_gpu_mapped_ranges.cpp -o out/test-gpu-mapped-ranges

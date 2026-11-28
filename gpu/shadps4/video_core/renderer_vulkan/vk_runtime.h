@@ -84,7 +84,9 @@ public:
     bool CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst);
     /// bbport: BB_FORM_COPY_VERIFY=<n>: compares every n-th depth->R32F draw with the raw depth bits.
     void VerifyFormCopy(VideoCore::Image* src, VideoCore::Image* dst);
-    void SelfTestFormCopy();
+    /// Synthetic bit-exact draw/transfer comparison, cached per actual depth format.
+    /// Android requires a pass before using the depth-to-R32 draw optimization.
+    bool SelfTestFormCopy(vk::Format format);
 
     /// bbport: `aspects` limits the copy to the planes the guest asked for (eDepth, eStencil or both).
     void CopyDepthStencil(VideoCore::Image* src, VideoCore::Image* dst, vk::ImageAspectFlags aspects,
@@ -123,6 +125,10 @@ public:
     }
 
 private:
+    enum class FormCopyTestState : u8 { Unchecked, Testing, Passed, Failed };
+    std::array<FormCopyTestState, 2> form_copy_tests{}; // actual D32 and D32S8 backings
+    bool form_copy_test_active = false;
+
     void (*image_access_hook)(void*) = nullptr;
     void* image_access_context = nullptr;
     const Instance& instance;
