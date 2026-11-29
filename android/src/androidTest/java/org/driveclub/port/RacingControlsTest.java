@@ -13,15 +13,13 @@ import android.test.InstrumentationTestCase;
 import android.util.Log;
 import android.view.InputDevice;
 import android.view.MotionEvent;
-import android.view.View;
+import android.view.ViewTreeObserver;
 import android.view.accessibility.AccessibilityNodeInfo;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 /** Exercises the same View and public input callback used by GameActivity. */
@@ -30,7 +28,9 @@ public final class RacingControlsTest extends InstrumentationTestCase {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private ControlsPreviewActivity activity;
     private RacingControls controls;
-    private View.OnLayoutChangeListener layoutListener;
+    private ViewTreeObserver readinessObserver;
+    private ViewTreeObserver.OnPreDrawListener readinessListener;
+    private ViewTreeObserver.OnWindowFocusChangeListener focusListener;
     private final AtomicReference<RacingControls.State> output = new AtomicReference<>();
     private long downTime;
 
@@ -47,7 +47,7 @@ public final class RacingControlsTest extends InstrumentationTestCase {
             getInstrumentation().getTargetContext().startActivity(intent);
             activity = (ControlsPreviewActivity) monitor.waitForActivityWithTimeout(UI_TIMEOUT_MS);
             assertNotNull("The controls activity must start within 10 seconds", activity);
-            phase("setUp: activity created; awaiting real layout (10-second deadline)");
+            phase("setUp: activity created; awaiting focused landscape layout (10-second deadline)");
             awaitControlsLayout();
             neutral();
             phase("setUp: complete");
@@ -70,24 +70,55 @@ public final class RacingControlsTest extends InstrumentationTestCase {
 
     private void awaitControlsLayout() throws Exception {
         CountDownLatch laidOut = new CountDownLatch(1);
-        layoutListener = (view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
-            if (right > left && bottom > top) laidOut.countDown();
-        };
         onUi(() -> {
             controls = activity.getControls();
             assertNotNull("The activity must expose the real controls", controls);
             controls.setListener(output::set);
-            controls.addOnLayoutChangeListener(layoutListener);
-            // Register before checking, so a layout between these steps is never lost.
-            if (controls.isLaidOut() && controls.getWidth() > 0 && controls.getHeight() > 0)
-                laidOut.countDown();
+            RacingControls view = controls;
+            readinessObserver = view.getViewTreeObserver();
+            readinessListener = () -> {
+                // The first non-empty layout may precede window focus and the
+                // portrait-to-landscape transition. Use an actual ready frame.
+                if (view.hasWindowFocus() && view.isLaidOut() && !view.isLayoutRequested()
+                        && view.getWidth() > view.getHeight() && view.getHeight() > 0)
+                    laidOut.countDown();
+                return true;
+            };
+            focusListener = focused -> { if (focused) view.postInvalidateOnAnimation(); };
+            readinessObserver.addOnPreDrawListener(readinessListener);
+            readinessObserver.addOnWindowFocusChangeListener(focusListener);
+            view.postInvalidateOnAnimation();
         });
-        assertTrue("The real controls must receive a non-empty layout within 10 seconds",
+        assertTrue("The real controls must have a focused landscape frame within 10 seconds",
                    laidOut.await(UI_TIMEOUT_MS, TimeUnit.MILLISECONDS));
         onUi(() -> {
-            controls.removeOnLayoutChangeListener(layoutListener);
-            layoutListener = null;
-            assertTrue("The real controls must be laid out", controls.getWidth() > 0 && controls.getHeight() > 0);
+            removeReadinessListeners(controls);
+            assertTrue("The real controls must be laid out", controls.getWidth() > controls.getHeight() && controls.getHeight() > 0);
+            assertTrue("The controls window must have focus", controls.hasWindowFocus());
+        });
+    }
+
+    private void removeReadinessListeners(RacingControls view) {
+        ViewTreeObserver observer = readinessObserver;
+        if (observer != null && !observer.isAlive() && view != null)
+            observer = view.getViewTreeObserver();
+        if (observer != null && observer.isAlive()) {
+            if (readinessListener != null) observer.removeOnPreDrawListener(readinessListener);
+            if (focusListener != null) observer.removeOnWindowFocusChangeListener(focusListener);
+        }
+        readinessObserver = null;
+        readinessListener = null;
+        focusListener = null;
+    }
+
+    private void gestureOnUi(Runnable gesture) throws Exception {
+        onUi(() -> {
+            assertTrue("A gesture must start in the focused controls window", controls.hasWindowFocus());
+            assertTrue("A gesture must start after layout", controls.isLaidOut() && !controls.isLayoutRequested());
+            // Keep bounds, MotionEvents and their assertions in one UI transaction.
+            // A real resize/focus loss intentionally releases input; those callbacks
+            // must not interleave with a synthetic gesture. Cancellation is tested below.
+            gesture.run();
         });
     }
 
@@ -108,7 +139,6 @@ public final class RacingControlsTest extends InstrumentationTestCase {
         if (activity == null) return;
         ControlsPreviewActivity closing = activity;
         RacingControls closingControls = controls;
-        View.OnLayoutChangeListener pendingLayout = layoutListener;
         CountDownLatch destroyed = new CountDownLatch(1);
         Application.ActivityLifecycleCallbacks lifecycle = new Application.ActivityLifecycleCallbacks() {
             @Override public void onActivityDestroyed(Activity value) { if (value == closing) destroyed.countDown(); }
@@ -125,7 +155,7 @@ public final class RacingControlsTest extends InstrumentationTestCase {
             phase("cleanup: requesting finish; awaiting destruction (10-second deadline)");
             onUi(() -> {
                 if (closingControls != null) {
-                    if (pendingLayout != null) closingControls.removeOnLayoutChangeListener(pendingLayout);
+                    removeReadinessListeners(closingControls);
                     closingControls.releaseAll();
                 }
                 if (closing.isDestroyed()) destroyed.countDown();
@@ -138,11 +168,14 @@ public final class RacingControlsTest extends InstrumentationTestCase {
             application.unregisterActivityLifecycleCallbacks(lifecycle);
             activity = null;
             controls = null;
-            layoutListener = null;
         }
     }
 
-    public void testSteeringGasBrakeAndIndependentPointerRelease() {
+    public void testSteeringGasBrakeAndIndependentPointerRelease() throws Exception {
+        gestureOnUi(this::checkSteeringGasBrakeAndIndependentPointerRelease);
+    }
+
+    private void checkSteeringGasBrakeAndIndependentPointerRelease() {
         phase("test: begin");
         Rect steering = bounds("Direção analógica"), gas = bounds("Acelerar (R2)"), brake = bounds("Frear (L2)");
         Finger wheel = finger(7, steering), throttle = finger(19, gas), braking = finger(23, brake);
@@ -172,7 +205,7 @@ public final class RacingControlsTest extends InstrumentationTestCase {
         throttle.y += gas.height() * .45f;
         send(MotionEvent.ACTION_MOVE, wheel, throttle, braking);
         state = output.get();
-        assertTrue("The pedal must support modulation", state.r2 > .4f && state.r2 < .7f);
+        assertTrue("The pedal must support modulation; r2=" + state.r2, state.r2 > .4f && state.r2 < .7f);
         assertEquals(1f, state.l2, .001f);
         assertTrue(state.lx > .2f);
 
@@ -209,7 +242,11 @@ public final class RacingControlsTest extends InstrumentationTestCase {
         phase("test: complete");
     }
 
-    public void testCancelAndFocusLossReleaseEveryControl() {
+    public void testCancelAndFocusLossReleaseEveryControl() throws Exception {
+        gestureOnUi(this::checkCancelAndFocusLossReleaseEveryControl);
+    }
+
+    private void checkCancelAndFocusLossReleaseEveryControl() {
         phase("test: begin");
         Finger wheel = finger(3, bounds("Direção analógica"));
         Finger gas = finger(11, bounds("Acelerar (R2)"));
@@ -222,16 +259,20 @@ public final class RacingControlsTest extends InstrumentationTestCase {
 
         send(MotionEvent.ACTION_DOWN, gas);
         assertEquals(1f, output.get().r2, .001f);
-        getInstrumentation().runOnMainSync(() -> controls.onWindowFocusChanged(false));
+        controls.onWindowFocusChanged(false);
         neutral();
-        getInstrumentation().runOnMainSync(() -> controls.onWindowFocusChanged(true));
+        controls.onWindowFocusChanged(true);
         send(MotionEvent.ACTION_MOVE, gas);
         neutral();
         send(MotionEvent.ACTION_UP, gas);
         phase("test: complete");
     }
 
-    public void testMenuSwitchReleasesHeldInputsAndRoutesMenuButtons() {
+    public void testMenuSwitchReleasesHeldInputsAndRoutesMenuButtons() throws Exception {
+        gestureOnUi(this::checkMenuSwitchReleasesHeldInputsAndRoutesMenuButtons);
+    }
+
+    private void checkMenuSwitchReleasesHeldInputsAndRoutesMenuButtons() {
         phase("test: begin");
         Finger gas = finger(5, bounds("Acelerar (R2)"));
         Finger wheel = finger(9, bounds("Direção analógica"));
@@ -322,21 +363,18 @@ public final class RacingControlsTest extends InstrumentationTestCase {
     }
 
     private Rect bounds(String description) {
-        AtomicReference<Rect> result = new AtomicReference<>();
-        AtomicInteger count = new AtomicInteger();
-        getInstrumentation().runOnMainSync(() -> {
-            List<AccessibilityNodeInfo> nodes = controls.getAccessibilityNodeProvider()
-                    .findAccessibilityNodeInfosByText(description, -1);
-            count.set(nodes.size());
-            if (nodes.size() == 1) {
-                Rect rect = new Rect(); nodes.get(0).getBoundsInParent(rect);
-                result.set(rect);
-            }
+        assertSame("Read control bounds on the UI thread", Looper.getMainLooper(), Looper.myLooper());
+        List<AccessibilityNodeInfo> nodes = controls.getAccessibilityNodeProvider()
+                .findAccessibilityNodeInfosByText(description, -1);
+        Rect result = new Rect();
+        try {
+            assertEquals("One visible control must match: " + description, 1, nodes.size());
+            nodes.get(0).getBoundsInParent(result);
+        } finally {
             for (AccessibilityNodeInfo node : nodes) node.recycle();
-        });
-        assertEquals("One visible control must match: " + description, 1, count.get());
-        assertTrue("Control must have touch bounds", result.get().width() > 0 && result.get().height() > 0);
-        return result.get();
+        }
+        assertTrue("Control must have touch bounds", result.width() > 0 && result.height() > 0);
+        return result;
     }
 
     private static final class Finger {
@@ -349,6 +387,7 @@ public final class RacingControlsTest extends InstrumentationTestCase {
     private static int pointerUp(int index) { return MotionEvent.ACTION_POINTER_UP | index << MotionEvent.ACTION_POINTER_INDEX_SHIFT; }
 
     private void send(int action, Finger... fingers) {
+        assertSame("Dispatch MotionEvents on the UI thread", Looper.getMainLooper(), Looper.myLooper());
         long now = SystemClock.uptimeMillis();
         if (action == MotionEvent.ACTION_DOWN) downTime = now;
         MotionEvent.PointerProperties[] properties = new MotionEvent.PointerProperties[fingers.length];
@@ -362,10 +401,10 @@ public final class RacingControlsTest extends InstrumentationTestCase {
         }
         MotionEvent event = MotionEvent.obtain(downTime, now, action, fingers.length, properties, coordinates,
                 0, 0, 1, 1, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
-        AtomicBoolean consumed = new AtomicBoolean();
+        boolean consumed;
         try {
-            getInstrumentation().runOnMainSync(() -> consumed.set(controls.dispatchTouchEvent(event)));
+            consumed = controls.dispatchTouchEvent(event);
         } finally { event.recycle(); }
-        assertTrue("The view must consume the touch stream", consumed.get());
+        assertTrue("The view must consume the touch stream", consumed);
     }
 }
