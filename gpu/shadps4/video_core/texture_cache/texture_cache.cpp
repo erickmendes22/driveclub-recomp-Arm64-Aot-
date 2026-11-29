@@ -541,26 +541,46 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
             return {depth_image_id, -1, -1};
         }
 
-        // A re-used allocation can preserve byte count, pixel format and
-        // dimensions while changing its tiling/swizzle or row pitch. The
-        // Vulkan image from the old allocation must never represent it.
-        if (!ImageAliasPolicy::SameBackingLayout(image_info, cache_image.info)) {
-            static std::atomic<u32> layout_reports{};
-            if (layout_reports.fetch_add(1, std::memory_order_relaxed) < 8) {
+        // A cubemap and its overlapping views may describe different mip
+        // counts (and therefore different computed micro_tiled_mips) without
+        // owning different GPU memory. The strict 0.16 comparison rejected
+        // these as "layout mismatches", repeatedly allocating >150 MiB images
+        // which the GC cannot safely evict while GPU-written and tiled.
+        // Keep strict layout identity for exact-cache hits; overlapping views
+        // require only the core physical storage layout to agree. The format,
+        // resource and subresource compatibility checks below still apply.
+        if (!ImageAliasPolicy::CompatibleOverlapLayout(image_info, cache_image.info)) {
+            static std::atomic<u32> incompatible_reports{};
+            if (incompatible_reports.fetch_add(1, std::memory_order_relaxed) < 8) {
                 LOG_WARNING(Render_Vulkan,
-                            "Image alias layout mismatch at {:#x}: "
-                            "new pitch={} tile={} samples={} swizzle={}, "
-                            "cached pitch={} tile={} samples={} swizzle={} (first 8)",
-                            image_info.guest_address,
-                            image_info.pitch, static_cast<u32>(image_info.tile_mode),
-                            image_info.num_samples, image_info.bank_swizzle,
+                            "Incompatible image allocation at {:#x}: new pitch={} tile={} "
+                            "array={} bits={} samples={}, existing pitch={} tile={} "
+                            "array={} bits={} samples={} (first 8)",
+                            image_info.guest_address, image_info.pitch,
+                            static_cast<u32>(image_info.tile_mode),
+                            static_cast<u32>(image_info.array_mode),
+                            image_info.num_bits, image_info.num_samples,
                             cache_image.info.pitch, static_cast<u32>(cache_image.info.tile_mode),
-                            cache_image.info.num_samples, cache_image.info.bank_swizzle);
+                            static_cast<u32>(cache_image.info.array_mode),
+                            cache_image.info.num_bits, cache_image.info.num_samples);
             }
             if (safe_to_delete) {
                 FreeImage(cache_image_id);
             }
             return {merged_image_id, -1, -1};
+        }
+        if (!ImageAliasPolicy::SameBackingLayout(image_info, cache_image.info)) {
+            static std::atomic<u32> view_reports{};
+            if (view_reports.fetch_add(1, std::memory_order_relaxed) < 8) {
+                LOG_INFO(Render_Vulkan,
+                         "Compatible subresource overlap at {:#x}: new mipmask={:#x} "
+                         "cached mipmask={:#x}, alt_tile={}/{}, bank_swizzle={}/{} "
+                         "(first 8; Vulkan view resolution, not new backing)",
+                         image_info.guest_address, image_info.micro_tiled_mips,
+                         cache_image.info.micro_tiled_mips,
+                         image_info.alt_tile, cache_image.info.alt_tile,
+                         image_info.bank_swizzle, cache_image.info.bank_swizzle);
+            }
         }
 
         // Compressed view of uncompressed image with same block size.

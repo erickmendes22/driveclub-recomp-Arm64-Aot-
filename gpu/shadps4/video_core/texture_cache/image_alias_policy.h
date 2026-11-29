@@ -14,6 +14,19 @@ constexpr bool SameBackingLayout(const A& a, const B& b) {
            a.micro_tiled_mips == b.micro_tiled_mips &&
            a.bank_swizzle == b.bank_swizzle && a.alt_tile == b.alt_tile;
 }
+// Full identity above is for *exact* Vulkan cache hits only. A guest image
+// whose descriptor spans a subresource of the same PS4 allocation can have
+// different micro_tiled_mips (derived from mip count), alt_tile or bank_swizzle.
+// Rejecting those views in ResolveOverlap caused a new 165-MiB cubemap backing
+// for every overlapping view on Android, until the process was SIGKILLed.
+// The existing ResolveOverlap handles view dimensions, mips, formats, layers
+// and expansion after this core storage-layout gate.
+template <typename A, typename B>
+constexpr bool CompatibleOverlapLayout(const A& a, const B& b) {
+    return a.pitch == b.pitch && a.tile_mode == b.tile_mode &&
+           a.array_mode == b.array_mode && a.num_bits == b.num_bits &&
+           a.num_samples == b.num_samples;
+}
 constexpr bool Overlaps(std::uint64_t first, std::uint64_t first_size,
                         std::uint64_t second, std::uint64_t second_size) {
     if (!first_size || !second_size) return false;
