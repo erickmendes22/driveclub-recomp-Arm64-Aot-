@@ -541,6 +541,28 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
             return {depth_image_id, -1, -1};
         }
 
+        // A re-used allocation can preserve byte count, pixel format and
+        // dimensions while changing its tiling/swizzle or row pitch. The
+        // Vulkan image from the old allocation must never represent it.
+        if (!ImageAliasPolicy::SameBackingLayout(image_info, cache_image.info)) {
+            static std::atomic<u32> layout_reports{};
+            if (layout_reports.fetch_add(1, std::memory_order_relaxed) < 8) {
+                LOG_WARNING(Render_Vulkan,
+                            "Image alias layout mismatch at {:#x}: "
+                            "new pitch={} tile={} samples={} swizzle={}, "
+                            "cached pitch={} tile={} samples={} swizzle={} (first 8)",
+                            image_info.guest_address,
+                            image_info.pitch, static_cast<u32>(image_info.tile_mode),
+                            image_info.num_samples, image_info.bank_swizzle,
+                            cache_image.info.pitch, static_cast<u32>(cache_image.info.tile_mode),
+                            cache_image.info.num_samples, cache_image.info.bank_swizzle);
+            }
+            if (safe_to_delete) {
+                FreeImage(cache_image_id);
+            }
+            return {merged_image_id, -1, -1};
+        }
+
         // Compressed view of uncompressed image with same block size.
         if (image_info.props.is_block && !cache_image.info.props.is_block) {
             return {ExpandImage(image_info, cache_image_id), -1, -1};
@@ -793,6 +815,8 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     u64 key_hash = info.guest_address ^ info.guest_size << 17 ^ u64(info.pixel_format) << 40 ^
                    u64(info.size.width) << 24 ^ info.size.height ^ u64(desc.type) << 58 ^
                    u64(exact_fmt) << 63;
+    key_hash ^= (u64(info.pitch) << 9) ^ (u64(info.tile_mode) << 3) ^
+                (u64(info.num_samples) << 37) ^ (u64(info.bank_swizzle) << 51);
     key_hash = (key_hash ^ key_hash >> 33) * 0xFF51AFD7ED558CCDull;
     key_hash = (key_hash ^ key_hash >> 33) * 0xC4CEB9FE1A85EC53ull;
     key_hash ^= key_hash >> 33;
@@ -807,13 +831,15 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         return True(image.flags & ImageFlagBits::Registered) &&
                image.info.guest_address == info.guest_address &&
                image.info.guest_size == info.guest_size && image.info.size == info.size &&
-               image.info.pixel_format == info.pixel_format;
+               image.info.pixel_format == info.pixel_format &&
+               ImageAliasPolicy::SameBackingLayout(image.info, info);
     };
     if ((cached.generation == registry_generation.load(std::memory_order_relaxed) || still_exact()) &&
         cached.address == info.guest_address &&
         cached.size == info.guest_size && cached.extent == info.size &&
         cached.format == info.pixel_format && cached.type == info.type &&
         cached.exact_fmt == exact_fmt && cached.binding == desc.type &&
+        ImageAliasPolicy::SameBackingLayout(cached, info) &&
         cached.levels == info.resources.levels && cached.layers == info.resources.layers &&
         !BbToggle::Disabled(BbToggle::FindImageCache)) {
         Image& image = slot_images[cached.image_id];
@@ -843,7 +869,8 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         if (cache_image.info.guest_size != info.guest_size) {
             continue;
         }
-        if (cache_image.info.size != info.size) {
+        if (cache_image.info.size != info.size ||
+            !ImageAliasPolicy::SameBackingLayout(cache_image.info, info)) {
             continue;
         }
         if (!exact_fmt && desc.type == BindingType::Texture &&
@@ -927,6 +954,14 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         .extent = info.size,
         .format = info.pixel_format,
         .type = info.type,
+        .pitch = info.pitch,
+        .num_bits = info.num_bits,
+        .num_samples = info.num_samples,
+        .micro_tiled_mips = info.micro_tiled_mips,
+        .bank_swizzle = info.bank_swizzle,
+        .tile_mode = info.tile_mode,
+        .array_mode = info.array_mode,
+        .alt_tile = info.alt_tile,
         .exact_fmt = exact_fmt,
         .binding = desc.type,
         .levels = info.resources.levels,

@@ -441,6 +441,14 @@ private:
         Extent3D extent{};
         vk::Format format{};
         AmdGpu::ImageType type{};
+        u32 pitch = 0;
+        u32 num_bits = 0;
+        u32 num_samples = 0;
+        u32 micro_tiled_mips = 0;
+        u8 bank_swizzle = 0;
+        AmdGpu::TileMode tile_mode = AmdGpu::TileMode::DisplayLinearAligned;
+        AmdGpu::ArrayMode array_mode = AmdGpu::ArrayMode::ArrayLinearAligned;
+        bool alt_tile = false;
         bool exact_fmt = false;
         BindingType binding{};
         u32 levels = 0;

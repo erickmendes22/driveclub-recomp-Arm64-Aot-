@@ -6,6 +6,22 @@
 #include "video_core/texture_cache/image_alias_policy.h"
 using VideoCore::ImageAliasPolicy::Overlaps;
 using VideoCore::ImageAliasPolicy::UniqueExactSizeIndex;
+using VideoCore::ImageAliasPolicy::SameBackingLayout;
+struct Layout {
+    std::uint32_t pitch, num_bits, num_samples, micro_tiled_mips;
+    std::uint8_t bank_swizzle, tile_mode, array_mode;
+    bool alt_tile;
+};
+constexpr Layout reference{1280, 32, 1, 0, 3, 2, 2, false};
+static_assert(SameBackingLayout(reference, reference));
+static_assert(!SameBackingLayout(reference, Layout{1281, 32, 1, 0, 3, 2, 2, false}));
+static_assert(!SameBackingLayout(reference, Layout{1280, 32, 1, 0, 3, 1, 2, false}));
+static_assert(!SameBackingLayout(reference, Layout{1280, 32, 1, 0, 3, 2, 1, false}));
+static_assert(!SameBackingLayout(reference, Layout{1280, 64, 1, 0, 3, 2, 2, false}));
+static_assert(!SameBackingLayout(reference, Layout{1280, 32, 4, 0, 3, 2, 2, false}));
+static_assert(!SameBackingLayout(reference, Layout{1280, 32, 1, 1, 3, 2, 2, false}));
+static_assert(!SameBackingLayout(reference, Layout{1280, 32, 1, 0, 4, 2, 2, false}));
+static_assert(!SameBackingLayout(reference, Layout{1280, 32, 1, 0, 3, 2, 2, true}));
 static_assert(Overlaps(0x1000, 0x1000, 0x1800, 0x100));
 static_assert(Overlaps(0x1800, 0x100, 0x1000, 0x1000));
 static_assert(!Overlaps(0x1000, 0x1000, 0x2000, 0x100));
@@ -26,5 +42,5 @@ int main() {
     assert(UniqueExactSizeIndex(ambiguous, 0x3c0000, bytes) == -2);
     const std::array<std::uint64_t, 0> empty{};
     assert(UniqueExactSizeIndex(empty, 0x3c0000, bytes) == -1);
-    std::puts("PASS: exact alias selection and partial GPU write overlap");
+    std::puts("PASS: exact image aliases, partial GPU writes and Vulkan backing-layout identity");
 }
