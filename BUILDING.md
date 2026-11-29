@@ -215,7 +215,7 @@ To record a new profile after the code has changed a lot: build with `BB_PGO=gen
 
 ## Android ARM64 (Bionic and FEX)
 
-The Android 0.13 target integrates the local preparer, Driveclub loader/HLE, FEXCore,
+The Android 0.14 target integrates the local preparer, Driveclub loader/HLE, FEXCore,
 the existing shadPS4-based renderer, local FPKG installation, Vulkan driver selection
 and ZIP import, and analogue touch controls. It targets `arm64-v8a`, Android 11/API 30
 or later, using Bionic throughout. It includes the bundled Turnip Gen8 V39-patched
@@ -226,12 +226,14 @@ recorded below.
 The supplied 0.9 screenshot confirms an actual race on Android 16 / Adreno 840,
 with rectangular rendering corruption and a reported non-updating Android FPS HUD.
 The subsequent 0.10 log confirms that game-frame samples reach the FPS counter;
-the user reports that scene/texture corruption still persists through 0.12. The
-latest 0.12 diagnostic also records two driver imports rejected by the ELF
-RPATH/RUNPATH check, despite the bundled Turnip loading successfully. Version 0.13
-addresses that import failure and separately reproduced stencil layout, transfer
-and cache-lifetime defects. Verification is recorded below; the visual result
-during a race still requires a run on the user's device.
+the user reports that scene/texture corruption still persists through 0.13. The
+latest diagnostic confirms successful import and use of the experimental GameHub
+Turnip 26.3 driver after the 0.13 RUNPATH compatibility change. The user reports
+fewer artifacts with that driver, but the scene is still corrupted. Version 0.14
+addresses separately reproduced rendering-boundary dependencies and stencil-copy
+validity defects, and adds optional variable-FPS and photomode patches. Verification
+is recorded below; the visual result during a race still requires a run on the
+user's device.
 
 The supplied 0.5 device log confirms local preparation of update 1.28, loading
 Turnip Gen8 V39-patched on Adreno 840, creation of the native Vulkan swapchain,
@@ -424,6 +426,120 @@ required device extensions: `VK_KHR_swapchain`, `VK_KHR_push_descriptor`,
 Vulkan probe alone does not prove that those renderer requirements are satisfied.
 
 ### Verification
+
+#### Android 0.14 rendering dependencies, stencil copies and optional patches
+
+The supplied 0.13 diagnostic confirms that **GameHub Turnip 26.3 + DD GMEM +
+PWR_MAX (Experimental)** is imported, activated and reused after restarting the
+app. The actual game process reports Adreno 840 and Vulkan 1.4.359. Its profile
+is fixed 60 FPS, internal/output 1280x720, with motion blur/DOF disabled. The
+previous bundled-driver run and this run have different lengths, and the log
+does not establish identical workloads. Their isolated FPS samples are not a
+controlled driver benchmark.
+
+Both recorded sessions pass the D32/D32S8 transfer probes. Each contains eight
+sampled generic source-lookup fallbacks followed by eight stencil GPU readbacks.
+Those fallback warnings do not establish a failed stencil transfer: the generic
+path rejects the placeholder and the specialized stencil path supplies its bytes.
+The new work corrects additional defects reproduced from the production code.
+
+APK source: `ded741574bb4536f13bd32bbf0ca9777909f1133`, `versionCode 14`,
+tree `a8e0e5d101964a9f5a7c1d1c9bf332d4c4effbaa`.
+
+- **Rendering boundaries:** `Scheduler::BeginRendering` emits an attachment
+  dependency before a new dynamic-rendering instance, including color and
+  depth/stencil LOAD/CLEAR. The same-state continuation still returns before
+  this dependency, so consecutive draws within an instance do not acquire
+  extra barriers. The scope uses color output and early/late fragment tests,
+  handles readonly aspects independently, and works with direct/threaded
+  recording and either `FewerBarriers` setting. Vulkan does not implicitly order
+  separate instances; see [vkCmdEndRendering](https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdEndRendering.html).
+  The first eight dependencies are recorded in the device log.
+- **Stencil bytes and validity:** the old `CopyImage` omitted S8 from its copy
+  regions but could mark the destination stencil valid and clear its pending
+  upload. Raw depth/color copies now leave the separate stencil allocation's
+  bytes and state alone. Cache relocation explicitly requests preservation and
+  emits an S8 copy when the source is current and host formats match. This is
+  limited to mip 0, which is the plane certified by the existing upload path.
+  Partial copies do not certify uncopied layers/mips. `CopyDepthStencil` also
+  accounts for an invalid or pending source instead of certifying stale data.
+- **Intermediate buffer:** depth/color copies through scratch storage wait for
+  prior reads as well as writes and register their own transfer read/write
+  accesses before that storage can be reused.
+
+In **Sistema → Gráficos e desempenho → Ajustar FPS, resolução e patches**, the
+new optional choices are:
+
+| Option | Behavior |
+| --- | --- |
+| Variable FPS with a cap | Reuses the existing deltatime patch with a runtime limit of 40, 45, 60, 90 or 120 FPS. The new mode initially selects 60; existing original/fixed/unlocked preferences are preserved. |
+| Disable extra photomode processing | Applies the existing 1.28 photomode patch, with the original executable bytes now checked before the write. |
+| Remove photomode camera limits | Applies the three distance/collision/height writes from the [primary patch catalogue](https://github.com/illusionyy/PS-Game-Patch/blob/65914503123d4e643aa5aa0e8c720de8e99ef7e8/patches/xml/Driveclub-Orbis.xml), each guarded by its original-byte hash. |
+
+The two photomode choices start disabled and affect that mode only. Variable
+90/120 FPS is explicitly experimental; the Windows camera-response hook is not
+implemented by the Android/FEX path. The existing deltatime patch caps each
+simulation step at about 33 ms and carries bounded timing debt, so sustained
+performance below 30 FPS can still slow the game. A selected cap is not a
+performance guarantee. SSAO/reflection/shadow offsets from an unverified preset
+are not included.
+
+The identity is now `android-patches-v2`, including the variable cap and both
+photomode flags. Java and the runtime still read v1 profiles with the new fields
+at `60 / off / off`; all previous choices keep their meaning. A changed option
+produces a new local preparation identity. The original game files are not
+patched in place. The four photomode writes and the combined selected catalogue
+were also checked privately against the supplied 1.28 executable recognized by
+the preparer; no game bytes or executable were added to the repository.
+
+| Local regression | Result |
+| --- | --- |
+| Production rendering scheduler and barrier policy | **1,652/1,652 checks**, covering 64 scheduler scenarios and 42 helper combinations. The extracted 0.13 methods fail 156 checks. |
+| Production copy/upload methods with region-based byte storage | **23,988/23,988 checks** across 306 scenarios. The 0.13 methods fail 1,427 checks, including stale validity, missing S8 bytes and scratch access tracking. |
+| Existing stencil and copy regressions | **787/787** geometry/tiling checks, **81/81** cache cases and the Android/desktop depth-copy guard policies pass without changing their fixtures. |
+| Real Vulkan, local software driver | **6/6** missing-dependency controls report `SYNC-HAZARD`; **6/6** production-helper cases preserve attachment bytes and readback padding with zero validation errors. VVL 1.4.335, Mesa/Lavapipe 25.0.7, llvmpipe with LLVM 19.1.7. |
+| Patch compilation and profile parsing | **128 timing/resolution/blur profiles**, optional photomode writes, signature rejection, v1 migration, canonical v2 identities and atomic generation behavior pass. |
+| Android Java sources | Launcher and instrumentation sources compile against SDK 35; the suite contains 24 test methods. Device execution is recorded below. |
+
+The negative controls compile the actual old methods in the current harness;
+the old `CopyImage` receives an ignored compatibility argument for its previous
+signature. Command transport and storage are controlled in these host tests.
+They do not execute the complete old APK or a game race.
+
+The independent `rendering-sync` CI job builds Vulkan-ValidationLayers SDK
+1.4.335.0 and its dependencies at pinned commits in `out/validation-layer/prefix`.
+The inspected VVL 1.3.275 code assumes ordering between these rendering instances
+and cannot validate this particular regression. The test explicitly enables synchronization
+validation and `syncval_load_op_after_store_op_validation`; missing support is a
+failure. Six negative cases must report `SYNC-HAZARD` and are never submitted.
+Their positive counterparts use the production helper, submit color/D32S8
+operations, and compare the resulting depth/stencil/color bytes and padding.
+This host-only layer is not packaged in the Android APK.
+
+| Final source CI gate | Result |
+| --- | --- |
+| [Android ARM64 build and package audit](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/actions/runs/46208163001/job/141175539352) | **Passed:** native regressions, ARM64 package, nine Bionic libraries, CPU/JNI exports, dependency closure and the exact bundled Turnip. |
+| [Real Vulkan synchronization validation](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/actions/runs/46208163001/job/141175539588) | **Passed:** 6/6 negative controls and 6/6 positive cases, with attachment bytes/padding correct and zero errors in the positive cases. VVL 1.4.335, llvmpipe/LLVM 20.1.2. |
+| [Android 15 launcher, controls and export](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/actions/runs/46208163001/job/141175539574) | **Passed:** all 24 instrumentation tests, folder/PKG/driver pickers, patch form, HUD and controls, plus export of session/Vulkan diagnostic records. |
+| [Actual Bionic/FEX ARM64 execution](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/actions/runs/46208163001/job/141177794582) | **Passed:** all nine Bionic ARM64 test executables exit 0, including 61 FEX checks; 2,072/2,072 public providers resolve from the packaged libraries, with zero registration failures. |
+| [Linux AppImage build and smoke](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/actions/runs/46208168630/job/141175624548) | **Passed:** native runtime, font regression, AppImage packaging and smoke. Actual checkout `63ae99c4722bc3dc323e6f002dfc9f898d3f514c` has the exact source tree recorded above. |
+
+The final instrumented suite preserves all 24 test methods. Two test-harness
+issues found in earlier attempts were corrected without changing production
+behavior: the settings test now selects the actual form ScrollView, and the
+controls test waits for a focused landscape frame before dispatching a synthetic
+gesture. Bounds, MotionEvents and gesture assertions execute on one UI task so
+the Activity's startup rotation cannot release an in-progress simulated touch.
+The explicit cancellation/focus-loss and independent pointer-release checks remain.
+
+The signed delivery, `Driveclub-Android-0.14-Turnip-FEX-arm64.apk`, is
+**17389929 bytes**, SHA-256
+`47affdc3e06cbf7778c9b1a683f285ebab349f44927037fae12774ee90ce4e69`. Its manifest is `org.driveclub.port`, version code 14 / version
+name 0.14. APK Signature Scheme v3 verification confirms the same signing
+certificate as 0.13. All **28 non-signature entries** match the
+verified CI artifact, including the nine AArch64/Bionic libraries and pinned
+Turnip driver. The elimination of the reported race artifacts on the physical
+Adreno remains a separate device check.
 
 #### Android 0.13 stencil preservation and driver RUNPATH compatibility
 
