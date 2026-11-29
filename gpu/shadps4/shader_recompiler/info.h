@@ -263,7 +263,13 @@ struct Info : InfoPersistent {
 
     void AddBindings(Backend::Bindings& bnd) const {
         bnd.buffer += buffers.size();
-        bnd.unified += buffers.size() + images.size() + samplers.size();
+        bnd.unified += buffers.size() + samplers.size();
+        // Dynamic mip fallback consumes one descriptor per level. A cache hit
+        // must advance exactly as EmitContext::DefineImagesAndSamplers does,
+        // otherwise a later graphics stage binds resources at the wrong index.
+        for (const auto& image : images) {
+            bnd.unified += image.NumBindings(*this);
+        }
         bnd.user_data += ud_mask.NumRegs();
     }
 

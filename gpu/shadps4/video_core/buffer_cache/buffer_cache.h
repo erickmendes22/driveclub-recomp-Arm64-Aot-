@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <condition_variable>
 #include <mutex>
 
@@ -168,8 +169,11 @@ public:
     /// Processes the fault buffer.
     void ProcessFaultBuffer();
 
-    /// Synchronizes all buffers needed for DMA.
-    void SynchronizeDmaBuffers();
+    /// Uploads CPU changes for raw BDA reads and reports pending GPU writes to those ranges.
+    /// The caller flushes a dependency before recording the shader if this returns true.
+    bool SynchronizeDmaBuffers();
+    /// Notes the shader's raw reads after its draw/dispatch, so later uploads wait for them.
+    void RecordDmaReads(vk::PipelineStageFlags2 stage);
 
     /// Commits pending sparse buffer memory binds. Must be called before every scheduler submit.
     void SubmitPendingArenaBinds(Vulkan::SubmitInfo& info);
@@ -184,6 +188,24 @@ public:
     }
 
 private:
+    // Resident ranges may cross an arena-page boundary or cover 4 GiB. Select
+    // the arena for each piece and keep SynchronizeMemory's u32 size exact.
+    template <typename Visit>
+    void ForEachDmaReadRange(Visit&& visit) {
+        const u64 page_block_bits = arena_page_bits - block_shift;
+        const u64 max_blocks = u64{0xffffffffu} >> block_shift;
+        for (const auto& range : resident_ranges) {
+            for (u64 first = range.start; first < range.end;) {
+                const u64 page = first >> page_block_bits;
+                const u64 page_end = (page + 1) << page_block_bits;
+                const u64 end = std::min({range.end, page_end, first + max_blocks});
+                const auto* arena = address_space[page];
+                ASSERT(arena != nullptr);
+                visit(arena, first << block_shift, u32((end - first) << block_shift));
+                first = end;
+            }
+        }
+    }
     struct ArenaBinds {
         const Buffer* arena;
         boost::container::small_vector<vk::SparseMemoryBind, 32> binds;

@@ -45,6 +45,18 @@ public:
     void CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* dst,
                     std::span<const vk::BufferCopy> copies);
 
+    struct BufferCopyHazards {
+        bool source_destination{};
+        bool destinations{};
+    };
+    /// Sparse arenas may be different VkBuffers backed by the same guest bytes.
+    /// Ordinary allocations keep their own identity, including staging/ring buffers.
+    static AddressRange BufferAccessRange(const VideoCore::Buffer* buffer, u64 offset, u64 size);
+    /// Checks every source against every destination, not just corresponding regions.
+    static BufferCopyHazards CheckBufferCopyHazards(const VideoCore::Buffer* src,
+                                                   const VideoCore::Buffer* dst,
+                                                   std::span<const vk::BufferCopy> copies);
+
     void FillBuffer(const VideoCore::Buffer* dst, u64 offset, u64 size, u32 value);
 
     void InlineData(VideoCore::Buffer* dst, u64 offset, u32 value);

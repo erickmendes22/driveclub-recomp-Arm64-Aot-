@@ -11,6 +11,7 @@
 #include <set>
 #include <chrono>
 #include <mutex>
+#include <new>
 #include <unordered_set>
 #include <xxhash.h>
 #include "video_core/renderer_vulkan/ui_composition.h"
@@ -52,6 +53,19 @@ namespace Vulkan {
 namespace {
 DriveMotion* g_drive_motion = nullptr;
 bool g_taa_noted = false; ///< BindBuffers noted the anti-aliasing camera last time (its threads, one at a time)
+bool LightingDiagnosticsEnabled() {
+    static const bool enabled = [] {
+        if (const char* value = std::getenv("BB_LIGHTING_DIAGNOSTICS")) {
+            return std::atoi(value) != 0;
+        }
+#ifdef __ANDROID__
+        return true;
+#else
+        return false;
+#endif
+    }();
+    return enabled;
+}
 // The game's anti-aliasing pass carries its camera matrices: frame generation takes its motion
 // vectors from them.
 void NoteTaaBuffer(u64 hash, u32 slot, const void* data, u32 size) {
@@ -2149,6 +2163,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     }
 
     ResetBindings(true);
+    CaptureLightingList();
     scheduler.KickRecording();
 }
 
@@ -2202,6 +2217,7 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
     DebugState.IncDispatch();
 
     ResetBindings(true);
+    CaptureLightingList();
     scheduler.KickRecording();
 }
 
@@ -2343,6 +2359,7 @@ void Rasterizer::JoinBindHelper(void* context) {
 }
 
 bool Rasterizer::BindResources(const Pipeline* pipeline) {
+    pending_lighting_capture = {};
     if (IsComputeImageCopy(pipeline) || IsComputeMetaClear(pipeline) ||
         IsComputeImageClear(pipeline)) {
         return false;
@@ -2472,7 +2489,8 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     }
 
     if (uses_dma) {
-        buffer_cache.SynchronizeDmaBuffers();
+        needs_barrier |= buffer_cache.SynchronizeDmaBuffers();
+        bound_dma_reads = true;
         fault_process_pending = true;
     }
 
@@ -2696,6 +2714,11 @@ void Rasterizer::ResetBindings(bool is_compute) {
         runtime.AccessBuffer(buffer, offset, size, dst_stage,
                              vk::AccessFlagBits2::eShaderRead | write_flag);
     }
+    if (bound_dma_reads) {
+        buffer_cache.RecordDmaReads(is_compute ? vk::PipelineStageFlagBits2::eComputeShader
+                                              : vk::PipelineStageFlagBits2::eAllGraphics);
+        bound_dma_reads = false;
+    }
     bound_images.clear();
     bound_buffers.clear();
     needs_barrier = false;
@@ -2909,6 +2932,110 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
     return true;
 }
 
+void Rasterizer::NoteLightingList(LightingListBinding binding) {
+    const bool writer = binding.shader == 0xbfce517cull && binding.slot == 5;
+    LightingListBinding* previous = nullptr;
+    for (auto& item : lighting_writers) {
+        if (item.serial && item.guest == binding.guest && item.width == binding.width &&
+            item.height == binding.height) {
+            previous = &item;
+            break;
+        }
+    }
+    if (writer) {
+        binding.serial = ++lighting_writer_serial;
+        if (!previous) {
+            const auto empty = std::ranges::find_if(lighting_writers,
+                                                   [](const auto& item) { return item.serial == 0; });
+            if (empty != lighting_writers.end()) {
+                previous = &*empty;
+            }
+        }
+        if (previous) {
+            *previous = binding;
+            previous->buffer = nullptr; // retain identity only, never a later dereference
+        }
+    }
+    const LightingDiagnostics::Key key{binding.shader, binding.slot, binding.width, binding.height};
+    std::uint64_t observation{};
+    if (lighting_binding_budget.Observe(key, observation)) {
+        const char* match = !previous ? "unseen" :
+            previous->handle == binding.handle && previous->offset == binding.offset &&
+                    previous->size == binding.size ? "same-binding" : "different-binding";
+        std::printf("GPU: lighting list %s shader=%#llx slot=%u dimension=%ux%u "
+                    "guest=%#llx descriptor_bytes=%llu stride=%u records=%u required=%llu "
+                    "binding=%s handle=%#llx offset=%llu bytes=%llu push_ud0=%u "
+                    "writer_binding=%llu match=%s constants=%s frozen=%ux%u "
+                    "observation=%llu (bounded; binding evidence, not pixel validation)\n",
+                    writer ? "writer" : "reader", static_cast<unsigned long long>(binding.shader),
+                    binding.slot, binding.width, binding.height,
+                    static_cast<unsigned long long>(binding.guest),
+                    static_cast<unsigned long long>(binding.guest_size), binding.stride, binding.records,
+                    static_cast<unsigned long long>(binding.required), binding.host ? "host" : "guest",
+                    static_cast<unsigned long long>(binding.handle),
+                    static_cast<unsigned long long>(binding.offset),
+                    static_cast<unsigned long long>(binding.size), binding.pushed_limit,
+                    static_cast<unsigned long long>(previous ? previous->serial : 0), match,
+                    binding.frozen_constants ? "ring+live" : "live", binding.frozen_width,
+                    binding.frozen_height, static_cast<unsigned long long>(observation));
+    }
+    // Reflection passes smaller than the scene still get binding diagnostics,
+    // but cannot spend the capture allowance reserved for scene-sized lists.
+    if (writer && binding.width >= 640 && binding.height >= 360 && binding.required &&
+        lighting_capture_budget.Observe(key, observation)) {
+        pending_lighting_capture = binding;
+    }
+}
+
+void Rasterizer::CaptureLightingList() {
+    auto binding = std::exchange(pending_lighting_capture, {});
+    if (!binding.buffer) {
+        return;
+    }
+    const auto* source = binding.buffer;
+    binding.buffer = nullptr; // the deferred operation must not retain the source/rasterizer
+    const u64 bytes = LightingDiagnostics::CaptureBytes(source->SizeBytes(), binding.offset,
+                                                       binding.size, binding.required);
+    if (!source->Handle() || !bytes) {
+        std::printf("GPU: lighting capture skipped: invalid source or empty range (%ux%u)\n",
+                    binding.width, binding.height);
+        return;
+    }
+    auto staging = std::unique_ptr<VideoCore::Buffer>(new (std::nothrow) VideoCore::Buffer(
+        instance, 0, bytes, VideoCore::MemoryType::HostCached, "DriveClub lighting diagnostic"));
+    if (!staging || !staging->Handle() || staging->mapped_data.size() < bytes) {
+        std::printf("GPU: lighting capture skipped: staging allocation unavailable (%llu bytes)\n",
+                    static_cast<unsigned long long>(bytes));
+        return;
+    }
+    // ResetBindings has recorded the dispatch's actual shader writes already.
+    // CopyBuffer now orders those writes before reading the effective buffer,
+    // including a host replacement that has no corresponding guest allocation.
+    const vk::BufferCopy copy{.srcOffset = binding.offset, .dstOffset = 0, .size = bytes};
+    runtime.CopyBuffer(source, staging.get(), std::span{&copy, 1});
+    scheduler.RequestHostReadBarrier();
+    scheduler.DeferPriorityOperation(LightingDiagnostics::OwnReadback(
+        std::move(staging), bytes, [binding, bytes](std::span<const u8> data) {
+            const u64 expected_tiles = binding.required / LightingDiagnostics::TileBytes;
+            const auto summary = LightingDiagnostics::Summarize(data, expected_tiles);
+            const auto hash = XXH3_64bits(data.data(), data.size());
+            std::printf("GPU: lighting GPU sample writer_binding=%llu dimension=%ux%u "
+                        "binding=%s handle=%#llx guest=%#llx bytes=%llu/%llu scope=%s "
+                        "tiles=%u/%llu hash=%016llx nonempty=%u count_max=%u over_24=%u "
+                        "first_counts=%u,%u,%u,%u (completed GPU copy; counts are observations)\n",
+                        static_cast<unsigned long long>(binding.serial), binding.width, binding.height,
+                        binding.host ? "host" : "guest", static_cast<unsigned long long>(binding.handle),
+                        static_cast<unsigned long long>(binding.guest),
+                        static_cast<unsigned long long>(bytes),
+                        static_cast<unsigned long long>(binding.required),
+                        bytes == binding.required ? "full" : "partial", summary.tiles,
+                        static_cast<unsigned long long>(expected_tiles),
+                        static_cast<unsigned long long>(hash), summary.nonempty, summary.max_count,
+                        summary.over_capacity, summary.first_counts[0], summary.first_counts[1],
+                        summary.first_counts[2], summary.first_counts[3]);
+        }));
+}
+
 void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* prepared,
                              Shader::Backend::Bindings& binding,
                              Shader::PushData& push_data, u32& write_index) {
@@ -2983,9 +3110,18 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
             } else if (desc.buffer_type == Shader::BufferType::BdaPagetable) {
                 const auto* bda_buffer = buffer_cache.GetBdaPageTableBuffer();
                 buffer_infos.emplace_back(bda_buffer->Handle(), 0, bda_buffer->SizeBytes());
+                // EmitContext's BDA resolver only OpLoads this table. The storage
+                // descriptor is conservatively marked writable, but there is no
+                // shader store to order against another table read.
+                needs_barrier |= runtime.IsBufferAccessed(bda_buffer, 0, bda_buffer->SizeBytes());
+                bound_buffers.emplace_back(bda_buffer, 0, bda_buffer->SizeBytes(), false);
             } else if (desc.buffer_type == Shader::BufferType::FaultBuffer) {
                 const auto* fault_buffer = buffer_cache.GetFaultBuffer();
                 buffer_infos.emplace_back(fault_buffer->Handle(), 0, fault_buffer->SizeBytes());
+                // EmitBdaPageFault performs an atomic OR into this bitmap.
+                needs_barrier |= runtime.IsBufferAccessed(fault_buffer, 0, fault_buffer->SizeBytes(),
+                                                          true);
+                bound_buffers.emplace_back(fault_buffer, 0, fault_buffer->SizeBytes(), true);
             } else if (desc.buffer_type == Shader::BufferType::SharedMemory) {
                 auto& lds_buffer = buffer_cache.GetStreamBuffer();
                 const auto& cs_program = CsRegs();
@@ -3073,16 +3209,23 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 bool host_lighting_list = false;
                 const bool list_writer = stage.pgm_hash == 0xbfce517cull && buffer_index == 5;
                 const bool list_reader = stage.pgm_hash == 0x2c918c06ull && buffer_index == 1;
-                if (lighting_cull_fix && (list_writer || list_reader) && !stage.buffers.empty()) {
+                u32 list_width{}, list_height{};
+                u64 list_required{};
+                const bool lighting_diagnostics = LightingDiagnosticsEnabled();
+                if ((lighting_cull_fix || lighting_diagnostics) && (list_writer || list_reader) &&
+                    !stage.buffers.empty()) {
                     const auto constants = stage.buffers[0].GetSharp(stage);
                     if (constants.GetSize() >= 112 &&
                         memory->IsValidGpuMapping(constants.base_address, 112)) {
                         const auto* words = reinterpret_cast<const u32*>(constants.base_address);
                         const u32 w = words[22], h = words[23];
+                        list_width = w;
+                        list_height = h;
                         if (w > 0 && h > 0 && w <= 8192 && h <= 8192) {
                             const u64 tiles = u64((w + 15) / 16) * ((h + 15) / 16);
                             const u64 required = tiles * 100; // count + up to 24 volume IDs
-                            if (required > size) {
+                            list_required = required;
+                            if (lighting_cull_fix && required > size) {
                                 auto& replacement = lighting_lists[vsharp.base_address];
                                 if (list_writer && (!replacement || replacement->SizeBytes() < required)) {
                                     if (replacement) {
@@ -3109,6 +3252,38 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                             }
                         }
                     }
+                }
+                if (lighting_diagnostics && (list_writer || list_reader)) {
+                    LightingListBinding observed{
+                        .buffer = buffer,
+                        .guest = vsharp.base_address,
+                        .shader = stage.pgm_hash,
+                        .handle = u64(reinterpret_cast<uintptr_t>(static_cast<VkBuffer>(buffer->Handle()))),
+                        .offset = offset,
+                        .size = size,
+                        .guest_size = vsharp.GetSize(),
+                        .required = list_required,
+                        .slot = buffer_index,
+                        .width = list_width,
+                        .height = list_height,
+                        .stride = vsharp.GetStride(),
+                        .records = vsharp.num_records,
+                        .pushed_limit = push_data.ud_regs[0],
+                        .host = host_lighting_list,
+                    };
+                    // Observe the frozen constants actually bound to the shader as
+                    // well as the live guest constants used by the existing policy.
+                    // A difference is reported, without changing that policy here.
+                    if (const auto* constants_ring = num_ring_stages ? FindRingBinding(stage, 0) : nullptr;
+                        constants_ring && constants_ring->size >= 96) {
+                        const u8* data = constants_ring->host_copy
+                                             ? constant_ring->HostCopy(constants_ring->offset)
+                                             : constant_ring->Data(constants_ring->offset);
+                        std::memcpy(&observed.frozen_width, data + 22 * sizeof(u32), sizeof(u32));
+                        std::memcpy(&observed.frozen_height, data + 23 * sizeof(u32), sizeof(u32));
+                        observed.frozen_constants = true;
+                    }
+                    NoteLightingList(observed);
                 }
                 const u64 offset_aligned = Common::AlignDown(offset, alignment);
                 const u64 adjust = offset - offset_aligned;

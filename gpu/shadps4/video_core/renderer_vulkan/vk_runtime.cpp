@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <vector>
 #include <set>
@@ -139,14 +140,162 @@ Runtime::Runtime(const Instance& instance_, Scheduler& scheduler_)
     memory_barrier.dstStageMask = vk::PipelineStageFlagBits2::eAllCommands;
     memory_barrier.dstAccessMask =
         vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+    std::puts("GPU: buffer synchronization: sparse guest-address hazards and packed overlap copies active");
 }
 
 void Runtime::TickFrame() {
     staging_pool.TickFrame();
 }
 
+AddressRange Runtime::BufferAccessRange(const VideoCore::Buffer* buffer, u64 offset, u64 size) {
+    // GetArena keeps old sparse handles alive after migration and binds their
+    // backing memory into the replacement. Their common identity is guest VA,
+    // not the Buffer pointer or VkBuffer handle. No ordinary allocation uses 0.
+    const bool sparse = buffer->mem_type == VideoCore::MemoryType::Sparse;
+    const u64 start = offset + (sparse ? buffer->cpu_addr : 0);
+    return {sparse ? 0 : reinterpret_cast<u64>(buffer), start, start + size - 1};
+}
+
+Runtime::BufferCopyHazards Runtime::CheckBufferCopyHazards(
+    const VideoCore::Buffer* src, const VideoCore::Buffer* dst,
+    std::span<const vk::BufferCopy> copies) {
+    BufferCopyHazards hazards;
+    u64 src_min = ~0ULL, src_max = 0, dst_min = ~0ULL, dst_max = 0;
+    u64 previous_dst_end = 0;
+    bool ordered_destinations = true;
+    for (const auto& copy : copies) {
+        if (!copy.size) {
+            continue;
+        }
+        ASSERT_MSG(copy.srcOffset <= src->SizeBytes() &&
+                       copy.size <= src->SizeBytes() - copy.srcOffset,
+                   "Buffer copy source range is out of bounds");
+        ASSERT_MSG(copy.dstOffset <= dst->SizeBytes() &&
+                       copy.size <= dst->SizeBytes() - copy.dstOffset,
+                   "Buffer copy destination range is out of bounds");
+        src_min = std::min<u64>(src_min, copy.srcOffset);
+        src_max = std::max<u64>(src_max, copy.srcOffset + copy.size);
+        dst_min = std::min<u64>(dst_min, copy.dstOffset);
+        dst_max = std::max<u64>(dst_max, copy.dstOffset + copy.size);
+        ordered_destinations &= copy.dstOffset >= previous_dst_end;
+        previous_dst_end = copy.dstOffset + copy.size;
+    }
+    if (src_min == ~0ULL) {
+        return hazards;
+    }
+    const bool possible_alias =
+        BufferAccessRange(src, src_min, src_max - src_min)
+            .Overlaps(BufferAccessRange(dst, dst_min, dst_max - dst_min));
+    if (!possible_alias && ordered_destinations) {
+        return hazards;
+    }
+
+    // Sorted disjoint uploads need no allocation. Other batches are compared as
+    // interval unions, so a gap between distant regions cannot trigger a copy.
+    std::vector<AddressRange> destinations;
+    destinations.reserve(copies.size());
+    for (const auto& copy : copies) {
+        if (copy.size) {
+            destinations.push_back(BufferAccessRange(dst, copy.dstOffset, copy.size));
+        }
+    }
+    std::ranges::sort(destinations, {}, &AddressRange::range_start);
+    for (size_t i = 1; i < destinations.size(); ++i) {
+        hazards.destinations |= destinations[i - 1].Overlaps(destinations[i]);
+    }
+    if (!possible_alias) {
+        return hazards;
+    }
+    std::vector<AddressRange> sources;
+    sources.reserve(copies.size());
+    for (const auto& copy : copies) {
+        if (copy.size) {
+            sources.push_back(BufferAccessRange(src, copy.srcOffset, copy.size));
+        }
+    }
+    std::ranges::sort(sources, {}, &AddressRange::range_start);
+    size_t source_index = 0, destination_index = 0;
+    while (source_index < sources.size() && destination_index < destinations.size()) {
+        const auto& source = sources[source_index];
+        const auto& destination = destinations[destination_index];
+        if (source.Overlaps(destination)) {
+            hazards.source_destination = true;
+            break;
+        }
+        if (source.range_end < destination.range_start) {
+            ++source_index;
+        } else {
+            ++destination_index;
+        }
+    }
+    return hazards;
+}
+
 void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* dst,
                          std::span<const vk::BufferCopy> copies) {
+    if (copies.empty()) {
+        return;
+    }
+    if (std::ranges::any_of(copies, [](const auto& copy) { return copy.size == 0; })) {
+        std::vector<vk::BufferCopy> nonempty;
+        nonempty.reserve(copies.size());
+        for (const auto& copy : copies) {
+            if (copy.size) {
+                nonempty.push_back(copy);
+            }
+        }
+        CopyBuffer(src, dst, nonempty);
+        return;
+    }
+    const auto hazards = CheckBufferCopyHazards(src, dst, copies);
+    if (hazards.source_destination) {
+        // vkCmdCopyBuffer forbids ANY source/destination memory overlap, even
+        // across different sparse handles or different entries of pRegions.
+        // Snapshot every source before the first destination write. Pack only
+        // copied bytes; the distance between sparse regions does not allocate RAM.
+        u64 scratch_size = 0;
+        std::vector<vk::BufferCopy> loads, stores;
+        loads.reserve(copies.size());
+        stores.reserve(copies.size());
+        for (const auto& copy : copies) {
+            ASSERT_MSG(copy.size <= std::numeric_limits<u64>::max() - 3,
+                       "Buffer copy scratch size overflow");
+            const u64 aligned_size = (copy.size + 3) & ~u64{3};
+            ASSERT_MSG(scratch_size <= std::numeric_limits<u64>::max() - aligned_size,
+                       "Buffer copy scratch total overflow");
+            loads.emplace_back(copy.srcOffset, scratch_size, copy.size);
+            stores.emplace_back(scratch_size, copy.dstOffset, copy.size);
+            scratch_size += aligned_size;
+        }
+        static std::atomic<u32> snapshot_reports{};
+        if (snapshot_reports.load(std::memory_order_relaxed) < 4 &&
+            snapshot_reports.fetch_add(1, std::memory_order_relaxed) < 4) {
+            std::printf("GPU: buffer alias snapshot: src_guest=%#llx, dst_guest=%#llx, regions=%zu, "
+                        "packed_bytes=%llu (first 4)\n",
+                        static_cast<unsigned long long>(src->cpu_addr + copies.front().srcOffset),
+                        static_cast<unsigned long long>(dst->cpu_addr + copies.front().dstOffset),
+                        copies.size(), static_cast<unsigned long long>(scratch_size));
+        }
+        const auto scratch = staging_pool.Request(scratch_size, VideoCore::MemoryType::DeviceLocal, 4);
+        ASSERT_MSG(scratch.buffer && scratch.buffer->Handle(), "Buffer copy scratch allocation failed");
+        for (auto& copy : loads) {
+            copy.dstOffset += scratch.offset;
+        }
+        for (auto& copy : stores) {
+            copy.srcOffset += scratch.offset;
+        }
+        CopyBuffer(src, scratch.buffer, loads);
+        CopyBuffer(scratch.buffer, dst, stores);
+        return;
+    }
+    if (hazards.destinations) {
+        // Overlapping destinations are invalid in one Vulkan copy command.
+        // Preserve the caller's region order; the normal tracker orders writes.
+        for (const auto& copy : copies) {
+            CopyBuffer(src, dst, std::span{&copy, 1});
+        }
+        return;
+    }
     scheduler.EndRendering();
 
     // bbport: many regions (HLE copy shaders) are tracked as one bounding range per buffer:
@@ -1342,11 +1491,10 @@ void Runtime::SetBackingSamples(VideoCore::Image* image, u32 num_samples, bool c
 
 bool Runtime::IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 size,
                                bool check_read_access) {
-    const AddressRange range = {
-        .resource = reinterpret_cast<u64>(handle),
-        .range_start = offset,
-        .range_end = offset + size - 1,
-    };
+    if (!size) {
+        return false;
+    }
+    const AddressRange range = BufferAccessRange(handle, offset, size);
     bool has_access = barrier_tracker.FindRange(range, Access::Write);
     if (check_read_access && !has_access) {
         has_access |= barrier_tracker.FindRange(range, Access::Read);
@@ -1356,11 +1504,10 @@ bool Runtime::IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 
 
 void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size,
                            vk::PipelineStageFlags2 src_stage, vk::AccessFlags2 src_access) {
-    AddressRange range = {
-        .resource = reinterpret_cast<u64>(handle),
-        .range_start = offset,
-        .range_end = offset + size - 1,
-    };
+    if (!size) {
+        return;
+    }
+    AddressRange range = BufferAccessRange(handle, offset, size);
 
     constexpr static vk::AccessFlags2 READ_MASK =
         vk::AccessFlagBits2::eIndexRead | vk::AccessFlagBits2::eVertexAttributeRead |

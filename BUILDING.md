@@ -427,6 +427,71 @@ Vulkan probe alone does not prove that those renderer requirements are satisfied
 
 ### Verification
 
+#### Android 0.15 sparse aliases, shader permutations and scene diagnostics
+
+The supplied 0.14 diagnostic still reports visible corruption on the user's
+Android 16 / Adreno 840 device. Both retained native sessions use the imported
+GameHub Turnip 26.3 driver. D32/D32S8 and CubeLOD synthetic tests pass in both
+the 0.13 and 0.14 logs; these are not new evidence of a visually correct race.
+The old specialization memo report did not count how many hits were checked,
+and the first eight rendering-boundary messages were all consumed by boot's
+color-only passes.
+
+Version code 15 / version name 0.15 addresses additional reproducible defects:
+
+- **Sparse buffer dependencies:** migrated arenas retain different `VkBuffer`
+  handles backed by the same guest bytes. Hazard tracking now uses their shared
+  guest address range. Independent ordinary buffers keep separate identities.
+- **Overlapping copies:** the renderer detects intersection of any source and
+  any destination, including different sparse aliases and different copy
+  regions. It snapshots all sources before writing destinations. Temporary
+  storage holds only the packed copy bytes, not the gaps between distant ranges.
+  Overlapping destinations are ordered, and the HLE multicopy optimization uses
+  the same safe path when necessary. Vulkan forbids source/destination memory
+  overlap within one [buffer-copy command](https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdCopyBuffer.html).
+- **Raw address reads:** BDA page-table reads, fault bitmap atomics and shader
+  reads of resident guest ranges now participate in dependency tracking. Later
+  uploads wait for prior shader reads. Resident ranges are split at arena and
+  `u32` boundaries, including a range of exactly 4 GiB.
+- **Shader permutations:** buffer lane addressing and coherent writes are part
+  of specialization identity. Cache hits advance past every descriptor consumed
+  by dynamic mip arrays. Preloaded pipeline layouts retain the mip counts of
+  the selected permutation instead of consulting a different permutation's
+  shared metadata. Shader generation 87 / metadata version 11 invalidate the
+  older cache automatically.
+- **Defensive memo checks:** Android samples the first hit and one in 1,024 per
+  program. A mismatch uses the full lookup immediately and disables only that
+  program's memo. Logs report the actual checks and mismatch count.
+- **Scene evidence:** depth/stencil rendering boundaries have their own bounded
+  log allowance. Lighting-list writer/reader records identify actual bindings,
+  dimensions and sizes. Up to two completed GPU samples per scene-sized
+  dimension (12 dimensions maximum, 1 MiB maximum per sample) report hashes and
+  tile counts. Copies read the effective buffer, including a host replacement;
+  deferred callbacks own their staging memory and do not retain the rasterizer.
+  `BB_LIGHTING_DIAGNOSTICS=0` disables these optional samples.
+
+The local regressions execute the production methods with controlled command
+transport: buffer tracking/copies pass 143 cases; specialization and memo policy
+pass 25 checks; actual memo lookup blocks pass seven cases in each checked mode;
+preload/layout loops pass 36 checks. The 0.14 methods fail the corresponding
+negative controls. DMA range preparation and bounded lighting readback ownership
+also pass. Existing rendering-boundary and image/stencil regressions remain at
+1,652/1,652 and 23,988/23,988 checks.
+
+`tests/test_buffer_aliasing_vulkan.cpp` runs the extracted production methods
+against real Vulkan buffers bound to shared `VkDeviceMemory`, checking bytes,
+untouched padding and emitted dependencies. It models sparse-arena metadata
+with ordinary aliases because a software driver need not support sparse
+residency. It does not claim to test `vkQueueBindSparse`. Syncval's documented
+aliasing/sparse limitations mean a clean validation log alone is insufficient;
+the test also asserts the production tracker's decisions and GPU output.
+Its invalid overlap controls are recorded for validation and never submitted.
+The CI workflow runs this test with Lavapipe and the pinned validation layer.
+
+Full ARM64, Vulkan, launcher and Bionic/FEX CI results must be checked before
+delivery. These regressions establish the specific defects above; they do not
+establish that all reported race artifacts are eliminated on the physical device.
+
 #### Android 0.14 rendering dependencies, stencil copies and optional patches
 
 The supplied 0.13 diagnostic confirms that **GameHub Turnip 26.3 + DD GMEM +

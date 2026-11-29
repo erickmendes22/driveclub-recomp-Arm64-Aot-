@@ -139,16 +139,23 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
                     vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &boundary_barrier});
             });
         }
-        static std::atomic<u32> boundary_reports{};
-        if (boundary_reports.load(std::memory_order_relaxed) < 8 &&
-            boundary_reports.fetch_add(1, std::memory_order_relaxed) < 8) {
+        // Boot's color-only passes must not consume the depth/stencil evidence.
+        // Keep two examples and four aggregate milestones per aspect combination.
+        const u32 aspects = u32(render_state.num_color_attachments != 0) |
+                            (u32(db.has_depth) << 1) | (u32(db.has_stencil) << 2);
+        static std::array<std::atomic<unsigned long long>, 8> boundary_reports{};
+        const auto count = boundary_reports[aspects].fetch_add(1, std::memory_order_relaxed) + 1;
+        if (count <= 2 || count == 4096 || count == 65536 || count == 1048576 ||
+            count == 16777216) {
             std::printf("GPU: rendering boundary dependency: color=%u depth=%u stencil=%u "
-                        "src_stages=%#llx dst_stages=%#llx (first 8 logged)\n",
+                        "size=%ux%u src_stages=%#llx dst_stages=%#llx aspect_total=%llu "
+                        "(bounded per aspect combination)\n",
                         u32(render_state.num_color_attachments), u32(db.has_depth), u32(db.has_stencil),
+                        render_state.width, render_state.height,
                         static_cast<unsigned long long>(
                             VkPipelineStageFlags2(boundary_barrier.srcStageMask)),
                         static_cast<unsigned long long>(
-                            VkPipelineStageFlags2(boundary_barrier.dstStageMask)));
+                            VkPipelineStageFlags2(boundary_barrier.dstStageMask)), count);
         }
     }
 

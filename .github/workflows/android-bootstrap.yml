@@ -32,6 +32,12 @@ on:
       - 'tests/test_tiling_dispatch.cpp'
       - 'tests/test_tiling_shader_bounds.py'
       - 'tests/test_shader_atomic_minmax.cpp'
+      - 'tests/test_shader_specialization.cpp'
+      - 'tests/test_shader_memo.py'
+      - 'tests/test_pipeline_preload.py'
+      - 'tests/test_buffer_aliasing*'
+      - 'tests/test_dma*'
+      - 'tests/test_lighting_diagnostics.cpp'
       - 'tests/test_compute_image_copy_roles.py'
       - 'tests/test_image_readback_memo.py'
       - 'tests/test_shared_memory_barrier.cpp'
@@ -225,6 +231,16 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -Wall -Wextra -Iout/android-gpu/prefix/include tests/test_gpu_mapped_ranges.cpp -o out/test-gpu-mapped-ranges
           out/test-gpu-mapped-ranges
+      - name: Test buffer aliases and shader cache specialization
+        run: |
+          python3 tests/test_buffer_aliasing.py --vulkan-headers out/android-gpu/prefix/include
+          c++ -std=c++20 -O1 -DFMT_HEADER_ONLY -Iout/android-gpu/prefix/include -Igpu/shim -Igpu/shadps4 -Igpu/third_party/magic_enum/include tests/test_shader_specialization.cpp gpu/shadps4/video_core/amdgpu/pixel_format.cpp -o out/test-shader-specialization
+          out/test-shader-specialization
+          python3 tests/test_shader_memo.py
+          python3 tests/test_pipeline_preload.py
+          python3 tests/test_dma_buffer_reads.py
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror -Igpu/shadps4 tests/test_lighting_diagnostics.cpp -o out/test-lighting-diagnostics
+          out/test-lighting-diagnostics
       - name: Test separate stencil layout, transfers and cache coherence
         run: |
           python3 tests/test_stencil_plane.py --vulkan-headers out/android-gpu/prefix/include
@@ -298,6 +314,12 @@ jobs:
           set -o pipefail
           c++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -Iout/validation-layer/prefix/include tests/test_rendering_boundary_vulkan.cpp -lvulkan -o out/test-rendering-boundary-vulkan
           VK_LAYER_PATH="$PWD/out/validation-layer/prefix/share/vulkan/explicit_layer.d" LD_LIBRARY_PATH="$PWD/out/validation-layer/prefix/lib" out/test-rendering-boundary-vulkan 2>&1 | tee out/rendering-sync/results.txt
+      - name: Validate production buffer copies against real aliased Vulkan memory
+        run: |
+          set -o pipefail
+          python3 tests/test_buffer_aliasing.py --emit-runtime out/rendering-sync/buffer_alias_runtime.inc --emit-flush
+          c++ -std=c++20 -O1 -Wall -Wextra -Werror -Wno-unknown-pragmas -pthread -isystem out/validation-layer/prefix/include -Igpu/shadps4 -Iout/rendering-sync tests/test_buffer_aliasing_vulkan.cpp gpu/shadps4/video_core/renderer_vulkan/vk_barrier_tracker.cpp -lvulkan -o out/test-buffer-aliasing-vulkan
+          VK_LAYER_PATH="$PWD/out/validation-layer/prefix/share/vulkan/explicit_layer.d" LD_LIBRARY_PATH="$PWD/out/validation-layer/prefix/lib" out/test-buffer-aliasing-vulkan 2>&1 | tee out/rendering-sync/buffer-aliasing.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -28,7 +28,8 @@ static u32 ShaderBinaryVersion() {
         // 83: vehicle motion vectors for DLSS (the motion shaders changed).
         // 84: floating-point atomic fallback branches before modifying memory.
         // 86: atomically record BDA faults without losing concurrent page requests.
-        return (86u << 16) +
+        // 87: specialize lane/coherent buffers and preserve mip-array bindings on cache hits.
+        return (87u << 16) +
                (BbSettings::Get().startup_texture_repetition ? 1024u : 0u) +
                (nan && std::atoi(nan) != 0 ? 1u : 0u) +
                (undef && std::atoi(undef) != 0 ? 2u : 0u) +
@@ -41,7 +42,7 @@ static u32 ShaderBinaryVersion() {
 }
 // Each translator generation and switch combination keeps its own cache.
 u32 ShaderCacheVersion() { return ShaderBinaryVersion(); }
-static constexpr u32 ShaderMetaVersion = 10u;
+static constexpr u32 ShaderMetaVersion = 11u;
 static constexpr u32 PipelineKeyVersion = 9u;
 
 } // namespace Serialization
@@ -194,7 +195,8 @@ bool PipelineCache::LoadComputePipeline(Serialization::Archive& ar) {
 
     it.value() =
         std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile, *pipeline_cache,
-                                          compute_key, *sel.infos[0], sel.modules[0], sdata, true);
+                                          compute_key, *sel.infos[0], sel.modules[0], sdata, true,
+                                          sel.image_binding_counts[0]);
 
     return true;
 }
@@ -272,7 +274,7 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
 
     it.value() = std::make_unique<GraphicsPipeline>(
         instance, scheduler, desc_heap, profile, sel.graphics_key, *pipeline_cache, sel.infos,
-        sel.runtime_infos, sel.fetch_shader, sel.modules, sdata, true);
+        sel.runtime_infos, sel.fetch_shader, sel.modules, sdata, true, &sel.image_binding_counts);
 
     return true;
 }
@@ -285,6 +287,23 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
     std::optional<Shader::Gcn::FetchShaderData> fetch_shader;
     if (!LoadShaderMeta(ar, program->info, fetch_shader, spec, binary_hash)) {
         return false;
+    }
+    if (spec.images.size() != program->info.images.size()) {
+        return false;
+    }
+    // Snapshot the selected permutation before merging it into program_cache.
+    // That cache retains one Info per guest shader hash; its flattened user data
+    // may describe the first permutation loaded, with a different mip count.
+    auto& image_counts = sel.image_binding_counts[stage];
+    image_counts.clear();
+    for (u32 i = 0; i < spec.images.size(); ++i) {
+        const u32 count = spec.images[i].num_bindings != 0
+                              ? spec.images[i].num_bindings
+                              : program->info.images[i].NumBindings(program->info);
+        if (count == 0 || count > 16) {
+            return false;
+        }
+        image_counts.push_back(count);
     }
     const bool motion = sel.graphics_key.motion_vectors != 0;
     if ((program->info.hw_stage == Shader::HwStage::Fragment &&

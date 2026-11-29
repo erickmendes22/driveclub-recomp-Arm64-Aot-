@@ -26,6 +26,12 @@ static bool MultiCopy(Rasterizer& rasterizer, const VideoCore::Buffer* src,
     if (copies.size() < 8 || BbToggle::Disabled(BbToggle::MultiCopyShader)) {
         return false;
     }
+    const auto hazards = Runtime::CheckBufferCopyHazards(src, dst, copies);
+    if (hazards.source_destination || hazards.destinations) {
+        // Parallel workgroups cannot snapshot overlapping regions or order
+        // destination writes. Runtime::CopyBuffer handles both through staging.
+        return false;
+    }
     u64 src_min = ~0ull, src_max = 0, dst_min = ~0ull, dst_max = 0;
     for (const auto& copy : copies) {
         if ((copy.srcOffset | copy.dstOffset | copy.size) & 3) {

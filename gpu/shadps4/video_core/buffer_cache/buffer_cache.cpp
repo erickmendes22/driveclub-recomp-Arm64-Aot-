@@ -1405,13 +1405,22 @@ void BufferCache::ProcessFaultBuffer() {
     fault_manager->ProcessFaultBuffer();
 }
 
-void BufferCache::SynchronizeDmaBuffers() {
-    for (const auto& range : resident_ranges) {
-        const u64 page = range.start >> (arena_page_bits - block_shift);
-        const VAddr device_addr = range.start << block_shift;
-        const u64 size = (range.end - range.start) << block_shift;
-        SynchronizeMemory(address_space[page], device_addr, size, false, false);
-    }
+bool BufferCache::SynchronizeDmaBuffers() {
+    bool needs_barrier = false;
+    ForEachDmaReadRange([&](const Buffer* arena, VAddr device_addr, u32 size) {
+        SynchronizeMemory(arena, device_addr, size, false, false);
+        // BDA loads do not have a normal buffer descriptor, but still consume
+        // transfer/compute output. Runtime also recognizes migrated sparse aliases.
+        needs_barrier |= runtime.IsBufferAccessed(arena, device_addr - arena->cpu_addr, size);
+    });
+    return needs_barrier;
+}
+
+void BufferCache::RecordDmaReads(vk::PipelineStageFlags2 stage) {
+    ForEachDmaReadRange([&](const Buffer* arena, VAddr device_addr, u32 size) {
+        runtime.AccessBuffer(arena, device_addr - arena->cpu_addr, size, stage,
+                             vk::AccessFlagBits2::eShaderRead);
+    });
 }
 
 std::string BufferCache::DescribeFault(u64 gpu_address) {

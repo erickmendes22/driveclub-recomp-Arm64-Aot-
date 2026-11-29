@@ -22,6 +22,7 @@
 #include "video_core/renderer_vulkan/vk_draw_prep.h"
 #include "video_core/renderer_vulkan/vk_temporal_upscaler.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
+#include "video_core/renderer_vulkan/lighting_diagnostics.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/texture_cache/texture_cache.h"
 
@@ -429,6 +430,21 @@ private:
     VideoCore::TextureCache texture_cache;
     // Host-only expansion: high-resolution tile lists must not overwrite guest allocations.
     std::unordered_map<VAddr, std::unique_ptr<VideoCore::Buffer>> lighting_lists;
+    struct LightingListBinding {
+        const VideoCore::Buffer* buffer{}; // used only until this dispatch has been recorded
+        VAddr guest{};
+        u64 shader{}, handle{}, offset{}, size{}, guest_size{}, required{}, serial{};
+        u32 slot{}, width{}, height{}, stride{}, records{}, pushed_limit{};
+        u32 frozen_width{}, frozen_height{};
+        bool host{}, frozen_constants{};
+    };
+    LightingDiagnostics::Budget<24> lighting_binding_budget;
+    LightingDiagnostics::Budget<12> lighting_capture_budget;
+    std::array<LightingListBinding, 12> lighting_writers{};
+    LightingListBinding pending_lighting_capture{};
+    u64 lighting_writer_serial{};
+    void NoteLightingList(LightingListBinding binding);
+    void CaptureLightingList();
     AmdGpu::Liverpool* liverpool;
     Core::MemoryManager* memory;
     BbGpu::MappedMemoryRanges memory_ranges;
@@ -501,6 +517,7 @@ private:
         bool is_written;
     };
     boost::container::static_vector<BoundBuffer, Shader::NUM_BUFFERS> bound_buffers;
+    bool bound_dma_reads{};
 
     u32 set_write_index{};
     Pipeline::DescriptorWrites set_writes;
