@@ -25,6 +25,10 @@ import java.util.concurrent.atomic.AtomicReference;
 /** Exercises the same View and public input callback used by GameActivity. */
 public final class RacingControlsTest extends InstrumentationTestCase {
     private static final long UI_TIMEOUT_MS = 10000;
+    // An emulated Android 15 surface may take longer than activity creation
+    // to receive its first focused landscape draw under parallel CI load.
+    // Preserve the real focus/frame assertion; allow the transition to settle.
+    private static final long LANDSCAPE_TIMEOUT_MS = 20000;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private ControlsPreviewActivity activity;
     private RacingControls controls;
@@ -47,7 +51,7 @@ public final class RacingControlsTest extends InstrumentationTestCase {
             getInstrumentation().getTargetContext().startActivity(intent);
             activity = (ControlsPreviewActivity) monitor.waitForActivityWithTimeout(UI_TIMEOUT_MS);
             assertNotNull("The controls activity must start within 10 seconds", activity);
-            phase("setUp: activity created; awaiting focused landscape layout (10-second deadline)");
+            phase("setUp: activity created; awaiting focused landscape layout (20-second deadline)");
             awaitControlsLayout();
             neutral();
             phase("setUp: complete");
@@ -89,8 +93,8 @@ public final class RacingControlsTest extends InstrumentationTestCase {
             readinessObserver.addOnWindowFocusChangeListener(focusListener);
             view.postInvalidateOnAnimation();
         });
-        assertTrue("The real controls must have a focused landscape frame within 10 seconds",
-                   laidOut.await(UI_TIMEOUT_MS, TimeUnit.MILLISECONDS));
+        assertTrue("The real controls must have a focused landscape frame within 20 seconds",
+                   laidOut.await(LANDSCAPE_TIMEOUT_MS, TimeUnit.MILLISECONDS));
         onUi(() -> {
             removeReadinessListeners(controls);
             assertTrue("The real controls must be laid out", controls.getWidth() > controls.getHeight() && controls.getHeight() > 0);

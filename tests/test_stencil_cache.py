@@ -83,6 +83,7 @@ def main():
 #include <vector>
 #include "common/enum.h"
 #include "video_core/texture_cache/image_info.h"
+#include "video_core/texture_cache/image_alias_policy.h"
 #include <vulkan/vulkan_format_traits.hpp>
 #define Render_Vulkan 0
 template<class... T>void IgnoreLog(const T&...){}
