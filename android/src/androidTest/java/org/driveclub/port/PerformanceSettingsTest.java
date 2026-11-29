@@ -8,6 +8,7 @@ import android.graphics.Rect;
 import android.test.InstrumentationTestCase;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewParent;
 import android.widget.CheckBox;
 import android.widget.RadioButton;
 import android.widget.Spinner;
@@ -209,7 +210,9 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
             assertFalse("The new camera patch is opt-in", camera.isChecked());
             processing.setChecked(true); camera.setChecked(true);
             cameraControl.set(camera);
-            formScroll.set(findView(root, ScrollView.class));
+            // AlertDialog also contains a hidden ScrollView for its standard
+            // message. Follow the real option's parents to select our form.
+            formScroll.set(scrollAncestor(camera));
             assertNotNull(formScroll.get());
             assertNull("Changing controls alone must not save patches", applied.get());
         });
@@ -273,11 +276,9 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
         return null;
     }
 
-    private static <T extends View> T findView(View view, Class<T> type) {
-        if (type.isInstance(view)) return type.cast(view);
-        if (view instanceof ViewGroup) for (int i = 0; i < ((ViewGroup) view).getChildCount(); ++i) {
-            T found = findView(((ViewGroup) view).getChildAt(i), type); if (found != null) return found;
-        }
+    private static ScrollView scrollAncestor(View view) {
+        for (ViewParent parent = view.getParent(); parent != null; parent = parent.getParent())
+            if (parent instanceof ScrollView) return (ScrollView) parent;
         return null;
     }
 

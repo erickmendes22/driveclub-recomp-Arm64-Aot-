@@ -34,7 +34,7 @@ adb shell wm size 1080x2160
 adb shell wm density 420
 "$adb_binary" logcat -v threadtime DriveclubControlsTest:I '*:S' >out/launcher-preview/control-test-phases.txt 2>&1 &
 controls_log_pid=$!
-phase 'Running twenty-three Android integration tests (180-second deadline)'
+phase 'Running twenty-four Android integration tests (180-second deadline)'
 timeout --foreground 180s "$adb_binary" shell am instrument -w -r org.driveclub.port.test/android.test.InstrumentationTestRunner \
     | tee out/launcher-preview/instrumentation.txt
 grep -Fq 'OK (24 tests)' out/launcher-preview/instrumentation.txt
@@ -138,13 +138,14 @@ node 'Gráficos e desempenho'
 node '30 FPS · original'
 node '60 FPS · cadência fixa'
 node 'Desbloqueado · experimental'
+node 'FPS variável · limite ajustável'
 adb exec-out screencap -p >out/launcher-preview/desempenho-opcoes.png
-node 'Selecionar resolução interna' tap
+scroll_to 'Selecionar resolução interna' tap
 node '960 × 540'
 node '1280 × 720'
 node '1600 × 900'
 node '1920 × 1080' tap
-node 'Selecionar resolução de saída do jogo' tap
+scroll_to 'Selecionar resolução de saída do jogo' tap
 node '1280 × 720'
 node '1920 × 1080' tap
 node 'Cancelar' tap

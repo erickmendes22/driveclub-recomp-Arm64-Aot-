@@ -278,6 +278,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential cmake ninja-build python3 libvulkan-dev mesa-vulkan-drivers
       - uses: actions/cache@v4
+        id: validation-layer
         with:
           path: out/validation-layer/prefix
           key: vulkan-syncval-ubuntu2404-x64-${{ hashFiles('android/tools/fetch-validation-layer.sh') }}
@@ -286,6 +287,12 @@ jobs:
           set -o pipefail
           mkdir -p out/rendering-sync
           bash android/tools/fetch-validation-layer.sh 2>&1 | tee out/rendering-sync/layer-build.txt
+      - name: Cache the verified host layer before the regression test
+        uses: actions/cache/save@v4
+        if: steps.validation-layer.outputs.cache-hit != 'true'
+        with:
+          path: out/validation-layer/prefix
+          key: vulkan-syncval-ubuntu2404-x64-${{ hashFiles('android/tools/fetch-validation-layer.sh') }}
       - name: Validate real Vulkan rendering dependencies and GPU contents
         run: |
           set -o pipefail
