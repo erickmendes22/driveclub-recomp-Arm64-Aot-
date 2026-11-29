@@ -2772,7 +2772,9 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {
     // Ensure shader only has 2 bound buffers
     const auto& cs_pgm = CsRegs();
     const auto& info = pipeline->GetStage(Shader::SwStage::Compute);
-    if (cs_pgm.num_thread_x.full != 64 || info.buffers.size() != 2 || !info.images.empty()) {
+    if (cs_pgm.num_thread_x.full != 64 || cs_pgm.num_thread_y.full != 1 ||
+        cs_pgm.num_thread_z.full != 1 || cs_pgm.dim_y != 1 || cs_pgm.dim_z != 1 ||
+        info.buffers.size() != 2 || !info.images.empty()) {
         return false;
     }
 
@@ -2786,7 +2788,8 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {
     // Buffers must have the same size and each thread of the dispatch must copy 1 dword of data
     const AmdGpu::Buffer buf0 = desc0.GetSharp(info);
     const AmdGpu::Buffer buf1 = desc1.GetSharp(info);
-    if (buf0.GetSize() != buf1.GetSize() || cs_pgm.dim_x != (buf0.GetSize() / 256)) {
+    if (buf0.GetSize() != buf1.GetSize() || buf0.GetSize() == 0 ||
+        buf0.GetSize() % 256 != 0 || cs_pgm.dim_x != (buf0.GetSize() / 256)) {
         return false;
     }
 

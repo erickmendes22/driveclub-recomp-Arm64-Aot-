@@ -99,7 +99,11 @@ struct Runtime {
 struct Rasterizer {
     TextureCache texture_cache;
     Runtime runtime;
-    struct Cs { struct { u32 full = 64; } num_thread_x; u32 dim_x = 16; } cs;
+    struct Cs {
+        struct { u32 full = 64; } num_thread_x;
+        struct { u32 full = 1; } num_thread_y, num_thread_z;
+        u32 dim_x = 16, dim_y = 1, dim_z = 1;
+    } cs;
     struct Reg { float depth_clear = 1.0f; } regs;
     const Cs& CsRegs() const { return cs; }
     const Reg& Regs() const { return regs; }
@@ -147,7 +151,29 @@ int main() {
             }
         }
     }
-    std::printf("PASS: production compute image copy handles source/destination roles (%u cases)\n", cases);
+    for (int variant = 0; variant < 6; ++variant) {
+        Rasterizer rasterizer;
+        rasterizer.texture_cache.images[1].gpu_modified = true;
+        Descriptor read, write;
+        read.buffer.base_address = 0x10000;
+        write.buffer.base_address = 0x20000;
+        write.is_written = true;
+        Pipeline pipeline;
+        pipeline.info.buffers = {read, write};
+        switch (variant) {
+        case 0: rasterizer.cs.dim_y = 2; break;
+        case 1: rasterizer.cs.dim_z = 2; break;
+        case 2: rasterizer.cs.num_thread_y.full = 2; break;
+        case 3: rasterizer.cs.num_thread_z.full = 2; break;
+        case 4: pipeline.info.buffers[0].buffer.bytes = 4097;
+                pipeline.info.buffers[1].buffer.bytes = 4097; break;
+        case 5: rasterizer.cs.dim_x = 15; break;
+        }
+        assert(!rasterizer.IsComputeImageCopy(&pipeline));
+        assert(rasterizer.runtime.copies == 0);
+        ++cases;
+    }
+    std::printf("PASS: image copy validates roles, dispatch shape and byte coverage (%u cases)\n", cases);
 }
 """.replace("PRODUCTION_FUNCTION", function)
     with tempfile.TemporaryDirectory(prefix="driveclub-copy-roles-") as temporary:

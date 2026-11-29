@@ -1665,7 +1665,9 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
     for (const auto& [upload_address, upload_size] : cpu_uploads) {
         texture_cache.RevokeCmaskForCpuUpload(upload_address, upload_size);
     }
-    if (is_texel_buffer && !is_written) {
+    if (is_texel_buffer) {
+        // A formatted writer may alias GPU-owned render-target pixels.
+        // Preserve the old image data before marking the new shader write.
         return SynchronizeMemoryFromImage(arena, device_addr, size);
     }
     return false;
@@ -1815,8 +1817,13 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
         const u32 width = std::max(image.info.size.width >> mip, 1u);
         const u32 height = std::max(image.info.size.height >> mip, 1u);
         const u32 depth = std::max(image.info.size.depth >> mip, 1u);
-        if (arena_offset + mip_info.offset + mip_info.size > arena->size_bytes) {
-            break;
+        // Reject malformed mips instead of copying past the buffer range
+        // or returning success after silently truncating the image.
+        if (arena_offset > arena->size_bytes ||
+            mip_info.offset > size || mip_info.size > size - mip_info.offset ||
+            mip_info.offset > arena->size_bytes - arena_offset ||
+            mip_info.size > arena->size_bytes - arena_offset - mip_info.offset) {
+            return false;
         }
         buffer_copies.push_back(vk::BufferImageCopy{
             .bufferOffset = mip_info.offset,

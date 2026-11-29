@@ -1097,13 +1097,19 @@ bool Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
                                 src->info.size.depth == dst->info.size.depth &&
                                 src->info.resources.levels == 1 && dst->info.resources.levels == 1 &&
                                 src->info.resources.layers == dst->info.resources.layers;
-        static constexpr size_t COPY_BUFFER_SIZE = 128_MB;
-        const u64 depth_bytes = u64(src->info.size.width) * src->info.size.height * src->info.size.depth *
-                                src->info.resources.layers * 4;
+        static constexpr u64 COPY_BUFFER_SIZE = 128_MB;
+        u64 depth_bytes = sizeof(u32);
+        for (const u64 factor : {u64(src->info.size.width), u64(src->info.size.height),
+                                 u64(src->info.size.depth), u64(src->info.resources.layers)}) {
+            if (factor == 0 || depth_bytes > COPY_BUFFER_SIZE / factor) {
+                depth_bytes = 0;
+                break;
+            }
+            depth_bytes *= factor;
+        }
         if (src->info.num_samples == 1 && dst->info.num_samples == 1 && same_shape &&
-            float32(src->info.pixel_format) && float32(dst->info.pixel_format) &&
-            depth_bytes <= COPY_BUFFER_SIZE) {
-            const auto copy_ref = staging_pool.Request(COPY_BUFFER_SIZE, VideoCore::MemoryType::DeviceLocal);
+            float32(src->info.pixel_format) && float32(dst->info.pixel_format) && depth_bytes) {
+            const auto copy_ref = staging_pool.Request(depth_bytes, VideoCore::MemoryType::DeviceLocal);
             CopyImageWithBuffer(src, dst, copy_ref.buffer, copy_ref.offset);
             return true;
         }
@@ -1114,7 +1120,13 @@ bool Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
     // the copy took 0.36 ms each at 1440p on NVIDIA (~0.1 ns per pixel and byte).
     static const bool shader_copy = [] {
         const char* env = std::getenv("BB_FORM_COPY_SHADER");
+#ifdef __ANDROID__
+        // A 64x64 synthetic shader test does not prove full-scene depth/stencil
+        // copying on Adreno. Prefer byte-preserving transfers on Android.
+        return env && env[0] == '1';
+#else
         return !env || env[0] != '0';
+#endif
     }();
     if (shader_copy && src->info.num_samples == 1 && dst->info.num_samples == 1 && src->info.props.is_depth &&
         !dst->info.props.is_depth && dst->info.pixel_format == vk::Format::eR32Sfloat &&
@@ -1137,8 +1149,9 @@ bool Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
                 texels_per_slice > COPY_BUFFER_SIZE / sizeof(u32) / src->info.size.depth) {
                 return false;
             }
-            const auto copy_ref =
-                staging_pool.Request(COPY_BUFFER_SIZE, VideoCore::MemoryType::DeviceLocal);
+            const auto copy_ref = staging_pool.Request(
+                texels_per_slice * src->info.size.depth * sizeof(u32),
+                VideoCore::MemoryType::DeviceLocal);
             CopyImageWithBuffer(src, dst, copy_ref.buffer, copy_ref.offset);
             return true;
         }
@@ -1165,10 +1178,26 @@ bool Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
             CopyImage(src, dst);
             return true;
         } else {
-            // Perform depth from/to color copy using the intermediate copy buffer.
-            static constexpr size_t COPY_BUFFER_SIZE = 128_MB;
-            const auto copy_ref =
-                staging_pool.Request(COPY_BUFFER_SIZE, VideoCore::MemoryType::DeviceLocal);
+            // Only a matching 32-bit extent can be reinterpreted through
+            // a buffer; other forms must fall back to the game's compute.
+            const bool same_shape =
+                src->info.size == dst->info.size &&
+                src->info.resources.levels == 1 && dst->info.resources.levels == 1 &&
+                src->info.resources.layers == dst->info.resources.layers &&
+                src->info.num_bits == 32 && dst->info.num_bits == 32;
+            if (!same_shape) {
+                return false;
+            }
+            static constexpr u64 COPY_BUFFER_SIZE = 128_MB;
+            u64 copy_bytes = sizeof(u32);
+            for (const u64 factor : {u64(src->info.size.width), u64(src->info.size.height),
+                                     u64(src->info.size.depth), u64(src->info.resources.layers)}) {
+                if (factor == 0 || copy_bytes > COPY_BUFFER_SIZE / factor) {
+                    return false;
+                }
+                copy_bytes *= factor;
+            }
+            const auto copy_ref = staging_pool.Request(copy_bytes, VideoCore::MemoryType::DeviceLocal);
             CopyImageWithBuffer(src, dst, copy_ref.buffer, copy_ref.offset);
             return true;
         }

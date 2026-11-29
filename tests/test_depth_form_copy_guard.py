@@ -385,6 +385,10 @@ int main(int argc, char**) {
             env = dict(os.environ, BB_FORM_COPY_SHADER="1")
             subprocess.run([str(binary)], env=env, check=True)
             subprocess.run([str(binary), "disabled"], env=dict(env, BB_FORM_COPY_SHADER="0"), check=True)
+            if android:
+                default_env = dict(os.environ)
+                default_env.pop("BB_FORM_COPY_SHADER", None)
+                subprocess.run([str(binary), "default-transfer"], env=default_env, check=True)
 
 
 if __name__ == "__main__":

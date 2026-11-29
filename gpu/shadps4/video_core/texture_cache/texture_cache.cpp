@@ -30,6 +30,7 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/texture_cache/host_compatibility.h"
 #include "video_core/texture_cache/texture_cache.h"
+#include "video_core/texture_cache/image_alias_policy.h"
 #include "bbport_prompts.h"
 #include "video_core/texture_cache/tile_manager.h"
 
@@ -235,13 +236,22 @@ void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
 
 void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size) {
     std::scoped_lock lock{mutex};
-    ForEachImageInRegion(address, max_size, [&](ImageId image_id, Image& image) {
-        // A write can start inside the separate stencil allocation. Its owner
-        // needs that update too; retain the existing policy for other images.
-        if (image.info.guest_address != address && !GetAssociatedDepth(image)) {
+    ForEachImageInRegion(address, max_size, [&](ImageId, Image& image) {
+        // GPU buffer writes may begin *inside* an image's memory allocation.
+        // The previous base-address test silently retained stale cached pixels.
+        if (!ImageAliasPolicy::Overlaps(image.info.guest_address, image.info.guest_size,
+                                        address, max_size)) {
             return;
         }
-        // Ensure image is reuploaded when accessed again.
+        static std::atomic<u32> interior_reports{};
+        if (image.info.guest_address != address &&
+            interior_reports.fetch_add(1, std::memory_order_relaxed) < 8) {
+            LOG_WARNING(Render_Vulkan,
+                        "GPU partial image invalidation: write={:#x}+{:#x}, "
+                        "image={:#x}+{:#x} uid={} (first 8 reported)",
+                        address, max_size, image.info.guest_address,
+                        image.info.guest_size, image.image_uid);
+        }
         image.flags |= ImageFlagBits::GpuDirty;
         MarkStencilDirty(image);
     });
@@ -980,18 +990,14 @@ ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure
             image_ids.push_back(image_id);
         }
     }
-    if (image_ids.size() == 1) {
-        // Sometimes image size might not exactly match with requested buffer size
-        // If we only found 1 candidate image use it without too many questions.
-        return image_ids.back();
+    // A buffer copy must name exactly one current image with an exact byte
+    // span. Reject a mismatched singleton and ambiguous repeated allocations.
+    const int exact_index = ImageAliasPolicy::UniqueExactSizeIndex(
+        image_ids, size, [&](ImageId id) { return slot_images[id].info.guest_size; });
+    if (exact_index >= 0) {
+        return image_ids[static_cast<size_t>(exact_index)];
     }
     if (!image_ids.empty()) {
-        for (s32 i = 0; i < image_ids.size(); ++i) {
-            Image& image = slot_images[image_ids[i]];
-            if (image.info.guest_size == size) {
-                return image_ids[i];
-            }
-        }
         // A reused allocation can have several incompatible cached shapes. Do
         // not pick one arbitrarily: retain enough descriptor/state information
         // to distinguish a padded target from a stale alias in the device log.
@@ -1001,9 +1007,10 @@ ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure
         if (miss <= 8) {
             LOG_WARNING(Render_Vulkan,
                         "Image copy alias miss #{} addr={:#x}, size={:#x}, candidates={}, "
-                        "require_valid={}, purpose={}, tick={} (details limited to first 8 misses)",
-                        miss, address, size, image_ids.size(), ensure_valid, purpose,
-                        scheduler.CurrentTick());
+                        "reason={}, require_valid={}, purpose={}, tick={} (details limited to first 8 misses)",
+                        miss, address, size, image_ids.size(),
+                        exact_index == -2 ? "multiple exact aliases" : "no exact-size alias",
+                        ensure_valid, purpose, scheduler.CurrentTick());
             const size_t limit = std::min<size_t>(image_ids.size(), 8);
             for (size_t i = 0; i < limit; ++i) {
                 describe_candidate(i, slot_images[image_ids[i]]);
