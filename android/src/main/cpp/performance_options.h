@@ -11,9 +11,14 @@ struct Options {
     int internal_height = 1080;
     int output_height = 1080;
     bool disable_motion_blur = false;
+    int variable_fps_limit = 60;
+    bool disable_photomode_processing = false;
+    bool free_photomode_camera = false;
 
-    int FrameLimit() const { return frame_mode == 2 ? 1000 : frame_mode == 1 ? 60 : 30; }
-    const char* PresentMode() const { return frame_mode == 2 ? "Immediate" : "Mailbox"; }
+    int FrameLimit() const {
+        return frame_mode == 3 ? variable_fps_limit : frame_mode == 2 ? 1000 : frame_mode == 1 ? 60 : 30;
+    }
+    const char* PresentMode() const { return frame_mode == 2 || frame_mode == 3 ? "Immediate" : "Mailbox"; }
     bool FixedResolution() const { return internal_height != 1080 || output_height != 1080; }
     std::string RenderResolution() const {
         return std::to_string(internal_height * 16 / 9) + "x" + std::to_string(internal_height);
@@ -22,18 +27,23 @@ struct Options {
         return std::to_string(output_height * 16 / 9) + "x" + std::to_string(output_height);
     }
     std::string Key() const {
-        return "android-patches-v1\nframe_mode=" + std::to_string(frame_mode) +
+        return "android-patches-v2\nframe_mode=" + std::to_string(frame_mode) +
                "\ninternal_height=" + std::to_string(internal_height) +
                "\noutput_height=" + std::to_string(output_height) +
-               "\ndisable_motion_blur=" + (disable_motion_blur ? "1\n" : "0\n");
+               "\ndisable_motion_blur=" + (disable_motion_blur ? "1\n" : "0\n") +
+               "variable_fps_limit=" + std::to_string(variable_fps_limit) +
+               "\ndisable_photomode_processing=" + (disable_photomode_processing ? "1\n" : "0\n") +
+               "free_photomode_camera=" + (free_photomode_camera ? "1\n" : "0\n");
     }
 };
 
 inline bool Parse(std::string_view text, Options& out) {
-    constexpr std::string_view header = "android-patches-v1\n";
-    if (!text.starts_with(header) || text.size() > 256) return false;
+    constexpr std::string_view header = "android-patches-v2\n";
+    constexpr std::string_view legacy_header = "android-patches-v1\n";
+    const bool legacy = text.starts_with(legacy_header);
+    if ((!legacy && !text.starts_with(header)) || text.size() > 256) return false;
     const auto original = text;
-    text.remove_prefix(header.size());
+    text.remove_prefix(legacy ? legacy_header.size() : header.size());
     const auto field = [&](std::string_view name, int& value) {
         if (!text.starts_with(name)) return false;
         text.remove_prefix(name.size());
@@ -45,18 +55,31 @@ inline bool Parse(std::string_view text, Options& out) {
         return true;
     };
     Options parsed;
-    int blur = 0;
+    int blur = 0, photomode_processing = 0, photomode_camera = 0;
     if (!field("frame_mode=", parsed.frame_mode) ||
         !field("internal_height=", parsed.internal_height) ||
         !field("output_height=", parsed.output_height) ||
-        !field("disable_motion_blur=", blur) || !text.empty()) return false;
-    if (parsed.frame_mode < 0 || parsed.frame_mode > 2 ||
+        !field("disable_motion_blur=", blur)) return false;
+    if (!legacy && (!field("variable_fps_limit=", parsed.variable_fps_limit) ||
+        !field("disable_photomode_processing=", photomode_processing) ||
+        !field("free_photomode_camera=", photomode_camera))) return false;
+    if (!text.empty() || parsed.frame_mode < 0 || parsed.frame_mode > (legacy ? 2 : 3) ||
+        (parsed.variable_fps_limit != 40 && parsed.variable_fps_limit != 45 && parsed.variable_fps_limit != 60 &&
+         parsed.variable_fps_limit != 90 && parsed.variable_fps_limit != 120) ||
         (parsed.internal_height != 540 && parsed.internal_height != 720 &&
          parsed.internal_height != 900 && parsed.internal_height != 1080) ||
         (parsed.output_height != 720 && parsed.output_height != 1080) ||
-        (blur != 0 && blur != 1)) return false;
+        (blur != 0 && blur != 1) || (photomode_processing != 0 && photomode_processing != 1) ||
+        (photomode_camera != 0 && photomode_camera != 1)) return false;
     parsed.disable_motion_blur = blur != 0;
-    if (parsed.Key() != original) return false;
+    parsed.disable_photomode_processing = photomode_processing != 0;
+    parsed.free_photomode_camera = photomode_camera != 0;
+    std::string canonical = parsed.Key();
+    if (legacy) {
+        canonical.replace(0, header.size(), legacy_header);
+        canonical.erase(canonical.find("variable_fps_limit="));
+    }
+    if (canonical != original) return false;
     out = parsed;
     return true;
 }

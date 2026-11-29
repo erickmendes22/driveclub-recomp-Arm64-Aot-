@@ -58,10 +58,14 @@ int configure_performance(const std::string& prepared) {
     } else if (unsetenv("BB_RENDER_RES") || unsetenv("BB_OUTPUT_RES")) return errno;
     configured_frame_cap.store(options.FrameLimit(), std::memory_order_relaxed);
     std::printf("Android: applied performance profile: %s; cap=%d FPS; render=%s; output=%s; "
-                "motion blur/DOF=%s; requested present=%s\n",
-                options.frame_mode == 0 ? "original 30" : options.frame_mode == 1 ? "fixed 60" : "unlocked deltatime (experimental)",
+                "motion blur/DOF=%s; photomode processing=%s; photomode camera=%s; requested present=%s\n",
+                options.frame_mode == 0 ? "original 30" : options.frame_mode == 1 ? "fixed 60" :
+                options.frame_mode == 3 ? "capped deltatime" : "unlocked deltatime (experimental)",
                 options.FrameLimit(), options.RenderResolution().c_str(), options.OutputResolution().c_str(),
-                options.disable_motion_blur ? "off" : "original", options.PresentMode());
+                options.disable_motion_blur ? "off" : "original", options.disable_photomode_processing ? "off" : "original",
+                options.free_photomode_camera ? "unrestricted" : "original", options.PresentMode());
+    if (options.frame_mode == 2 || (options.frame_mode == 3 && options.variable_fps_limit >= 90))
+        std::puts("Android: experimental high-FPS timing; camera and replay behavior requires device validation");
     return 0;
 }
 

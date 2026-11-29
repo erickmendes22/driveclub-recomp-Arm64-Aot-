@@ -351,7 +351,7 @@ void Runtime::DownloadImage(VideoCore::Image* src, const VideoCore::Buffer* dst,
     }
 }
 
-void Runtime::CopyImage(VideoCore::Image* src, VideoCore::Image* dst) {
+void Runtime::CopyImage(VideoCore::Image* src, VideoCore::Image* dst, bool preserve_stencil) {
     const TransferMark mark{*this, "image copy", *dst};
     const u32 num_mips = std::min(src->info.resources.levels, dst->info.resources.levels);
 
@@ -376,6 +376,13 @@ void Runtime::CopyImage(VideoCore::Image* src, VideoCore::Image* dst) {
 
     const vk::ImageAspectFlags src_aspect = src->aspect_mask & ~vk::ImageAspectFlagBits::eStencil;
     const vk::ImageAspectFlags dst_aspect = dst->aspect_mask & ~vk::ImageAspectFlagBits::eStencil;
+    // Depth/color copies emulate only that guest allocation. Stencil lives in a
+    // separate allocation, so preserve it only when the cache relocates an image
+    // and its source aspect is current. Flags alone cannot initialize the new image.
+    const bool copy_stencil =
+        preserve_stencil && (src->aspect_mask & dst->aspect_mask & vk::ImageAspectFlagBits::eStencil) &&
+        src->backing->stencil_valid && False(src->flags & VideoCore::ImageFlagBits::StencilDirty) &&
+        src->backing->image.image_ci.format == dst->backing->image.image_ci.format;
 
     const bool src_is_2d = ConvertImageType(src->info.type) == vk::ImageType::e2D;
     const bool src_is_3d = ConvertImageType(src->info.type) == vk::ImageType::e3D;
@@ -428,7 +435,19 @@ void Runtime::CopyImage(VideoCore::Image* src, VideoCore::Image* dst) {
             region.extent = vk::Extent3D(mip_w, mip_h, dst_layers);
         }
 
-        regions.push_back(region);
+        if (src_aspect && dst_aspect) {
+            regions.push_back(region);
+        }
+        // StencilPlane/UploadImage initialize the separate guest plane at mip0.
+        // Its validity does not prove that any extra host-image mips contain S8.
+        if (copy_stencil && mip == 0) {
+            region.srcSubresource.aspectMask = vk::ImageAspectFlagBits::eStencil;
+            region.dstSubresource.aspectMask = vk::ImageAspectFlagBits::eStencil;
+            regions.push_back(region);
+        }
+    }
+    if (regions.empty()) {
+        return;
     }
 
     scheduler.EndRendering();
@@ -449,10 +468,15 @@ void Runtime::CopyImage(VideoCore::Image* src, VideoCore::Image* dst) {
     });
 
     dst->flags |= (src->flags & VideoCore::ImageFlagBits::GpuModified);
-    dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
-    if ((src->aspect_mask & dst->aspect_mask & vk::ImageAspectFlagBits::eStencil) &&
-        src->info.size == dst->info.size && src->info.resources == dst->info.resources) {
-        dst->backing->stencil_valid = src->backing->stencil_valid;
+    if ((src_aspect && dst_aspect) || !(dst->aspect_mask & vk::ImageAspectFlagBits::eDepth)) {
+        dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
+    }
+    if (copy_stencil && src->info.size == dst->info.size &&
+        dst->info.resources.levels == 1 &&
+        src->info.resources.layers >= dst->info.resources.layers) {
+        // A partial relocation leaves the destination's initialization and
+        // pending upload intact: the uncopied mips/layers still need their data.
+        dst->backing->stencil_valid = true;
         dst->flags &= ~VideoCore::ImageFlagBits::StencilDirty;
     }
 }
@@ -489,7 +513,8 @@ void Runtime::CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,
                 vk::AccessFlagBits2::eTransferRead);
     needs_flush |= Transit(dst, vk::ImageLayout::eTransferDstOptimal,
                            vk::PipelineStageFlagBits2::eCopy, vk::AccessFlagBits2::eTransferWrite);
-    needs_flush |= IsBufferAccessed(buffer, offset, copy_size);
+    // The scratch buffer is written before it is read, so prior reads matter too.
+    needs_flush |= IsBufferAccessed(buffer, offset, copy_size, true);
     if (needs_flush) {
         FlushBarriers();
     }
@@ -516,6 +541,8 @@ void Runtime::CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,
                                  upload_copy);
     });
 
+    AccessBuffer(buffer, offset, copy_size, vk::PipelineStageFlagBits2::eCopy,
+                 vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite);
     dst->flags |= (src->flags & VideoCore::ImageFlagBits::GpuModified);
     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
 }
@@ -1095,11 +1122,20 @@ void Runtime::CopyDepthStencil(VideoCore::Image* src, VideoCore::Image* dst, vk:
         !(dst->aspect_mask & vk::ImageAspectFlagBits::eDepth)) {
         dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
     }
-    if ((aspect_mask & vk::ImageAspectFlagBits::eStencil) &&
-        sub_range.base.layer == 0 && sub_range.extent.layers == dst->info.resources.layers &&
-        src->info.size == dst->info.size) {
-        dst->backing->stencil_valid = src->backing->stencil_valid;
-        dst->flags &= ~VideoCore::ImageFlagBits::StencilDirty;
+    if (aspect_mask & vk::ImageAspectFlagBits::eStencil) {
+        const bool source_current = src->backing->stencil_valid &&
+                                    False(src->flags & VideoCore::ImageFlagBits::StencilDirty);
+        if (!source_current) {
+            // A copied stale/uninitialized aspect must not become a readable
+            // stencil owner, nor consume an outstanding guest write.
+            dst->backing->stencil_valid = false;
+            dst->flags |= src->flags & VideoCore::ImageFlagBits::StencilDirty;
+        } else if (sub_range.base.layer == 0 &&
+                   sub_range.extent.layers == dst->info.resources.layers &&
+                   src->info.size == dst->info.size && dst->info.resources.levels == 1) {
+            dst->backing->stencil_valid = true;
+            dst->flags &= ~VideoCore::ImageFlagBits::StencilDirty;
+        }
     }
 }
 

@@ -36,7 +36,9 @@ Java_org_driveclub_port_PortActivity_inspect(JNIEnv* env, jclass, jbyteArray byt
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_driveclub_port_LocalGame_prepareNative(JNIEnv* env, jclass, jstring path,
-        jint frame_mode, jint internal_height, jint output_height, jboolean disable_motion_blur, jobject progress) {
+        jint frame_mode, jint internal_height, jint output_height, jboolean disable_motion_blur,
+        jint variable_fps_limit, jboolean disable_photomode_processing, jboolean free_photomode_camera,
+        jobject progress) {
     const char* raw = env->GetStringUTFChars(path, nullptr);
     if (!raw) return nullptr;
     std::filesystem::path root(raw);
@@ -52,7 +54,11 @@ Java_org_driveclub_port_LocalGame_prepareNative(JNIEnv* env, jclass, jstring pat
     try {
         if (disable_motion_blur != JNI_FALSE && disable_motion_blur != JNI_TRUE)
             throw std::runtime_error("Opção inválida de motion blur/profundidade de campo");
-        const PreparePatchOptions options{frame_mode, internal_height, output_height, disable_motion_blur == JNI_TRUE};
+        if ((disable_photomode_processing != JNI_FALSE && disable_photomode_processing != JNI_TRUE) ||
+            (free_photomode_camera != JNI_FALSE && free_photomode_camera != JNI_TRUE))
+            throw std::runtime_error("Opção inválida do modo foto");
+        const PreparePatchOptions options{frame_mode, internal_height, output_height, disable_motion_blur == JNI_TRUE,
+                variable_fps_limit, disable_photomode_processing == JNI_TRUE, free_photomode_camera == JNI_TRUE};
         const auto error = PrepareGame(root / "update", root / "base", root / "work",
                 root / "patches.xml", false, [&](int percent, const std::string& message) {
                     if (!progress) return;

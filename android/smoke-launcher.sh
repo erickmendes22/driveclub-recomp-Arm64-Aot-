@@ -37,7 +37,7 @@ controls_log_pid=$!
 phase 'Running twenty-three Android integration tests (180-second deadline)'
 timeout --foreground 180s "$adb_binary" shell am instrument -w -r org.driveclub.port.test/android.test.InstrumentationTestRunner \
     | tee out/launcher-preview/instrumentation.txt
-grep -Fq 'OK (23 tests)' out/launcher-preview/instrumentation.txt
+grep -Fq 'OK (24 tests)' out/launcher-preview/instrumentation.txt
 phase 'Opening the game library'
 adb shell am start -W -n org.driveclub.port/.PortActivity
 # Read accessibility labels and tap their bounds independently of screen density.

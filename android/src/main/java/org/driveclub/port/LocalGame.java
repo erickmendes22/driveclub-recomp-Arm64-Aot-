@@ -16,7 +16,8 @@ import java.util.stream.Stream;
 final class LocalGame {
     interface Progress { void update(int stage, String message); }
     private static native String prepareNative(String root, int frameMode, int internalHeight,
-                                                int outputHeight, boolean disableMotionBlur, Progress progress);
+                                                int outputHeight, boolean disableMotionBlur, int variableFpsLimit,
+                                                boolean disablePhotomodeProcessing, boolean freePhotomodeCamera, Progress progress);
     private static final String[] MODULES = {"sce_module/libc.prx", "sce_module/libSceFios2.prx", "libtbb.prx",
             "libfmod.prx", "libfmodstudio.prx", "iksemelGNMm.prx", "logiWheel.prx", "oskGNMm.prx"};
 
@@ -107,10 +108,10 @@ final class LocalGame {
             try (InputStream xml = context.getAssets().open("DriveClub.xml")) {
                 Files.copy(xml, next.resolve("patches.xml"));
             }
-            log.write("Desempenho", settings.summary() + "\nDesfoque/DOF: "
-                    + (settings.disableMotionBlur ? "desativados" : "originais"));
+            log.write("Desempenho", settings.summary() + "\n" + settings.effectsSummary());
             String error = prepareNative(next.toString(), settings.frameMode, settings.internalHeight,
-                    settings.outputHeight, settings.disableMotionBlur, progress);
+                    settings.outputHeight, settings.disableMotionBlur, settings.variableFpsLimit,
+                    settings.disablePhotomodeProcessing, settings.freePhotomodeCamera, progress);
             if (!error.isEmpty()) throw new IOException(error);
             remove(baseDir);
             // The loader reads this small metadata file directly at startup. Game

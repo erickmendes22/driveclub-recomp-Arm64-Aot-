@@ -955,7 +955,8 @@ std::vector<PatchEntry> AndroidPatchSelection(const std::vector<PatchEntry>& lis
     return entry;
   };
   if (options.frame_mode == 1) selected.push_back(require("60 FPS with fixed tickrate"));
-  if (options.frame_mode == 2) selected.push_back(require("60 FPS with deltatime"));
+  if (options.frame_mode == 2 || options.frame_mode == 3)
+    selected.push_back(require("60 FPS with deltatime"));
 
   // Reuse the public desktop resolution patch locations, changing only the
   // two little-endian dimensions. No aspect/FOV, widescreen or extra-memory
@@ -991,6 +992,8 @@ std::vector<PatchEntry> AndroidPatchSelection(const std::vector<PatchEntry>& lis
   if (options.output_height != 1080)
     selected.push_back(resolution("720p [1280x720] Output resolution", options.output_height));
   if (options.disable_motion_blur) selected.push_back(require("Disable motion blur and depth of field"));
+  if (options.disable_photomode_processing) selected.push_back(require("Disable Photomode Processing"));
+  if (options.free_photomode_camera) selected.push_back(require("Remove Photomode Camera Limits"));
   return selected;
 }
 
@@ -1022,16 +1025,22 @@ const ModuleSource kModules[] = {
 }  // namespace
 
 std::string PreparePatchOptionsIdentity(const PreparePatchOptions& options) {
-  if (options.frame_mode < 0 || options.frame_mode > 2) Fail("Invalid Android frame-rate profile.");
+  if (options.frame_mode < 0 || options.frame_mode > 3) Fail("Invalid Android frame-rate profile.");
+  if (options.variable_fps_limit != 40 && options.variable_fps_limit != 45 && options.variable_fps_limit != 60 &&
+      options.variable_fps_limit != 90 && options.variable_fps_limit != 120)
+    Fail("Android variable frame-rate limit must be 40, 45, 60, 90 or 120 FPS.");
   if (options.internal_height != 540 && options.internal_height != 720 &&
       options.internal_height != 900 && options.internal_height != 1080)
     Fail("Android internal resolution must be 540p, 720p, 900p or 1080p.");
   if (options.output_height != 720 && options.output_height != 1080)
     Fail("Android output resolution must be 720p or 1080p (16:9).");
-  return "android-patches-v1\nframe_mode=" + std::to_string(options.frame_mode) +
+  return "android-patches-v2\nframe_mode=" + std::to_string(options.frame_mode) +
          "\ninternal_height=" + std::to_string(options.internal_height) +
          "\noutput_height=" + std::to_string(options.output_height) +
-         "\ndisable_motion_blur=" + (options.disable_motion_blur ? "1\n" : "0\n");
+         "\ndisable_motion_blur=" + (options.disable_motion_blur ? "1\n" : "0\n") +
+         "variable_fps_limit=" + std::to_string(options.variable_fps_limit) +
+         "\ndisable_photomode_processing=" + (options.disable_photomode_processing ? "1\n" : "0\n") +
+         "free_photomode_camera=" + (options.free_photomode_camera ? "1\n" : "0\n");
 }
 
 UpdateMetadata InspectUpdateMetadata(const std::vector<uint8_t>& bytes) {

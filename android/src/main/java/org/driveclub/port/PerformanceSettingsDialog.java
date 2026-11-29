@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.graphics.Typeface;
 import android.view.View;
+import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.CheckBox;
 import android.widget.LinearLayout;
@@ -27,7 +28,8 @@ final class PerformanceSettingsDialog {
         scroll.addView(form);
         label(form, "Limite e cadência", true);
         RadioGroup modes = new RadioGroup(activity);
-        String[] frames = {"30 FPS · original", "60 FPS · cadência fixa", "Desbloqueado · experimental"};
+        String[] frames = {"30 FPS · original", "60 FPS · cadência fixa", "Desbloqueado · experimental",
+                "FPS variável · limite ajustável"};
         int[] ids = new int[frames.length];
         for (int i = 0; i < frames.length; ++i) {
             RadioButton choice = new RadioButton(activity);
@@ -38,9 +40,29 @@ final class PerformanceSettingsDialog {
         }
         modes.check(ids[current.frameMode]);
         form.addView(modes);
-        TextView timing = label(form, timingNote(current.frameMode), false);
+        label(form, "Limite do modo variável", true);
+        String[] limits = new String[PerformanceSettings.VARIABLE_FPS_LIMITS.length];
+        int selectedLimit = 0;
+        for (int i = 0; i < limits.length; ++i) {
+            int fps = PerformanceSettings.VARIABLE_FPS_LIMITS[i];
+            limits[i] = fps + " FPS" + (fps >= 90 ? " · experimental" : "");
+            if (fps == current.variableFpsLimit) selectedLimit = i;
+        }
+        Spinner limit = spinner(form, limits, selectedLimit, "Selecionar limite do modo variável");
+        limit.setEnabled(current.frameMode == PerformanceSettings.VARIABLE);
+        TextView timing = label(form, timingNote(current.frameMode, current.variableFpsLimit), false);
         modes.setOnCheckedChangeListener((group, id) -> {
-            for (int i = 0; i < ids.length; ++i) if (ids[i] == id) timing.setText(timingNote(i));
+            for (int i = 0; i < ids.length; ++i) if (ids[i] == id) {
+                limit.setEnabled(i == PerformanceSettings.VARIABLE);
+                timing.setText(timingNote(i, PerformanceSettings.VARIABLE_FPS_LIMITS[limit.getSelectedItemPosition()]));
+            }
+        });
+        limit.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                for (int i = 0; i < ids.length; ++i) if (modes.getCheckedRadioButtonId() == ids[i])
+                    timing.setText(timingNote(i, PerformanceSettings.VARIABLE_FPS_LIMITS[position]));
+            }
+            @Override public void onNothingSelected(AdapterView<?> parent) {}
         });
 
         label(form, "Resolução interna", true);
@@ -52,12 +74,13 @@ final class PerformanceSettingsDialog {
                 "Selecionar resolução de saída do jogo");
         label(form, "Imagem entregue pelo jogo. A superfície da tela pode ter outro tamanho.", false);
 
-        CheckBox blur = new CheckBox(activity);
-        blur.setText("Desativar desfoque de movimento e de profundidade");
-        blur.setTextSize(15);
-        blur.setMinHeight(Math.round(64 * density));
-        blur.setChecked(current.disableMotionBlur);
-        form.addView(blur);
+        CheckBox blur = checkbox(form, "Desativar desfoque de movimento e de profundidade", current.disableMotionBlur);
+        label(form, "Modo foto", true);
+        label(form, "As duas opções abaixo afetam somente o modo foto.", false);
+        CheckBox photoProcessing = checkbox(form, "Modo foto: desativar processamento adicional", current.disablePhotomodeProcessing);
+        label(form, "Reduz o processamento do modo foto e pode mudar a aparência da captura.", false);
+        CheckBox photoCamera = checkbox(form, "Modo foto: liberar limites da câmera", current.freePhotomodeCamera);
+        label(form, "Remove os limites de distância, altura e colisão da câmera do modo foto.", false);
         label(form, "Ao aplicar, o aplicativo prepara os patches neste aparelho. As opções valem na próxima abertura do jogo.", false);
         return new AlertDialog.Builder(activity).setTitle("Gráficos e desempenho").setView(scroll)
                 .setNegativeButton("Cancelar", null)
@@ -66,16 +89,31 @@ final class PerformanceSettingsDialog {
                     for (int i = 0; i < ids.length; ++i) if (modes.getCheckedRadioButtonId() == ids[i]) mode = i;
                     apply.apply(new PerformanceSettings(mode,
                             PerformanceSettings.INTERNAL_HEIGHTS[internal.getSelectedItemPosition()],
-                            PerformanceSettings.OUTPUT_HEIGHTS[output.getSelectedItemPosition()], blur.isChecked()));
+                            PerformanceSettings.OUTPUT_HEIGHTS[output.getSelectedItemPosition()], blur.isChecked(),
+                            PerformanceSettings.VARIABLE_FPS_LIMITS[limit.getSelectedItemPosition()],
+                            photoProcessing.isChecked(), photoCamera.isChecked()));
                 }).create();
     }
 
-    private static String timingNote(int mode) {
+    private static String timingNote(int mode, int limit) {
         return mode == PerformanceSettings.FIXED_60
                 ? "Cadência de simulação fixa em 60. Se o aparelho não acompanhar, o jogo pode ficar lento."
                 : mode == PerformanceSettings.UNLOCKED
                 ? "Experimental: pode afetar câmera, replays e temporização, sobretudo acima de 120 FPS."
+                : mode == PerformanceSettings.VARIABLE
+                ? (limit >= 90 ? "Experimental: 90 e 120 FPS podem afetar câmera, replays e temporização. " : "")
+                        + "A simulação acompanha o tempo dos quadros até o limite escolhido. Quedas prolongadas abaixo de 30 FPS ainda podem deixar o jogo lento."
                 : "Preserva a cadência original do jogo. O limite não garante que o aparelho atinja 30 FPS.";
+    }
+
+    private static CheckBox checkbox(LinearLayout parent, String text, boolean checked) {
+        CheckBox checkbox = new CheckBox(parent.getContext());
+        checkbox.setText(text);
+        checkbox.setTextSize(15);
+        checkbox.setMinHeight(Math.round(64 * parent.getResources().getDisplayMetrics().density));
+        checkbox.setChecked(checked);
+        parent.addView(checkbox);
+        return checkbox;
     }
 
     private static TextView label(LinearLayout parent, String value, boolean title) {
@@ -96,6 +134,10 @@ final class PerformanceSettingsDialog {
             labels[i] = PerformanceSettings.resolutionLabel(heights[i]);
             if (heights[i] == selected) selection = i;
         }
+        return spinner(parent, labels, selection, description);
+    }
+
+    private static Spinner spinner(LinearLayout parent, String[] labels, int selection, String description) {
         Spinner spinner = new Spinner(parent.getContext());
         ArrayAdapter<String> adapter = new ArrayAdapter<>(parent.getContext(), android.R.layout.simple_spinner_item, labels);
         adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);

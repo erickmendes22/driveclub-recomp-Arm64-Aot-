@@ -153,7 +153,23 @@
               PatchVer="1.0" AppVer="01.28"
               AppElf="eboot.bin">
         <PatchList>
-            <Line Type="bytes" Address="0x9BDD65" Value="9090"/>
+            <Line Type="bytes" Address="0x9BDD65" Value="9090" OriginalHash="0ab1af07b70aad16"/>
+        </PatchList>
+    </Metadata>
+    <!-- Source: illusionyy/PS-Game-Patch, patches/xml/Driveclub-Orbis.xml,
+         commit 65914503123d4e643aa5aa0e8c720de8e99ef7e8. OriginalHash values
+         were checked against the supported CUSA00093 01.28 executable. -->
+    <Metadata Title="Driveclub"
+              Name="Remove Photomode Camera Limits"
+              Note="Removes photomode camera distance, collision and height limits. Optional; does not change the driving camera."
+              Author="P0stf1x"
+              PatchVer="1.0"
+              AppVer="01.28"
+              AppElf="eboot.bin">
+        <PatchList>
+            <Line Type="bytes" Address="0x0175c8dc" Value="286b6e4e" OriginalHash="4b05757f9bffabe2"/>
+            <Line Type="bytes" Address="0x010e9098" Value="e91502000090" OriginalHash="5e4900809bfed6fa"/>
+            <Line Type="bytes" Address="0x010e8d96" Value="eb3d" OriginalHash="08cf0707b5708a5c"/>
         </PatchList>
     </Metadata>
     <Metadata Title="Driveclub"

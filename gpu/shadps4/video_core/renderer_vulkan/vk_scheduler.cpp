@@ -21,6 +21,7 @@
 #include "common/debug.h"
 #include "common/thread.h"
 #include "imgui/renderer/texture_manager.h"
+#include "video_core/renderer_vulkan/rendering_boundary.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_reflex.h"
@@ -98,9 +99,11 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
                                  (db.image_layout == vk::ImageLayout::eDepthStencilReadOnlyOptimal ||
                                   db.image_layout == vk::ImageLayout::eDepthReadOnlyOptimal ||
                                   db.image_layout == vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal);
-    const bool stencil_read_only = fewer && !db.stencil_clear &&
-                                   (db.image_layout == vk::ImageLayout::eDepthStencilReadOnlyOptimal ||
-                                    db.image_layout == vk::ImageLayout::eStencilReadOnlyOptimal);
+    const bool stencil_read_only =
+        fewer && !db.stencil_clear &&
+        (db.image_layout == vk::ImageLayout::eDepthStencilReadOnlyOptimal ||
+         db.image_layout == vk::ImageLayout::eStencilReadOnlyOptimal ||
+         db.image_layout == vk::ImageLayout::eDepthAttachmentStencilReadOnlyOptimal);
     const vk::RenderingAttachmentInfo depth_attachment = {
         .imageView = db.image_view,
         .imageLayout = db.image_layout,
@@ -119,27 +122,33 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
                                          vk::ClearDepthStencilValue{.stencil = db.clear_value[1]}},
     };
 
-    // bbport: BB_FEWER_BARRIERS: a clearing pass can stay in the writable layout earlier instances wrote it in, so no
-    // image barrier orders its clear after their writes. One memory barrier where the instance
-    // begins covers every subresource whatever ended the previous instance.
-    if (fewer && ((db.has_depth && db.depth_clear) || (db.has_stencil && db.stencil_clear))) {
-        constexpr auto tests = vk::PipelineStageFlagBits2::eEarlyFragmentTests |
-                               vk::PipelineStageFlagBits2::eLateFragmentTests;
-        const vk::MemoryBarrier2 clear_barrier = {
-            .srcStageMask = tests,
-            .srcAccessMask = vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
-            .dstStageMask = tests,
-            .dstAccessMask = vk::AccessFlagBits2::eDepthStencilAttachmentWrite |
-                             vk::AccessFlagBits2::eDepthStencilAttachmentRead,
-        };
+    const auto boundary_barrier = RenderingBoundaryBarrier(
+        std::span<const vk::RenderingAttachmentInfo>{color_attachments.data(),
+                                                    render_state.num_color_attachments},
+        db.has_depth ? &depth_attachment : nullptr, db.has_stencil ? &stencil_attachment : nullptr);
+    if (boundary_barrier.dstStageMask) {
+        // The early return above keeps consecutive draws in the same instance.
+        // Every real reopening, including LOAD and color CLEAR, needs ordering
+        // even when image layout/access tracking still describes the same target.
         if (!recording_threaded) {
             current_cmdbuf.pipelineBarrier2(
-                vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &clear_barrier});
+                vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &boundary_barrier});
         } else {
-            Record([clear_barrier](vk::CommandBuffer cmdbuf) {
+            Record([boundary_barrier](vk::CommandBuffer cmdbuf) {
                 cmdbuf.pipelineBarrier2(
-                    vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &clear_barrier});
+                    vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &boundary_barrier});
             });
+        }
+        static std::atomic<u32> boundary_reports{};
+        if (boundary_reports.load(std::memory_order_relaxed) < 8 &&
+            boundary_reports.fetch_add(1, std::memory_order_relaxed) < 8) {
+            std::printf("GPU: rendering boundary dependency: color=%u depth=%u stencil=%u "
+                        "src_stages=%#llx dst_stages=%#llx (first 8 logged)\n",
+                        u32(render_state.num_color_attachments), u32(db.has_depth), u32(db.has_stencil),
+                        static_cast<unsigned long long>(
+                            VkPipelineStageFlags2(boundary_barrier.srcStageMask)),
+                        static_cast<unsigned long long>(
+                            VkPipelineStageFlags2(boundary_barrier.dstStageMask)));
         }
     }
 

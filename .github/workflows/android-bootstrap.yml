@@ -43,6 +43,8 @@ on:
       - 'tests/test_stencil_plane.py'
       - 'tests/test_stencil_cache.py'
       - 'tests/test_stencil_vulkan.cpp'
+      - 'tests/test_image_stencil_copy.py'
+      - 'tests/test_rendering_boundary*'
       - 'tests/test_hle_thread.cpp'
       - 'tests/test_android_prepare_options.cpp'
       - 'tests/test_gpu_mapped_ranges.cpp'
@@ -227,8 +229,12 @@ jobs:
         run: |
           python3 tests/test_stencil_plane.py --vulkan-headers out/android-gpu/prefix/include
           python3 tests/test_stencil_cache.py
+          python3 tests/test_image_stencil_copy.py --vulkan-headers out/android-gpu/prefix/include
           c++ -std=c++17 -O2 -Wall -Wextra -Werror tests/test_stencil_vulkan.cpp -lvulkan -o out/test-stencil-vulkan
           out/test-stencil-vulkan
+      - name: Test production scheduler rendering boundaries
+        run: |
+          python3 tests/test_rendering_boundary.py --vulkan-headers out/android-gpu/prefix/include
       - run: ./gradlew assembleDebug
         working-directory: android
       - name: Verify packaged Bionic runtime and dependency closure
@@ -261,6 +267,35 @@ jobs:
         with:
           name: driveclub-native-build-logs
           path: out/build-logs/
+
+  rendering-sync:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install software Vulkan and host build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build python3 libvulkan-dev mesa-vulkan-drivers
+      - uses: actions/cache@v4
+        with:
+          path: out/validation-layer/prefix
+          key: vulkan-syncval-ubuntu2404-x64-${{ hashFiles('android/tools/fetch-validation-layer.sh') }}
+      - name: Build the pinned layer with render-instance hazard validation
+        run: |
+          set -o pipefail
+          mkdir -p out/rendering-sync
+          bash android/tools/fetch-validation-layer.sh 2>&1 | tee out/rendering-sync/layer-build.txt
+      - name: Validate real Vulkan rendering dependencies and GPU contents
+        run: |
+          set -o pipefail
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -Iout/validation-layer/prefix/include tests/test_rendering_boundary_vulkan.cpp -lvulkan -o out/test-rendering-boundary-vulkan
+          VK_LAYER_PATH="$PWD/out/validation-layer/prefix/share/vulkan/explicit_layer.d" LD_LIBRARY_PATH="$PWD/out/validation-layer/prefix/lib" out/test-rendering-boundary-vulkan 2>&1 | tee out/rendering-sync/results.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: driveclub-rendering-sync-validation
+          path: out/rendering-sync/
 
   launcher:
     runs-on: ubuntu-24.04

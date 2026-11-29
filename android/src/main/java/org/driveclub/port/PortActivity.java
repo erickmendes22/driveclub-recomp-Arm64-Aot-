@@ -218,12 +218,11 @@ public final class PortActivity extends Activity {
             PerformanceSettings options = PerformanceSettings.read(this);
             LinearLayout performance = card("Gráficos e desempenho");
             performance.addView(text(options.summary(), 16, WHITE, true));
-            performance.addView(text("Desfoque de movimento e profundidade: "
-                    + (options.disableMotionBlur ? "desativados" : "originais"), 14, MUTED, false));
+            performance.addView(text(options.effectsSummary(), 14, MUTED, false));
             performance.addView(text(preparing ? "Preparando as opções neste aparelho…"
                     : prepared != null && options.samePatches(preparedSettings) ? "Aplicado à preparação local."
                     : "As opções serão aplicadas ao preparar o jogo neste aparelho.", 14, MUTED, false));
-            Button configure = action(performance, "Ajustar FPS e resolução", this::choosePerformance);
+            Button configure = action(performance, "Ajustar FPS, resolução e patches", this::choosePerformance);
             configure.setContentDescription("Configurar gráficos e desempenho");
             sourceActions.add(configure);
             action(performance, "Indicador: " + PerformanceSettings.hudLabel(PerformanceSettings.readHudMode(this)),

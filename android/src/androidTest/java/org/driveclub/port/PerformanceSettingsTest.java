@@ -4,12 +4,14 @@ import android.app.AlertDialog;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.SharedPreferences;
+import android.graphics.Rect;
 import android.test.InstrumentationTestCase;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.CheckBox;
 import android.widget.RadioButton;
 import android.widget.Spinner;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import java.io.File;
 import java.io.IOException;
@@ -70,11 +72,55 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
                 LocalGame.complete(generation, new PerformanceSettings(PerformanceSettings.FIXED_60, 720, 1080, true)));
         assertFalse("A different blur patch must invalidate the cached generation",
                 LocalGame.complete(generation, new PerformanceSettings(PerformanceSettings.FIXED_60, 720, 720, false)));
+        assertFalse("Changing the variable limit invalidates the complete option identity",
+                LocalGame.complete(generation, new PerformanceSettings(PerformanceSettings.FIXED_60, 720, 720, true, 45, false, false)));
+        assertFalse("Photomode processing must invalidate the cached generation",
+                LocalGame.complete(generation, new PerformanceSettings(PerformanceSettings.FIXED_60, 720, 720, true, 60, true, false)));
+        assertFalse("Photomode camera must invalidate the cached generation",
+                LocalGame.complete(generation, new PerformanceSettings(PerformanceSettings.FIXED_60, 720, 720, true, 60, false, true)));
         PerformanceSettings.saveHudMode(context, PerformanceSettings.HUD_HIDDEN);
         IsolatedContext freshReader = new IsolatedContext(getInstrumentation().getTargetContext(), sandbox);
         assertEquals("The HUD file is re-read by another context/process", PerformanceSettings.HUD_HIDDEN,
                 PerformanceSettings.readHudMode(freshReader));
         assertTrue("Changing only the HUD does not require recompiling game patches", LocalGame.complete(generation, selected));
+    }
+
+    public void testLegacyPreferencesAndV1MarkersMigrateWithoutChangingSelectedPatches() throws Exception {
+        SharedPreferences prefs = context.getSharedPreferences("performance-settings", Context.MODE_PRIVATE);
+        for (int mode : new int[]{PerformanceSettings.ORIGINAL_30, PerformanceSettings.FIXED_60, PerformanceSettings.UNLOCKED}) {
+            assertTrue(prefs.edit().clear().putInt("frameMode", mode).putInt("internalHeight", 900)
+                    .putInt("outputHeight", 720).putBoolean("disableMotionBlur", true).commit());
+            PerformanceSettings selected = PerformanceSettings.read(context);
+            assertEquals(mode, selected.frameMode);
+            assertEquals(900, selected.internalHeight);
+            assertEquals(720, selected.outputHeight);
+            assertTrue(selected.disableMotionBlur);
+            assertEquals(60, selected.variableFpsLimit);
+            assertFalse(selected.disablePhotomodeProcessing);
+            assertFalse(selected.freePhotomodeCamera);
+            String legacy = "android-patches-v1\nframe_mode=" + mode
+                    + "\ninternal_height=900\noutput_height=720\ndisable_motion_blur=1\n";
+            PerformanceSettings migrated = PerformanceSettings.parse(legacy);
+            assertTrue(selected.samePatches(migrated));
+            assertTrue(migrated.preparationKey().startsWith("android-patches-v2\n"));
+            assertTrue(migrated.samePatches(PerformanceSettings.parse(migrated.preparationKey())));
+            Path generation = generation();
+            Files.write(generation.resolve("work/prep/android-options.txt"), legacy.getBytes(StandardCharsets.US_ASCII));
+            assertTrue("A legacy marker still describes its original applied profile", LocalGame.complete(generation, selected));
+            assertFalse("A new camera option cannot reuse a legacy generation", LocalGame.complete(generation,
+                    new PerformanceSettings(mode, 900, 720, true, 60, false, true)));
+            migrated.save(context);
+            assertTrue(selected.samePatches(PerformanceSettings.read(context)));
+        }
+        PerformanceSettings variable = new PerformanceSettings(PerformanceSettings.VARIABLE, 720, 720, true, 45, true, true);
+        assertEquals("android-patches-v2\nframe_mode=3\ninternal_height=720\noutput_height=720\ndisable_motion_blur=1\n"
+                + "variable_fps_limit=45\ndisable_photomode_processing=1\nfree_photomode_camera=1\n", variable.preparationKey());
+        assertEquals(45, variable.fpsLimit());
+        assertTrue(variable.samePatches(PerformanceSettings.parse(variable.preparationKey())));
+        try {
+            PerformanceSettings.parse("android-patches-v1\nframe_mode=3\ninternal_height=1080\noutput_height=1080\ndisable_motion_blur=0\n");
+            fail("V1 cannot describe a variable FPS cap");
+        } catch (IOException expected) { /* Only v2 contains a matching host cap. */ }
     }
 
     public void testMissingOrMalformedMarkersNeverReuseAnOldPreparation() throws Exception {
@@ -86,6 +132,10 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
         for (String corrupt : new String[]{canonical.replace("frame_mode=0", "frame_mode=8"),
                 canonical.replace("internal_height=1080", "internal_height=333"),
                 canonical.replace("disable_motion_blur=0", "disable_motion_blur=2"),
+                canonical.replace("variable_fps_limit=60", "variable_fps_limit=0"),
+                canonical.replace("variable_fps_limit=60", "variable_fps_limit=1000"),
+                canonical.replace("disable_photomode_processing=0", "disable_photomode_processing=-1"),
+                canonical.replace("free_photomode_camera=0", "free_photomode_camera=2"),
                 canonical + "unrecognized=1\n", "android-patches-v0\n"}) {
             Files.write(marker, corrupt.getBytes(StandardCharsets.US_ASCII));
             assertFalse("Malformed/unknown options are not a valid generation", LocalGame.complete(generation, PerformanceSettings.defaults()));
@@ -101,13 +151,13 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
         // any guest input is read; CheckJNI catches further calls with a pending exception.
         System.loadLibrary("driveclub_android");
         java.lang.reflect.Method prepare = LocalGame.class.getDeclaredMethod("prepareNative", String.class,
-                int.class, int.class, int.class, boolean.class, LocalGame.Progress.class);
+                int.class, int.class, int.class, boolean.class, int.class, boolean.class, boolean.class, LocalGame.Progress.class);
         prepare.setAccessible(true);
         IllegalStateException expected = new IllegalStateException("test progress failure");
         LocalGame.Progress rejected = (stage, message) -> { throw expected; };
         try {
             prepare.invoke(null, Files.createDirectory(sandbox.resolve("empty-prepare")).toString(),
-                    0, 1080, 1080, false, rejected);
+                    0, 1080, 1080, false, 60, false, false, rejected);
             fail("A progress callback exception must not be swallowed");
         } catch (java.lang.reflect.InvocationTargetException failure) {
             assertSame("JNI must preserve the original Java exception", expected, failure.getCause());
@@ -116,11 +166,13 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
                 Files.exists(sandbox.resolve("empty-prepare/work/prep/android-options.txt")));
     }
 
-    public void testRealSettingsEditorAppliesAllFourPatchChoicesAndCancelKeepsSelection() throws Exception {
+    public void testRealSettingsEditorAppliesVariableAndPhotomodeChoicesAndCancelKeepsSelection() throws Exception {
         ControlsPreviewActivity activity = ui.launch(false);
         AtomicReference<PerformanceSettings> applied = new AtomicReference<>();
         CountDownLatch applyDelivered = new CountDownLatch(1);
         CountDownLatch applyDismissed = new CountDownLatch(1);
+        AtomicReference<ScrollView> formScroll = new AtomicReference<>();
+        AtomicReference<CheckBox> cameraControl = new AtomicReference<>();
         ui.onUi(() -> {
             dialog = PerformanceSettingsDialog.create(activity, PerformanceSettings.defaults(), selected -> {
                 applied.set(selected);
@@ -131,6 +183,18 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
             View root = dialog.getWindow().getDecorView();
             RadioButton fixed = find(root, RadioButton.class, "60 FPS · cadência fixa");
             assertNotNull(fixed); fixed.performClick();
+            Spinner limit = findDescription(root, "Selecionar limite do modo variável");
+            assertNotNull(limit); assertEquals(5, limit.getCount()); assertFalse(limit.isEnabled());
+            RadioButton variable = find(root, RadioButton.class, "FPS variável · limite ajustável");
+            assertNotNull(variable); variable.performClick();
+            assertTrue(limit.isEnabled());
+            limit.setSelection(4);
+            fixed.performClick(); assertFalse(limit.isEnabled());
+            variable.performClick(); assertTrue(limit.isEnabled());
+            assertEquals("Switching timing modes preserves the selected cap", 4, limit.getSelectedItemPosition());
+            assertNotNull("High variable limits show the experimental camera/replay warning", find(root, TextView.class,
+                    "Experimental: 90 e 120 FPS podem afetar câmera, replays e temporização. "
+                    + "A simulação acompanha o tempo dos quadros até o limite escolhido. Quedas prolongadas abaixo de 30 FPS ainda podem deixar o jogo lento."));
             Spinner internal = findDescription(root, "Selecionar resolução interna");
             Spinner output = findDescription(root, "Selecionar resolução de saída do jogo");
             assertNotNull(internal); assertNotNull(output);
@@ -138,7 +202,22 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
             internal.setSelection(1); output.setSelection(0);
             CheckBox blur = find(root, CheckBox.class, "Desativar desfoque de movimento e de profundidade");
             assertNotNull(blur); blur.setChecked(true);
+            CheckBox processing = find(root, CheckBox.class, "Modo foto: desativar processamento adicional");
+            CheckBox camera = find(root, CheckBox.class, "Modo foto: liberar limites da câmera");
+            assertNotNull(processing); assertNotNull(camera);
+            assertFalse("The new processing patch is opt-in", processing.isChecked());
+            assertFalse("The new camera patch is opt-in", camera.isChecked());
+            processing.setChecked(true); camera.setChecked(true);
+            cameraControl.set(camera);
+            formScroll.set(findView(root, ScrollView.class));
+            assertNotNull(formScroll.get());
             assertNull("Changing controls alone must not save patches", applied.get());
+        });
+        ui.awaitLayout(formScroll.get());
+        ui.onUi(() -> {
+            formScroll.get().setSmoothScrollingEnabled(false);
+            assertTrue("The editor scrolls to its additional options", formScroll.get().fullScroll(View.FOCUS_DOWN));
+            assertTrue("The photomode control is visible after scrolling", cameraControl.get().getGlobalVisibleRect(new Rect()));
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
         });
         // AlertDialog posts its listener/dismiss messages. Returning from the UI
@@ -146,7 +225,7 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
         assertTrue("Apply must deliver its selected settings within 10 seconds", applyDelivered.await(10, TimeUnit.SECONDS));
         assertTrue("The applied editor must close within 10 seconds", applyDismissed.await(10, TimeUnit.SECONDS));
         assertNotNull("The Apply callback must contain a settings snapshot", applied.get());
-        PerformanceSettings expected = new PerformanceSettings(PerformanceSettings.FIXED_60, 720, 720, true);
+        PerformanceSettings expected = new PerformanceSettings(PerformanceSettings.VARIABLE, 720, 720, true, 120, true, true);
         assertTrue(expected.samePatches(applied.get()));
         applied.get().save(context);
         assertTrue(expected.samePatches(PerformanceSettings.read(context)));
@@ -156,6 +235,10 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
             dialog = PerformanceSettingsDialog.create(activity, expected, cancelledApply::set);
             dialog.setOnDismissListener(ignored -> cancelDismissed.countDown());
             dialog.show();
+            View root = dialog.getWindow().getDecorView();
+            assertEquals(4, findDescription(root, "Selecionar limite do modo variável").getSelectedItemPosition());
+            assertTrue(find(root, CheckBox.class, "Modo foto: desativar processamento adicional").isChecked());
+            assertTrue(find(root, CheckBox.class, "Modo foto: liberar limites da câmera").isChecked());
             RadioButton unlocked = find(dialog.getWindow().getDecorView(), RadioButton.class, "Desbloqueado · experimental");
             assertNotNull(unlocked); unlocked.performClick();
             assertNotNull("Experimental timing consequences must remain visible in the editor", find(dialog.getWindow().getDecorView(),
@@ -186,6 +269,14 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
         if (view instanceof Spinner && text.contentEquals(view.getContentDescription())) return (Spinner) view;
         if (view instanceof ViewGroup) for (int i = 0; i < ((ViewGroup) view).getChildCount(); ++i) {
             Spinner found = findDescription(((ViewGroup) view).getChildAt(i), text); if (found != null) return found;
+        }
+        return null;
+    }
+
+    private static <T extends View> T findView(View view, Class<T> type) {
+        if (type.isInstance(view)) return type.cast(view);
+        if (view instanceof ViewGroup) for (int i = 0; i < ((ViewGroup) view).getChildCount(); ++i) {
+            T found = findView(((ViewGroup) view).getChildAt(i), type); if (found != null) return found;
         }
         return null;
     }

@@ -14,10 +14,13 @@ constexpr char kBootFormat[] = "BBPROBE6";
 // preparation generation, never to the user's executable or an active image.
 // Values are also the Java/JNI contract; changing these requires a schema bump.
 struct PreparePatchOptions {
-  int frame_mode = 0;       // 0: original 30; 1: engine fixed 60; 2: unlocked deltatime (experimental)
+  int frame_mode = 0;       // 0: original 30; 1: fixed 60; 2: unlocked; 3: capped deltatime
   int internal_height = 1080; // 540, 720, 900 or 1080; all 16:9
   int output_height = 1080;   // 720 or 1080; all 16:9, including menus/HUD
   bool disable_motion_blur = false; // Existing patch also disables depth of field.
+  int variable_fps_limit = 60; // 40, 45, 60, 90 or 120; only mode 3 uses this limit.
+  bool disable_photomode_processing = false;
+  bool free_photomode_camera = false;
 };
 
 // Exact content of prep/android-options.txt, including its final newline.

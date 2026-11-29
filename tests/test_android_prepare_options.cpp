@@ -2,6 +2,7 @@
 // Uses the public patch catalogue and synthetic ELF/PSF bytes only. No game
 // executable, module bytes, game-derived signatures or private fixture needed.
 #include "../launcher/prepare.cpp"
+#include "../android/src/main/cpp/performance_options.h"
 #include <cassert>
 #include <cstdlib>
 #include <iostream>
@@ -84,14 +85,19 @@ void Selection(const std::vector<PatchEntry>& catalogue) {
   const auto input = self.elf;
   std::set<std::string> identities;
   unsigned cases = 0;
-  for (int mode : {0, 1, 2}) for (int internal : {540, 720, 900, 1080})
-    for (int output : {720, 1080}) for (bool blur : {false, true}) {
-      const PreparePatchOptions options{mode, internal, output, blur};
+  for (int mode : {0, 1, 2, 3}) for (int cap : {40, 45, 60, 90, 120})
+    for (int internal : {540, 720, 900, 1080}) for (int output : {720, 1080}) for (bool blur : {false, true}) {
+      if (mode != 3 && cap != 60) continue;
+      const PreparePatchOptions options{mode, internal, output, blur, cap};
       const auto key = PreparePatchOptionsIdentity(options);
       assert(key.ends_with('\n') && key.size() < 256 && identities.insert(key).second);
+      AndroidPerformance::Options runtime;
+      assert(AndroidPerformance::Parse(key, runtime) && runtime.Key() == key);
+      assert(runtime.FrameLimit() == (mode == 3 ? cap : mode == 2 ? 1000 : mode == 1 ? 60 : 30));
       const auto selected = AndroidPatchSelection(synthetic, options);
       assert(Named(selected, "60 FPS with fixed tickrate") == (mode == 1));
-      assert(Named(selected, "60 FPS with deltatime") == (mode == 2));
+      assert(Named(selected, "60 FPS with deltatime") == (mode == 2 || mode == 3));
+      assert(!Named(selected, "Disable Photomode Processing") && !Named(selected, "Remove Photomode Camera Limits"));
       const auto compiled = CompilePatches(selected, nullptr, self, image_size, true);
       auto patched = self.elf;
       for (const auto& [offset, bytes] : Decode(compiled))
@@ -101,21 +107,25 @@ void Selection(const std::vector<PatchEntry>& catalogue) {
       assert(Rd<uint32_t>(patched, output_width) == unsigned(output * 16 / 9));
       assert(Rd<uint32_t>(patched, output_height) == unsigned(output));
       assert(patched[fixed_tick] == (mode == 1 ? 0x67 : 0));
-      assert(patched[delta_tick] == (mode == 2 ? 0xb8 : 0));
+      assert(patched[delta_tick] == (mode == 2 || mode == 3 ? 0xb8 : 0));
       assert(patched[blur_offset] == (blur ? 0x31 : 0));
       assert(Rd<uint32_t>(patched, 0x600) == 0xdeadc0de);
       assert(self.elf == input);
       ++cases;
     }
-  assert(cases == 48);
+  assert(cases == 128);
 
   PreparePatchOptions invalid;
-  invalid.frame_mode = 3;
+  invalid.frame_mode = 4;
   Reject([&] { AndroidPatchSelection(synthetic, invalid); }, "frame-rate");
   invalid = {}; invalid.internal_height = 800;
   Reject([&] { PreparePatchOptionsIdentity(invalid); }, "internal resolution");
   invalid = {}; invalid.output_height = 540;
   Reject([&] { PreparePatchOptionsIdentity(invalid); }, "output resolution");
+  for (int cap : {0, 30, 46, 144, 1000}) {
+    invalid = {}; invalid.frame_mode = 3; invalid.variable_fps_limit = cap;
+    Reject([&] { PreparePatchOptionsIdentity(invalid); }, "frame-rate limit");
+  }
   auto missing = synthetic;
   std::erase_if(missing, [](const auto& entry) { return entry.name == "60 FPS with fixed tickrate"; });
   Reject([&] { AndroidPatchSelection(missing, {1, 1080, 1080, false}); }, "missing");
@@ -148,7 +158,58 @@ void Selection(const std::vector<PatchEntry>& catalogue) {
   overlap.lines = {{"bytes", "0x00400602", "ff", ""}};
   Reject([&] { CompilePatches({AlwaysFixture(), overlap}, nullptr, self, image_size, true); }, "conflicting");
   assert(self.elf == input);
-  std::cout << "PASS: 48 exclusive profiles, deterministic identities, 16:9 dimensions, strict catalogue checks\n";
+  std::cout << "PASS: 128 exclusive profiles, matching runtime caps/identities, 16:9 dimensions, strict catalogue checks\n";
+}
+
+void Photomode(const std::vector<PatchEntry>& catalogue) {
+  const char* processing = "Disable Photomode Processing";
+  const char* camera = "Remove Photomode Camera Limits";
+  auto synthetic = catalogue;
+  std::erase_if(synthetic, [](const auto& entry) { return entry.always; });
+  synthetic.push_back(AlwaysFixture());
+  SelfFile self;
+  self.elf.assign(image_size, 0);
+  self.ph.push_back(Ph{.type = 1, .flags = 5, .filesz = image_size, .memsz = image_size});
+  const PreparePatchOptions all{3, 1080, 1080, false, 45, true, true};
+  const auto guarded = AndroidPatchSelection(synthetic, all);
+  for (const auto& entry : guarded) if (entry.name == processing || entry.name == camera) {
+    assert(entry.app_version == "01.28" && entry.app_elf == "eboot.bin");
+    assert(!entry.always && entry.lines.size() == (entry.name == camera ? 3 : 1));
+    for (const auto& line : entry.lines) assert(line.hash.size() == 16);
+  }
+  Reject([&] { CompilePatches(guarded, nullptr, self, image_size, true); }, "signature mismatch");
+  // Only this synthetic copy receives synthetic original signatures. The public
+  // catalogue above must reject this zero-filled ELF, not accept game guesses.
+  for (auto& entry : synthetic) if (entry.name == processing || entry.name == camera)
+    for (auto& line : entry.lines) line.hash = Fnv1a64(Bytes(HexBytes(line.value).size(), 0));
+  const std::pair<uint64_t, Bytes> camera_writes[] = {
+      {0x0175c8dc - kPatchBase, {0x28, 0x6b, 0x6e, 0x4e}},
+      {0x010e9098 - kPatchBase, {0xe9, 0x15, 0x02, 0x00, 0x00, 0x90}},
+      {0x010e8d96 - kPatchBase, {0xeb, 0x3d}}};
+  std::set<std::string> identities;
+  for (unsigned mask = 0; mask < 4; ++mask) {
+    auto options = all;
+    options.disable_photomode_processing = mask & 1;
+    options.free_photomode_camera = mask & 2;
+    const auto key = PreparePatchOptionsIdentity(options);
+    assert(identities.insert(key).second);
+    AndroidPerformance::Options runtime;
+    assert(AndroidPerformance::Parse(key, runtime) && runtime.Key() == key);
+    assert(runtime.disable_photomode_processing == options.disable_photomode_processing);
+    assert(runtime.free_photomode_camera == options.free_photomode_camera);
+    const auto selected = AndroidPatchSelection(synthetic, options);
+    assert(Named(selected, processing) == options.disable_photomode_processing);
+    assert(Named(selected, camera) == options.free_photomode_camera);
+    auto patched = self.elf;
+    for (const auto& [offset, bytes] : Decode(CompilePatches(selected, nullptr, self, image_size, true)))
+      std::memcpy(patched.data() + offset, bytes.data(), bytes.size());
+    assert(Rd<uint16_t>(patched, 0x009bdd65 - kPatchBase) == (options.disable_photomode_processing ? 0x9090 : 0));
+    for (const auto& [offset, bytes] : camera_writes)
+      assert(SubBytes(patched, offset, bytes.size()) == (options.free_photomode_camera ? bytes : Bytes(bytes.size(), 0)));
+    assert(!Named(selected, "Disable Photomode Free Camera Collision"));
+  }
+  assert(self.elf == Bytes(image_size, 0));
+  std::cout << "PASS: optional photomode writes, distinct cache identities and executable signature rejection\n";
 }
 
 Bytes Metadata(const std::string& title, const std::string& version) {
@@ -197,9 +258,12 @@ std::string SyntheticCatalogue(std::vector<PatchEntry> catalogue) {
   for (const auto& e : catalogue) {
     xml += "<Metadata Name=\"" + e.name + "\" AppVer=\"" + e.app_version + "\" AppElf=\"" + e.app_elf +
            "\" isEnabled=\"" + (e.default_on ? "true" : "false") + "\" Always=\"" + (e.always ? "true" : "false") + "\">";
-    for (const auto& line : e.lines)
+    for (const auto& line : e.lines) {
+      const std::string hash = e.name == "Disable Photomode Processing" || e.name == "Remove Photomode Camera Limits"
+              ? Fnv1a64(Bytes(HexBytes(line.value).size(), 0)) : line.hash;
       xml += "<Line Type=\"" + line.type + "\" Address=\"" + line.address + "\" Value=\"" + line.value +
-             "\" OriginalHash=\"" + line.hash + "\"/>";
+             "\" OriginalHash=\"" + hash + "\"/>";
+    }
     xml += "</Metadata>";
   }
   return xml + "</Patch>";
@@ -219,7 +283,7 @@ void Generations(const std::vector<PatchEntry>& catalogue) {
   const auto xml = SyntheticCatalogue(catalogue);
   WriteFile(patch, Bytes(xml.begin(), xml.end()));
   const auto progress = [](int, const std::string&) {};
-  const PreparePatchOptions original, tuned{2, 540, 720, true};
+  const PreparePatchOptions original, tuned{3, 540, 720, true, 45, true, true};
   auto run = [&](const fs::path& work, const PreparePatchOptions& options) {
     return PrepareGame(update, base, work, patch, false, progress, &options);
   };
@@ -247,7 +311,9 @@ void Generations(const std::vector<PatchEntry>& catalogue) {
   assert(run(root / "supported-eu", original).empty());
 
   auto damaged = xml;
-  const auto at = damaged.find("OriginalHash=\"" + Fnv1a64(Bytes(4, 0)));
+  const auto fixture = damaged.find("Name=\"Synthetic required fix\"");
+  assert(fixture != damaged.npos);
+  const auto at = damaged.find("OriginalHash=\"" + Fnv1a64(Bytes(4, 0)), fixture);
   assert(at != damaged.npos);
   damaged[at + std::strlen("OriginalHash=\"")] = '0';
   WriteFile(patch, Bytes(damaged.begin(), damaged.end()));
@@ -277,5 +343,6 @@ int main() {
   const auto bytes = ReadFile("patches/DriveClub.xml");
   const auto catalogue = ParsePatches(std::string(bytes.begin(), bytes.end()));
   Selection(catalogue);
+  Photomode(catalogue);
   Generations(catalogue);
 }

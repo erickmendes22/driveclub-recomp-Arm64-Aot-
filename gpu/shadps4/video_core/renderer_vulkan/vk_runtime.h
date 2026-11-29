@@ -74,7 +74,9 @@ public:
     void DownloadImage(VideoCore::Image* src, const VideoCore::Buffer* dst,
                        std::span<const vk::BufferImageCopy> download_copies);
 
-    void CopyImage(VideoCore::Image* src, VideoCore::Image* dst);
+    /// Copy depth/color. Cache relocation may also preserve a current host stencil plane;
+    /// guest copies of the depth allocation must leave the separate stencil allocation alone.
+    void CopyImage(VideoCore::Image* src, VideoCore::Image* dst, bool preserve_stencil = false);
     void CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,
                              const VideoCore::Buffer* buffer, u64 offset);
     void CopyMip(VideoCore::Image* src, VideoCore::Image* dst, u32 mip, u32 slice);
