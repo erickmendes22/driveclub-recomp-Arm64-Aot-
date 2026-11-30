@@ -12,6 +12,7 @@
 #include "common/shared_first_mutex.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/page_manager.h"
+#include "video_core/renderer_vulkan/vk_android_graphics_capture.h"
 #include "video_core/renderer_vulkan/vk_bind_helper.h"
 #include "video_core/renderer_vulkan/vk_camera_motion.h"
 #include "video_core/renderer_vulkan/vk_drive_aa.h"
@@ -315,6 +316,20 @@ private:
     void FlushLongBatch();
     void CaptureHdrHudless(VideoCore::ImageId display, VAddr address);
     void InvalidateHdrHudless(VAddr address);
+#ifdef __ANDROID__
+    struct SceneCaptureInput {
+        VideoCore::ImageId id{};
+        vk::Format view_format{};
+        u32 binding{};
+        u32 rank{};
+    };
+    void FindSceneCaptureInput(VideoCore::ImageId id, const VideoCore::ImageViewInfo& view,
+                               u32 binding);
+    void CaptureSceneImage(AndroidGraphicsCapture& capture, AndroidGraphicsCapture::Stage stage,
+                           VideoCore::ImageId id, vk::Format view_format, std::string context);
+    bool scene_capture_binding{};
+    std::array<SceneCaptureInput, 2> scene_capture_inputs{};
+#endif
     u32 batch_draws{};
     u64 batch_tick{};
     /// Everything of a direct draw after the pipeline selection (GPU thread or stage B).

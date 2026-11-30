@@ -18,10 +18,12 @@ class Scheduler;
 
 class AndroidGraphicsCapture : public std::enable_shared_from_this<AndroidGraphicsCapture> {
 public:
-    enum class Stage { Game, Port, Swapchain };
+    enum class Stage { Scene, SceneAux, Composite, Game, Port, Swapchain, Count };
     static bool Request(std::filesystem::path archive);
     static int Status();
-    static std::shared_ptr<AndroidGraphicsCapture> Take(u64 frame);
+    static bool WantsComposite();
+    static std::shared_ptr<AndroidGraphicsCapture> BeginComposite(VAddr display_address);
+    static std::shared_ptr<AndroidGraphicsCapture> Take(u64 frame, VAddr display_address);
 
     void Read(Stage stage, const Instance& instance, Scheduler& scheduler,
               vk::CommandBuffer commands, vk::Image image, vk::ImageLayout layout,
@@ -40,15 +42,15 @@ private:
         bool complete{};
     };
 
-    AndroidGraphicsCapture(std::filesystem::path archive, u64 frame);
+    explicit AndroidGraphicsCapture(std::filesystem::path archive);
     static void Complete(std::shared_ptr<AndroidGraphicsCapture> capture, Stage stage,
                          Checkpoint checkpoint);
     static void MaybeWrite(std::shared_ptr<AndroidGraphicsCapture> capture);
     static void Write(std::shared_ptr<AndroidGraphicsCapture> capture);
 
     std::filesystem::path archive;
-    u64 frame;
-    std::array<Checkpoint, 3> checkpoints;
+    u64 frame{};
+    std::array<Checkpoint, static_cast<size_t>(Stage::Count)> checkpoints;
     std::string presentation;
     std::mutex mutex;
     bool finished{}, writing{};

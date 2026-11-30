@@ -691,7 +691,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     frame->content_frame_id = content_frame_id;
     frame->reflex_frame_id = content_frame_id;
 #ifdef __ANDROID__
-    frame->graphics_capture = AndroidGraphicsCapture::Take(content_frame_id);
+    frame->graphics_capture = AndroidGraphicsCapture::Take(content_frame_id, cpu_address);
 #endif
 
     const auto frame_subresources = vk::ImageSubresourceRange{

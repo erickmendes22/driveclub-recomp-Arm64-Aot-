@@ -1356,6 +1356,15 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                          UiComposition::NativeViewport(viewport.xscale * 2, viewport.yscale * 2));
     }
     const PreparedDraw* draw_prepared = bind_prepared;
+#ifdef __ANDROID__
+    const auto* capture_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+    const bool trace_composite = frame_display && cb_descs[0].first && capture_ps &&
+                                 AndroidGraphicsCapture::WantsComposite();
+    if (trace_composite) {
+        scene_capture_inputs = {};
+        scene_capture_binding = true;
+    }
+#endif
     // bbport: vertex and index buffers are resolved while the helper binds textures (their
     // commands are recorded after BeginRendering, as before).
     draw_inputs = {pipeline, draw_prepared, index_offset, is_indexed, true, false};
@@ -1364,12 +1373,39 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         BbStats::PhaseTimer timer{BbStats::phase_ns[3]};
         bound = BindResources(pipeline);
     }
+#ifdef __ANDROID__
+    scene_capture_binding = false;
+#endif
     bind_prepared = nullptr; // indirect draws and dispatches bind without prepared sharps
     const bool inputs_resolved = draw_inputs.resolved;
     draw_inputs.pending = false;
     if (!bound) {
         return;
     }
+#ifdef __ANDROID__
+    std::shared_ptr<AndroidGraphicsCapture> scene_capture;
+    std::string capture_context;
+    if (trace_composite && scene_capture_inputs.front().id) {
+        const VAddr display = regs.color_buffers[0].Address();
+        scene_capture = AndroidGraphicsCapture::BeginComposite(display);
+        if (scene_capture) {
+            capture_context = fmt::format("display={:#x} ps={:#x} draw_tick={} vertices={}",
+                                          display, capture_ps->pgm_hash, scheduler.CurrentTick(),
+                                          regs.num_indices);
+            constexpr std::array stages{AndroidGraphicsCapture::Stage::Scene,
+                                         AndroidGraphicsCapture::Stage::SceneAux};
+            for (size_t i = 0; i < stages.size(); ++i) {
+                const auto& input = scene_capture_inputs[i];
+                if (input.id) {
+                    CaptureSceneImage(*scene_capture, stages[i], input.id, input.view_format,
+                                      fmt::format("{} binding={}", capture_context, input.binding));
+                } else {
+                    scene_capture->Skip(stages[i], "no second copyable scene texture in this draw");
+                }
+            }
+        }
+    }
+#endif
     if (hdr_capture_pending) {
         hdr_capture_pending = false;
         CaptureHdrHudless(cb_descs[0].first, regs.color_buffers[0].Address());
@@ -1554,6 +1590,20 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             cmdbuf.writeBufferMarkerAMD(vk::PipelineStageFlagBits::eTopOfPipe, crumb_handle, 0, crumb);
         }
     });
+#ifdef __ANDROID__
+    if (scene_capture) {
+        const auto& [id, desc] = cb_descs[0];
+        const auto& attachment = state.color_attachments[0];
+        if (id && desc.view_info.range.base.level == 0 && desc.view_info.range.base.layer == 0 &&
+            attachment.image_view == *texture_cache.GetImage(id).FindView(desc.view_info, false).image_view) {
+            CaptureSceneImage(*scene_capture, AndroidGraphicsCapture::Stage::Composite, id,
+                              desc.view_info.format, capture_context);
+        } else {
+            scene_capture->Skip(AndroidGraphicsCapture::Stage::Composite,
+                                capture_context + " output attachment redirected/unavailable");
+        }
+    }
+#endif
     {
         const auto* recent_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
         BbRecent::Draw(vs_info.pgm_hash, recent_ps ? recent_ps->pgm_hash : 0, num_indices, num_instances);
@@ -1591,6 +1641,90 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     scheduler.KickRecording();
     FlushLongBatch();
 }
+
+#ifdef __ANDROID__
+void Rasterizer::FindSceneCaptureInput(VideoCore::ImageId id, const VideoCore::ImageViewInfo& view,
+                                       u32 binding) {
+    const auto& image = texture_cache.GetImage(id);
+    const auto& backing = image.backing->image.image_ci;
+    const auto& extent = image.info.size;
+    const auto& output = texture_cache.GetImage(cb_descs[0].first).info.size;
+    const bool hdr = backing.format == vk::Format::eB10G11R11UfloatPack32 ||
+                     backing.format == vk::Format::eR16G16B16A16Sfloat;
+    if ((!image.usage.render_target && !image.usage.storage && !hdr) ||
+        view.type != AmdGpu::ImageType::Color2D || view.range.base.level != 0 ||
+        view.range.base.layer != 0 || backing.imageType != vk::ImageType::e2D ||
+        backing.samples != vk::SampleCountFlagBits::e1 ||
+        !(backing.usage & vk::ImageUsageFlagBits::eTransferSrc) ||
+        !AndroidGraphicsCapture::Supports(backing.format) ||
+        u64(extent.width) * 2 < output.width || u64(extent.height) * 2 < output.height) {
+        return;
+    }
+    // Prefer linear HDR inputs, then the closest match to the display size. Bloom and
+    // similar render targets can be useful as the second input when the shader samples both.
+    const u32 rank = 1 + u32(hdr) * 4 + u32(extent.width == output.width) +
+                     u32(extent.height == output.height);
+    auto& first = scene_capture_inputs[0];
+    auto& second = scene_capture_inputs[1];
+    if (first.id == id || second.id == id) {
+        return;
+    }
+    const SceneCaptureInput input{id, view.format, binding, rank};
+    if (rank > first.rank) {
+        second = first;
+        first = input;
+    } else if (rank > second.rank) {
+        second = input;
+    }
+}
+
+void Rasterizer::CaptureSceneImage(AndroidGraphicsCapture& capture,
+                                   AndroidGraphicsCapture::Stage stage, VideoCore::ImageId id,
+                                   vk::Format view_format, std::string context) {
+    auto& image = texture_cache.GetImage(id);
+    const auto& backing = image.backing->image.image_ci;
+    const auto& subresources = image.backing->subresource_states;
+    const auto restore = subresources.empty() ? image.backing->state : subresources.front();
+    context += fmt::format(" guest={:#x} uid={} view={} mip=0 layer=0",
+                           image.info.guest_address, image.image_uid, vk::to_string(view_format));
+    if (backing.imageType != vk::ImageType::e2D ||
+        backing.samples != vk::SampleCountFlagBits::e1 ||
+        !(backing.usage & vk::ImageUsageFlagBits::eTransferSrc) ||
+        !AndroidGraphicsCapture::Supports(backing.format) ||
+        restore.layout == vk::ImageLayout::eUndefined) {
+        capture.Skip(stage, context + " image is not copyable");
+        return;
+    }
+    // Restore the descriptor's original layout without changing the cache's state or
+    // marking a reduced scene proxy as written. Only the captured subresource moves.
+    runtime.FlushBarriers();
+    scheduler.EndRendering();
+    const auto commands = scheduler.CommandBuffer();
+    const auto handle = image.GetImage();
+    constexpr auto transfer = vk::ImageLayout::eTransferSrcOptimal;
+    vk::ImageMemoryBarrier2 barrier{
+        .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+        .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eMemoryRead,
+        .dstStageMask = vk::PipelineStageFlagBits2::eCopy,
+        .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
+        .oldLayout = restore.layout,
+        .newLayout = transfer,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = handle,
+        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+    };
+    commands.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
+    capture.Read(stage, instance, scheduler, commands, handle, transfer, backing.format,
+                 {image.info.size.width, image.info.size.height}, std::move(context));
+    barrier.srcStageMask = barrier.dstStageMask;
+    barrier.srcAccessMask = barrier.dstAccessMask;
+    barrier.dstStageMask = restore.pl_stage;
+    barrier.dstAccessMask = restore.access_mask;
+    std::swap(barrier.oldLayout, barrier.newLayout);
+    commands.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
+}
+#endif
 
 // Submits the open command buffer once it holds BB_FLUSH_DRAWS draws (0: only at the usual points). The GPU then
 // starts on the first draws of a frame while the rest are still recorded, and a guest readback waits for the last
@@ -2275,6 +2409,11 @@ bool Rasterizer::BindHelperWanted() {
 }
 
 bool Rasterizer::HelperEligible(const Pipeline* pipeline) const {
+#ifdef __ANDROID__
+    if (scene_capture_binding) {
+        return false;
+    }
+#endif
     if (pipeline->IsCompute() || !bind_helper.Available() || FrameCapture::Active() ||
         BbToggle::Disabled(BbToggle::TextureBindHelper) ||
         BbToggle::Disabled(BbToggle::TextureBindingMemo) ||
@@ -3688,7 +3827,12 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     TextureSet* set_slot = nullptr;
     // A draw into the display buffer may be the one OnComposite waits for: never a memoized set.
     const bool composite_pending = fg_in_display && (drive_aa->LatePending() || hdr_capture_next);
-    if (!on_helper && !composite_pending &&
+#ifdef __ANDROID__
+    const bool trace_textures = scene_capture_binding && stage.sw_stage == Shader::SwStage::Fragment;
+#else
+    constexpr bool trace_textures = false;
+#endif
+    if (!on_helper && !composite_pending && !trace_textures &&
         BindTexturesFromSet(stage, prepared, first_image_idx, barrier, set_slot)) {
         // Descriptor writes: one per image (no mip arrays in a memoized set).
         for (u32 i = 0; i < stage.images.size(); ++i) {
@@ -4159,6 +4303,11 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             if (!is_storage) {
                 NoteDepthCopyTexture(image, stage.pgm_hash, view != *image_view.image_view);
             }
+#ifdef __ANDROID__
+            if (trace_textures && !is_storage && !binding.is_target && view == *image_view.image_view) {
+                FindSceneCaptureInput(image_id, image_view.info, binding_index);
+            }
+#endif
             image_infos.emplace_back(VK_NULL_HANDLE, view, layout);
             if (set_ok && binding_index < resolved.size()) {
                 resolved[binding_index] = {image_id, *image_view.image_view, image.backing,

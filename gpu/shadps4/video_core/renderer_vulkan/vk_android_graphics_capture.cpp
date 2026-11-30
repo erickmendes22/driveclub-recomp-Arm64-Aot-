@@ -4,6 +4,7 @@
 #ifdef __ANDROID__
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -22,11 +23,16 @@
 namespace Vulkan {
 namespace {
 std::mutex request_mutex;
-std::filesystem::path pending_archive;
+std::shared_ptr<AndroidGraphicsCapture> pending_capture;
+std::atomic<bool> wants_composite{};
+VAddr composite_display{};
+unsigned unmatched_flips{};
 std::atomic<int> status{0}; // 0 idle, 1 pending, 2 stored, -1 failed
-constexpr std::array names{"01-jogo.png", "02-port.png", "03-swapchain.png"};
+constexpr std::array names{"00-cena-entrada.png", "00-cena-auxiliar.png", "00-composicao.png",
+                           "01-jogo.png", "02-port.png", "03-swapchain.png"};
+static_assert(names.size() == static_cast<size_t>(AndroidGraphicsCapture::Stage::Count));
 
-enum class Packing { Rgba, Bgra, Rgb10, Bgr10, Unknown };
+enum class Packing { Rgba, Bgra, Rgb10, Bgr10, Rgb111110, Rgba16f, Unknown };
 
 Packing ColorPacking(vk::Format format) {
     switch (format) {
@@ -42,25 +48,53 @@ Packing ColorPacking(vk::Format format) {
         return Packing::Rgb10;
     case vk::Format::eA2B10G10R10UnormPack32:
         return Packing::Bgr10;
+    case vk::Format::eB10G11R11UfloatPack32:
+        return Packing::Rgb111110;
+    case vk::Format::eR16G16B16A16Sfloat:
+        return Packing::Rgba16f;
     default:
         return Packing::Unknown;
     }
 }
 
+u8 PreviewFloat(u32 bits, u32 mantissa_bits) {
+    const u32 exponent = bits >> mantissa_bits;
+    const u32 mantissa = bits & ((1u << mantissa_bits) - 1);
+    if (exponent == 31) {
+        return mantissa == 0 ? 255 : 0;
+    }
+    const u32 significand = exponent ? (1u << mantissa_bits) | mantissa : mantissa;
+    const float linear = std::ldexp(float(significand),
+                                    int(std::max(exponent, 1u)) - 15 - int(mantissa_bits));
+    return u8(std::lround(255.0f * std::sqrt(linear / (1.0f + linear))));
+}
+
 std::vector<u8> MakeRgb(const std::vector<u8>& pixels, vk::Format format) {
     const auto packing = ColorPacking(format);
-    std::vector<u8> rgb(pixels.size() / 4 * 3);
-    for (size_t i = 0; i < pixels.size() / 4; ++i) {
-        const auto* src = pixels.data() + i * 4;
+    const size_t stride = packing == Packing::Rgba16f ? 8 : 4;
+    std::vector<u8> rgb(pixels.size() / stride * 3);
+    for (size_t i = 0; i < pixels.size() / stride; ++i) {
+        const auto* src = pixels.data() + i * stride;
         auto* dst = rgb.data() + i * 3;
         if (packing == Packing::Rgba || packing == Packing::Bgra) {
             const bool swap = packing == Packing::Bgra;
             dst[0] = src[swap ? 2 : 0];
             dst[1] = src[1];
             dst[2] = src[swap ? 0 : 2];
+        } else if (packing == Packing::Rgba16f) {
+            for (u32 c = 0; c < 3; ++c) {
+                const u32 half = src[2 * c] | (u32(src[2 * c + 1]) << 8);
+                dst[c] = half & 0x8000 ? 0 : PreviewFloat(half, 10);
+            }
         } else {
             u32 word{};
             std::memcpy(&word, src, sizeof(word));
+            if (packing == Packing::Rgb111110) {
+                dst[0] = PreviewFloat(word & 2047, 6);
+                dst[1] = PreviewFloat((word >> 11) & 2047, 6);
+                dst[2] = PreviewFloat(word >> 22, 5);
+                continue;
+            }
             const auto channel = [word](u32 shift) {
                 return u8((((word >> shift) & 1023) * 255 + 511) / 1023);
             };
@@ -74,15 +108,19 @@ std::vector<u8> MakeRgb(const std::vector<u8>& pixels, vk::Format format) {
 }
 } // namespace
 
-AndroidGraphicsCapture::AndroidGraphicsCapture(std::filesystem::path archive_, u64 frame_)
-    : archive{std::move(archive_)}, frame{frame_} {}
+AndroidGraphicsCapture::AndroidGraphicsCapture(std::filesystem::path archive_)
+    : archive{std::move(archive_)} {}
 
 bool AndroidGraphicsCapture::Request(std::filesystem::path archive) {
     std::scoped_lock lock{request_mutex};
     if (archive.empty() || status.load() == 1) {
         return false;
     }
-    pending_archive = std::move(archive);
+    pending_capture = std::shared_ptr<AndroidGraphicsCapture>{
+        new AndroidGraphicsCapture{std::move(archive)}};
+    composite_display = 0;
+    unmatched_flips = 0;
+    wants_composite.store(true);
     status.store(1);
     return true;
 }
@@ -91,17 +129,56 @@ int AndroidGraphicsCapture::Status() {
     return status.load();
 }
 
-std::shared_ptr<AndroidGraphicsCapture> AndroidGraphicsCapture::Take(u64 frame) {
+bool AndroidGraphicsCapture::WantsComposite() {
+    return wants_composite.load(std::memory_order_relaxed);
+}
+
+std::shared_ptr<AndroidGraphicsCapture> AndroidGraphicsCapture::BeginComposite(VAddr display_address) {
+    std::scoped_lock lock{request_mutex};
+    if (!pending_capture || composite_display || !display_address) {
+        return {};
+    }
+    composite_display = display_address;
+    wants_composite.store(false, std::memory_order_relaxed);
+    return pending_capture;
+}
+
+std::shared_ptr<AndroidGraphicsCapture> AndroidGraphicsCapture::Take(u64 frame, VAddr display_address) {
     if (status.load(std::memory_order_relaxed) != 1) {
         return {};
     }
-    std::scoped_lock lock{request_mutex};
-    if (pending_archive.empty()) {
-        return {};
+    std::shared_ptr<AndroidGraphicsCapture> capture;
+    VAddr recorded_display;
+    {
+        std::scoped_lock lock{request_mutex};
+        if (!pending_capture) {
+            return {};
+        }
+        recorded_display = composite_display;
+        if (recorded_display != display_address && ++unmatched_flips < 4) {
+            return {};
+        }
+        // An unrelated buffer or a menu must never supply another frame's internal images.
+        if (recorded_display && recorded_display != display_address) {
+            capture = std::shared_ptr<AndroidGraphicsCapture>{
+                new AndroidGraphicsCapture{std::move(pending_capture->archive)}};
+            pending_capture.reset();
+        } else {
+            capture = std::exchange(pending_capture, {});
+        }
+        wants_composite.store(false, std::memory_order_relaxed);
     }
-    auto capture = std::shared_ptr<AndroidGraphicsCapture>{
-        new AndroidGraphicsCapture{std::exchange(pending_archive, {}), frame}};
-    std::printf("GPU_FRAME_CAPTURE requested frame=%llu\n", static_cast<unsigned long long>(frame));
+    capture->frame = frame;
+    if (recorded_display != display_address) {
+        const char* reason = recorded_display ? "composite buffer was not flipped"
+                                              : "no matching scene composite recorded";
+        capture->Skip(Stage::Scene, reason);
+        capture->Skip(Stage::SceneAux, reason);
+        capture->Skip(Stage::Composite, reason);
+    }
+    std::printf("GPU_FRAME_CAPTURE requested frame=%llu display=%#llx composite=%#llx\n",
+                static_cast<unsigned long long>(frame), static_cast<unsigned long long>(display_address),
+                static_cast<unsigned long long>(recorded_display));
     std::fflush(stdout);
     return capture;
 }
@@ -114,7 +191,8 @@ void AndroidGraphicsCapture::Read(Stage stage, const Instance& instance, Schedul
                                   vk::CommandBuffer commands, vk::Image image,
                                   vk::ImageLayout layout, vk::Format format, vk::Extent2D extent,
                                   std::string context) {
-    const u64 bytes = u64(extent.width) * extent.height * 4;
+    const u32 stride = format == vk::Format::eR16G16B16A16Sfloat ? 8 : 4;
+    const u64 bytes = u64(extent.width) * extent.height * stride;
     if (!image || !Supports(format) || !bytes || bytes > (48u << 20)) {
         Skip(stage, context + "; unavailable format/size " + vk::to_string(format));
         return;
@@ -177,12 +255,16 @@ void AndroidGraphicsCapture::Write(std::shared_ptr<AndroidGraphicsCapture> captu
     auto temporary = capture->archive;
     temporary += ".tmp";
     std::ostringstream description;
-    description << "schema=1\ncontent_frame=" << capture->frame << '\n'
+    description << "schema=2\ncontent_frame=" << capture->frame << '\n'
                 << "presentation=" << capture->presentation << '\n'
+                << "00-cena-entrada: textura principal lida pelo primeiro passe de composicao encontrado\n"
+                << "00-cena-auxiliar: segunda textura de cena do mesmo passe, quando disponivel\n"
+                << "00-composicao: alvo do jogo imediatamente depois desse draw\n"
                 << "01-jogo: entrada selecionada para o processamento final do port\n"
                 << "02-port: saida do port antes da escala e das barras da janela\n"
                 << "03-swapchain: imagem entregue a fila Vulkan de apresentacao\n"
-                << "As imagens de 10 bits sao reduzidas para PNG RGB de 8 bits, sem conversao HDR.\n";
+                << "Texturas float usam sqrt(linear/(1+linear)) em PNG, demais formatos usam os valores armazenados.\n"
+                << "As imagens internas exigem leitura GPU e podem alterar o agrupamento de passes.\n";
     mz_zip_archive zip{};
     const bool opened = mz_zip_writer_init_file(&zip, temporary.c_str(), 0) != 0;
     bool ok = opened;
