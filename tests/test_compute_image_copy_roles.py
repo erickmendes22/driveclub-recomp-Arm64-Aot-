@@ -36,6 +36,7 @@ def main():
 #include <cstdio>
 #include <vector>
 #include "video_core/renderer_vulkan/vk_graphics_forensics.h"
+namespace GraphicsForensics = Vulkan::GraphicsForensics;
 using u32 = std::uint32_t;
 using u64 = std::uint64_t;
 using VAddr = std::uint64_t;
