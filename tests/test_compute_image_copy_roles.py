@@ -35,7 +35,9 @@ def main():
 #include <cstdint>
 #include <cstdio>
 #include <vector>
+#include "video_core/renderer_vulkan/vk_graphics_forensics.h"
 using u32 = std::uint32_t;
+using u64 = std::uint64_t;
 using VAddr = std::uint64_t;
 #define LOG_WARNING(...) ((void)0)
 namespace AmdGpu {
@@ -173,7 +175,9 @@ int main() {
         assert(rasterizer.runtime.copies == 0);
         ++cases;
     }
-    std::printf("PASS: image copy validates roles, dispatch shape and byte coverage (%u cases)\n", cases);
+    assert(Vulkan::GraphicsForensics::Read(Vulkan::GraphicsForensics::Event::ComputeCopyNative) > 0);
+    assert(Vulkan::GraphicsForensics::Read(Vulkan::GraphicsForensics::Event::ComputeCopySrcFallback) > 0);
+    std::printf("PASS: image copy validates roles, dispatch shape, byte coverage and diagnostic events (%u cases)\n", cases);
 }
 """.replace("PRODUCTION_FUNCTION", function)
     with tempfile.TemporaryDirectory(prefix="driveclub-copy-roles-") as temporary:
@@ -181,6 +185,7 @@ int main() {
         binary = Path(temporary) / "copy"
         source.write_text(harness)
         subprocess.run([args.cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
+                        "-I", str(args.source.parents[2]),
                         str(source), "-o", str(binary)], check=True)
         subprocess.run([str(binary)], check=True)
 
