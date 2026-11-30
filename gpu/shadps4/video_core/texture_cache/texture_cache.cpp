@@ -577,8 +577,8 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
                             "guest pitches {} (block={}) and {} (block={}), "
                             "physical pitches {} and {} (first 8)",
                             image_info.guest_address, image_info.pitch,
-                            image_info.props.is_block, cache_image.info.pitch,
-                            cache_image.info.props.is_block,
+                            static_cast<bool>(image_info.props.is_block), cache_image.info.pitch,
+                            static_cast<bool>(cache_image.info.props.is_block),
                             image_info.pitch >> (image_info.props.is_block ? 2 : 0),
                             cache_image.info.pitch >> (cache_image.info.props.is_block ? 2 : 0));
             }
