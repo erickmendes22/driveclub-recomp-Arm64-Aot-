@@ -36,11 +36,13 @@ def main():
 #include <cstdio>
 #include <vector>
 #include "video_core/renderer_vulkan/vk_graphics_forensics.h"
+namespace GraphicsCompat = Vulkan::GraphicsCompat;
 namespace GraphicsForensics = Vulkan::GraphicsForensics;
 using u32 = std::uint32_t;
 using u64 = std::uint64_t;
 using VAddr = std::uint64_t;
 #define LOG_WARNING(...) ((void)0)
+namespace vk { enum class Format { eUndefined, eD16Unorm, eR16Unorm }; }
 namespace AmdGpu {
 struct Buffer {
     VAddr base_address = 0;
@@ -54,6 +56,7 @@ struct SubresourceRange { struct { u32 layer = 0; } base;
 struct Image {
     struct {
         u32 guest_size = 4096, pitch = 32, num_bits = 32;
+        vk::Format pixel_format = vk::Format::eUndefined;
         struct { bool is_depth = false; } props;
         struct { u32 layers = 1; } resources;
         struct { VAddr htile_addr = 0; } meta_info;
@@ -70,7 +73,7 @@ struct Descriptor {
     AmdGpu::Buffer buffer;
     AmdGpu::Buffer GetSharp(const Info&) const { return buffer; }
 };
-struct Info { std::vector<Descriptor> buffers; std::vector<int> images; };
+struct Info { std::vector<Descriptor> buffers; std::vector<int> images; u64 pgm_hash = 0; };
 struct Pipeline {
     Info info;
     bool IsCompute() const { return true; }
@@ -102,6 +105,14 @@ struct Runtime {
 struct Rasterizer {
     TextureCache texture_cache;
     Runtime runtime;
+    unsigned depth16_copies = 0;
+    bool CopyD16ToR16(VideoCore::Image& src, VideoCore::Image& dst,
+                      const AmdGpu::Buffer& src_sharp, const AmdGpu::Buffer& dst_sharp) {
+        assert(src_sharp.base_address == 0x10000 && dst_sharp.base_address == 0x20000);
+        ++depth16_copies;
+        dst.pixels = src.pixels;
+        return true;
+    }
     struct Cs {
         struct { u32 full = 64; } num_thread_x;
         struct { u32 full = 1; } num_thread_y, num_thread_z;
@@ -178,6 +189,25 @@ int main() {
     }
     assert(Vulkan::GraphicsForensics::Read(Vulkan::GraphicsForensics::Event::ComputeCopyNative) > 0);
     assert(Vulkan::GraphicsForensics::Read(Vulkan::GraphicsForensics::Event::ComputeCopySrcFallback) > 0);
+    for (bool destination_first : {false, true}) {
+        Rasterizer rasterizer;
+        auto& source = rasterizer.texture_cache.images[1];
+        auto& destination = rasterizer.texture_cache.images[2];
+        source.gpu_modified = true;
+        source.pixels = 123;
+        source.info.pixel_format = vk::Format::eD16Unorm;
+        destination.info.pixel_format = vk::Format::eR16Unorm;
+        Descriptor read, write;
+        read.buffer.base_address = 0x10000;
+        write.buffer.base_address = 0x20000;
+        write.is_written = true;
+        Pipeline pipeline;
+        pipeline.info.pgm_hash = 0x66315c56;
+        pipeline.info.buffers = destination_first ? std::vector{write, read} : std::vector{read, write};
+        assert(rasterizer.IsComputeImageCopy(&pipeline) && destination.pixels == 123);
+        assert(rasterizer.depth16_copies == 1 && rasterizer.runtime.copies == 0);
+        ++cases;
+    }
     std::printf("PASS: image copy validates roles, dispatch shape, byte coverage and diagnostic events (%u cases)\n", cases);
 }
 """.replace("PRODUCTION_FUNCTION", function)
@@ -185,7 +215,7 @@ int main() {
         source = Path(temporary) / "copy.cpp"
         binary = Path(temporary) / "copy"
         source.write_text(harness)
-        subprocess.run([args.cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
+        subprocess.run([args.cxx, "-std=c++20", "-D__ANDROID__", "-O2", "-Wall", "-Wextra", "-Werror",
                         "-I", str(args.source.parents[2]),
                         str(source), "-o", str(binary)], check=True)
         subprocess.run([str(binary)], check=True)

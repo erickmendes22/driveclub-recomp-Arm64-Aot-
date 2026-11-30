@@ -445,6 +445,12 @@ private:
     u64 lighting_writer_serial{};
     void NoteLightingList(LightingListBinding binding);
     void CaptureLightingList();
+    bool CopyD16ToR16(VideoCore::Image& src, VideoCore::Image& dst,
+                      const AmdGpu::Buffer& src_sharp, const AmdGpu::Buffer& dst_sharp);
+    void CaptureD16Copy(VideoCore::Image& src, VideoCore::Image& dst,
+                        const VideoCore::Buffer* src_buffer, u64 src_offset,
+                        const VideoCore::Buffer* dst_buffer, u64 dst_offset);
+    LightingDiagnostics::Budget<8> depth16_capture_budget;
     AmdGpu::Liverpool* liverpool;
     Core::MemoryManager* memory;
     BbGpu::MappedMemoryRanges memory_ranges;

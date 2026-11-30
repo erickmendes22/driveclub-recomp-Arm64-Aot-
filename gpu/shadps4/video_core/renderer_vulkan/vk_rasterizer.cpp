@@ -2895,7 +2895,14 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {
         }
     }
     // When the two forms cannot be copied between, let the game's own compute copy run.
-    const bool optimized = runtime.CopyColorAndDepth(&src_image, &dst_image);
+    const bool depth16_copy = GraphicsCompat::AndroidBuild && info.pgm_hash == 0x66315c56 &&
+                              src_image.info.pixel_format == vk::Format::eD16Unorm &&
+                              dst_image.info.pixel_format == vk::Format::eR16Unorm;
+    const bool optimized =
+        depth16_copy
+            ? CopyD16ToR16(src_image, dst_image, desc0.is_written ? buf1 : buf0,
+                           desc0.is_written ? buf0 : buf1)
+            : runtime.CopyColorAndDepth(&src_image, &dst_image);
     GraphicsForensics::Note(optimized ? GraphicsForensics::Event::ComputeCopyNative
                                      : GraphicsForensics::Event::ComputeCopyUnsupported);
     if (!optimized) {
@@ -2918,6 +2925,189 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {
         }
     }
     return optimized;
+}
+
+bool Rasterizer::CopyD16ToR16(VideoCore::Image& src, VideoCore::Image& dst,
+                            const AmdGpu::Buffer& src_sharp, const AmdGpu::Buffer& dst_sharp) {
+    const auto& src_info = src.info;
+    const auto& dst_info = dst.info;
+    const u32 bytes = src_info.guest_size;
+    const auto raw_dwords = [](const AmdGpu::Buffer& sharp) {
+        const u32 stride = sharp.GetStride();
+        return sharp.Valid() && sharp.GetDataFmt() == AmdGpu::DataFormat::Format32 &&
+               sharp.GetNumberFmt() == AmdGpu::NumberFormat::Uint && (stride == 0 || stride == 4) &&
+               !sharp.swizzle_enable && !sharp.add_tid_enable && sharp.base_address % 4 == 0;
+    };
+    const auto valid_image = [&](const VideoCore::Image& image, vk::Format format) {
+        const auto& info = image.info;
+        const auto& mip = info.mips_layout[0];
+        return image.backing && image.backing->image.image_ci.format == format &&
+               info.num_samples == 1 && info.num_bits == 16 &&
+               info.type == AmdGpu::ImageType::Color2D && info.size.depth == 1 &&
+               info.resources.levels == 1 && info.resources.layers == 1 &&
+               info.size.width > 0 && info.size.height > 0 &&
+               mip.offset == 0 && mip.pitch >= info.size.width && mip.height >= info.size.height &&
+               mip.size == bytes && u64(mip.pitch) * mip.height == bytes / sizeof(u16);
+    };
+    const bool raw = raw_dwords(src_sharp) && raw_dwords(dst_sharp);
+    const bool geometry = src_info.size == dst_info.size && src_info.props.is_depth &&
+                          !dst_info.props.is_depth && !src_info.props.has_stencil &&
+                          valid_image(src, vk::Format::eD16Unorm) &&
+                          valid_image(dst, vk::Format::eR16Unorm);
+    const bool disjoint = !src.Overlaps(dst_info.guest_address, bytes);
+    const bool mapped = memory->ClampRangeSize(src_info.guest_address, bytes) == bytes &&
+                        memory->ClampRangeSize(dst_info.guest_address, bytes) == bytes;
+    if (!raw || !geometry || !disjoint || !mapped) {
+        const u64 rejected = GraphicsForensics::Note(GraphicsForensics::Event::Depth16CopyRejected);
+        if (GraphicsForensics::Enabled() && (rejected <= 6 || rejected % 1024 == 0)) {
+            LOG_WARNING(Render_Vulkan,
+                        "GPU_FORENSICS depth16 fallback src={:#x} dst={:#x} bytes={} raw={} "
+                        "geometry={} disjoint={} mapped={} src_sharp={}/{}/{} dst_sharp={}/{}/{}",
+                        src_info.guest_address, dst_info.guest_address, bytes, raw, geometry,
+                        disjoint, mapped, u32(src_sharp.GetDataFmt()), u32(src_sharp.GetNumberFmt()),
+                        src_sharp.GetStride(), u32(dst_sharp.GetDataFmt()),
+                        u32(dst_sharp.GetNumberFmt()), dst_sharp.GetStride());
+        }
+        return false;
+    }
+
+    auto& tiling = texture_cache.GetTileManager();
+    const auto [source, source_offset] = buffer_cache.ObtainBuffer(
+        src_info.guest_address, bytes, false, false,
+        VideoCore::BufferCache::BufferRequest::RequireResident);
+    const auto& src_mip = src_info.mips_layout[0];
+    vk::BufferImageCopy download{
+        .bufferRowLength = src_mip.pitch,
+        .bufferImageHeight = src_mip.height,
+        .imageSubresource = {vk::ImageAspectFlagBits::eDepth, 0, 0, 1},
+        .imageExtent = {src_info.size.width, src_info.size.height, 1},
+    };
+    const bool padded = src_mip.pitch != src_info.size.width || src_mip.height != src_info.size.height;
+    // Preserve bytes outside the visible depth image in the guest layout. The
+    // shader dispatch covers the entire allocation, including row/slice padding.
+    tiling.TileImage(src, std::span{&download, 1}, source, source_offset,
+                     padded ? &src_info : nullptr);
+    const auto [destination, destination_offset] =
+        buffer_cache.ObtainBuffer(dst_info.guest_address, bytes, true);
+    const vk::BufferCopy copy{source_offset, destination_offset, bytes};
+    runtime.CopyBuffer(source, destination, std::span{&copy, 1});
+    buffer_cache.NoteBindingsRecorded();
+    texture_cache.InvalidateMemoryFromGPU(dst_info.guest_address, bytes);
+    const auto [linear, linear_offset] = tiling.DetileImage(destination, destination_offset, dst_info);
+    const auto& dst_mip = dst_info.mips_layout[0];
+    const vk::BufferImageCopy upload{
+        .bufferOffset = linear_offset,
+        .bufferRowLength = dst_mip.pitch,
+        .bufferImageHeight = dst_mip.height,
+        .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+        .imageExtent = {dst_info.size.width, dst_info.size.height, 1},
+    };
+    runtime.UploadImage(&dst, linear, std::span{&upload, 1});
+    dst.flags |= VideoCore::ImageFlagBits::GpuModified;
+    GraphicsForensics::Note(GraphicsForensics::Event::Depth16Copy);
+    CaptureD16Copy(src, dst, source, source_offset, destination, destination_offset);
+    return true;
+}
+
+void Rasterizer::CaptureD16Copy(VideoCore::Image& src, VideoCore::Image& dst,
+                                const VideoCore::Buffer* src_buffer, u64 src_offset,
+                                const VideoCore::Buffer* dst_buffer, u64 dst_offset) {
+    if (!GraphicsForensics::Enabled()) {
+        return;
+    }
+    const auto& src_info = src.info;
+    const auto& dst_info = dst.info;
+    const u32 width = src_info.size.width, height = src_info.size.height;
+    u64 observation{};
+    if (!depth16_capture_budget.Observe({0x66315c56, 0, width, height}, observation)) {
+        return;
+    }
+    const auto& src_mip = src_info.mips_layout[0];
+    const auto& dst_mip = dst_info.mips_layout[0];
+    const bool same_layout = src_info.props.is_tiled == dst_info.props.is_tiled &&
+                             src_info.tile_mode == dst_info.tile_mode &&
+                             src_info.array_mode == dst_info.array_mode &&
+                             src_info.bank_swizzle == dst_info.bank_swizzle &&
+                             src_info.alt_tile == dst_info.alt_tile &&
+                             src_info.micro_tiled_mips == dst_info.micro_tiled_mips &&
+                             src_mip.pitch == dst_mip.pitch && src_mip.height == dst_mip.height;
+    // Compare three distributed texture rows and three raw guest ranges.
+    // The raw comparison is valid even when a different tiled view changes
+    // which texels a given byte sequence maps to.
+    constexpr u64 row_bytes = 64;
+    constexpr std::size_t rows = 3;
+    constexpr u64 sample_bytes = row_bytes * rows;
+    constexpr u64 total_bytes = sample_bytes * 4;
+    const u32 sample_width = std::min(width, u32(row_bytes / sizeof(u16)));
+    const u64 raw_bytes = std::min<u64>(row_bytes, src_info.guest_size);
+    auto staging = std::unique_ptr<VideoCore::Buffer>(new (std::nothrow) VideoCore::Buffer(
+        instance, 0, total_bytes, VideoCore::MemoryType::HostCached, "DriveClub depth16 diagnostic"));
+    if (!staging || !staging->Handle() || staging->mapped_data.size() < total_bytes) {
+        LOG_WARNING(Render_Vulkan, "GPU_FORENSICS depth16 sample skipped: staging unavailable");
+        return;
+    }
+    std::array<vk::BufferImageCopy, rows> regions{};
+    std::array<vk::BufferCopy, rows> source_ranges{}, destination_ranges{};
+    for (std::size_t i = 0; i < rows; ++i) {
+        const u64 raw_offset = ((u64(src_info.guest_size) - raw_bytes) * i / (rows - 1)) & ~3ull;
+        regions[i] = vk::BufferImageCopy{
+            .bufferOffset = i * row_bytes,
+            .imageSubresource = {vk::ImageAspectFlagBits::eDepth, 0, 0, 1},
+            .imageOffset = {s32((width - sample_width) * i / (rows - 1)),
+                            s32((height - 1) * i / (rows - 1)), 0},
+            .imageExtent = {sample_width, 1, 1},
+        };
+        source_ranges[i] = vk::BufferCopy{src_offset + raw_offset, 2 * sample_bytes + i * row_bytes,
+                                          raw_bytes};
+        destination_ranges[i] = vk::BufferCopy{dst_offset + raw_offset, 3 * sample_bytes + i * row_bytes,
+                                               raw_bytes};
+    }
+    runtime.DownloadImage(&src, staging.get(), regions);
+    for (auto& region : regions) {
+        region.bufferOffset += sample_bytes;
+        region.imageSubresource.aspectMask = vk::ImageAspectFlagBits::eColor;
+    }
+    runtime.DownloadImage(&dst, staging.get(), regions);
+    runtime.CopyBuffer(src_buffer, staging.get(), source_ranges);
+    runtime.CopyBuffer(dst_buffer, staging.get(), destination_ranges);
+    scheduler.RequestHostReadBarrier();
+    const u64 sample = GraphicsForensics::Note(GraphicsForensics::Event::Depth16SampleQueued);
+    const VAddr src_address = src_info.guest_address, dst_address = dst_info.guest_address;
+    const u64 src_uid = src.image_uid, dst_uid = dst.image_uid;
+    LOG_WARNING(Render_Vulkan,
+                "GPU_FORENSICS depth16 queued sample={} observation={} src={:#x}/{} dst={:#x}/{} {}x{} "
+                "bytes={} pitch_height={}x{}->{}x{} tile={}->{} bank={}->{} compatible_layout={}",
+                sample, observation, src_address, src_uid, dst_address, dst_uid, width, height,
+                src_info.guest_size, src_mip.pitch, src_mip.height, dst_mip.pitch, dst_mip.height,
+                u32(src_info.tile_mode), u32(dst_info.tile_mode), u32(src_info.bank_swizzle),
+                u32(dst_info.bank_swizzle), same_layout);
+    scheduler.DeferPriorityOperation(LightingDiagnostics::OwnReadback(
+        std::move(staging), total_bytes,
+        [sample, sample_width, raw_bytes, same_layout](std::span<const u8> data) {
+            u32 texel_mismatches = 0, raw_mismatches = 0;
+            for (std::size_t row = 0; row < rows; ++row) {
+                const auto* depth_row = data.data() + row * row_bytes;
+                const auto* color_row = depth_row + sample_bytes;
+                for (u32 x = 0; x < sample_width; ++x) {
+                    texel_mismatches += std::memcmp(depth_row + x * sizeof(u16),
+                                                    color_row + x * sizeof(u16), sizeof(u16)) != 0;
+                }
+                const auto* raw_src = depth_row + 2 * sample_bytes;
+                const auto* raw_dst = raw_src + sample_bytes;
+                for (u64 byte = 0; byte < raw_bytes; ++byte) {
+                    raw_mismatches += raw_src[byte] != raw_dst[byte];
+                }
+            }
+            GraphicsForensics::Note(GraphicsForensics::Event::Depth16SampleChecked);
+            if (raw_mismatches || (same_layout && texel_mismatches)) {
+                GraphicsForensics::Note(GraphicsForensics::Event::Depth16SampleMismatch);
+            }
+            LOG_WARNING(Render_Vulkan,
+                        "GPU_FORENSICS depth16 completed sample={} raw_mismatches={}/{} "
+                        "texel_differences={}/{} compatible_layout={}",
+                        sample, raw_mismatches, rows * raw_bytes, texel_mismatches,
+                        rows * sample_width, same_layout);
+        }));
 }
 
 bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
