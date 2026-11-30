@@ -34,10 +34,13 @@ def main():
     if "bool preserve_stencil" not in copy_image[:copy_image.index("{")]:
         copy_image = copy_image.replace("VideoCore::Image* dst)",
                                         "VideoCore::Image* dst, bool preserve_stencil)", 1)
+    copy_signature = ("static u64 BufferImageCopySize("
+                      if "static u64 BufferImageCopySize(" in source
+                      else "static u32 BufferImageCopySize(")
     functions = "\n".join([
         function(source, "static vk::ImageType ConvertImageType("),
         function(source, "static std::pair<u32, u32> SanitizeCopyLayers("),
-        function(source, "static u32 BufferImageCopySize("),
+        function(source, copy_signature),
         function(source, "void Runtime::UploadImage("),
         copy_image,
         function(source, "void Runtime::CopyImageWithBuffer("),
@@ -70,6 +73,7 @@ def main():
 #include "common/types.h"
 namespace AmdGpu {PRODUCTION_IMAGE_TYPE}
 #include "video_core/texture_cache/image_info.h"
+#include "video_core/renderer_vulkan/vk_buffer_copy_policy.h"
 #include <vulkan/vulkan_format_traits.hpp>
 namespace boost::container {template<class T,size_t>using small_vector=std::vector<T>;}
 #define Render_Vulkan 0

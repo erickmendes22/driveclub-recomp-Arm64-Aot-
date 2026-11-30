@@ -124,7 +124,7 @@ static u64 BufferImageCopySize(const vk::BufferImageCopy& copy, vk::Format pixel
     // The former floor-divided row and slice pitch to zero for 1x1/2x2
     // mips and therefore undertracked buffer hazards for additional layers.
     // Track exactly the last copied byte, including block-rounded pitches.
-    return BufferCopyPolicy::ByteSpan(
+    return Vulkan::BufferCopyPolicy::ByteSpan(
         copy.imageExtent.width, copy.imageExtent.height, copy.imageExtent.depth,
         copy.imageSubresource.layerCount, copy.bufferRowLength, copy.bufferImageHeight,
         block[0], block[1], block_size);

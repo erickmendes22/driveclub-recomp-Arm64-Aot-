@@ -47,7 +47,11 @@ def main():
     constructor = function(source, "ImageInfo::ImageInfo(const AmdGpu::DepthBuffer&")
     plane_signature = "ImageInfo ImageInfo::StencilPlane() const"
     plane = function(source, plane_signature) if plane_signature in source else ""
-    copy_size = function(args.runtime_source.read_text(), "static u32 BufferImageCopySize(")
+    runtime_text = args.runtime_source.read_text()
+    copy_signature = ("static u64 BufferImageCopySize("
+                      if "static u64 BufferImageCopySize(" in runtime_text
+                      else "static u32 BufferImageCopySize(")
+    copy_size = function(runtime_text, copy_signature)
     image_type = function((root / "gpu/shadps4/video_core/amdgpu/resource.h").read_text(),
                           "enum class ImageType") + ";"
     shader = args.shader.read_text()
@@ -70,6 +74,7 @@ def main():
 namespace AmdGpu { PRODUCTION_IMAGE_TYPE }
 #include "video_core/texture_cache/image_info.h"
 #include "video_core/texture_cache/tile.h"
+#include "video_core/renderer_vulkan/vk_buffer_copy_policy.h"
 #include <vulkan/vulkan_format_traits.hpp>
 namespace Vulkan::LiverpoolToVK {
 vk::Format DepthFormat(AmdGpu::DepthBuffer::ZFormat z, AmdGpu::DepthBuffer::StencilFormat s) {

@@ -62,7 +62,11 @@ def main():
                                       "void UpdateImage("),
         "PRODUCTION_PLANE": function(image_source, "ImageInfo ImageInfo::StencilPlane() const"),
         "PRODUCTION_SAME_FORM": function(source, "bool SameDepthForm("),
-        "PRODUCTION_COPY_SIZE": function(runtime_source, "static u32 BufferImageCopySize("),
+        "PRODUCTION_COPY_SIZE": function(
+            runtime_source,
+            "static u64 BufferImageCopySize("
+            if "static u64 BufferImageCopySize(" in runtime_source
+            else "static u32 BufferImageCopySize("),
         "PRODUCTION_UPLOAD": function(runtime_source, "void Runtime::UploadImage(").replace(
             "Runtime::UploadImage(", "Runtime::UploadImagePolicy("),
         "PRODUCTION_FUNCTIONS": functions,
@@ -84,6 +88,7 @@ def main():
 #include "common/enum.h"
 #include "video_core/texture_cache/image_info.h"
 #include "video_core/texture_cache/image_alias_policy.h"
+#include "video_core/renderer_vulkan/vk_buffer_copy_policy.h"
 #include <vulkan/vulkan_format_traits.hpp>
 #define Render_Vulkan 0
 template<class... T>void IgnoreLog(const T&...){}
