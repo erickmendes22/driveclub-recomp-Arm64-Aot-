@@ -28,6 +28,7 @@ def main():
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include "video_core/renderer_vulkan/vk_graphics_forensics.h"
 using u32 = std::uint32_t;
 using u64 = std::uint64_t;
 using VAddr = u64;
@@ -44,7 +45,8 @@ struct TextureCache {
     bool stencil_ready = false;
     unsigned stencil_lookups = 0;
     u64 RegistryGeneration() const { return generation; }
-    ImageId FindImageFromRange(VAddr, u32, bool = true, bool* has_registered = nullptr) {
+    ImageId FindImageFromRange(VAddr, u32, bool = true, bool* has_registered = nullptr,
+                               const char* = nullptr) {
         ++lookups;
         if (has_registered) *has_registered = registered;
         return registered && safe_to_download ? 1u : 0u;
@@ -78,6 +80,8 @@ int main() {
     assert(!cache.NeedsReadback(address, bytes));
     assert(!cache.NeedsReadback(address, bytes));
     assert(cache.texture_cache.lookups == 1);
+    assert(Vulkan::GraphicsForensics::Read(
+        Vulkan::GraphicsForensics::Event::TexelMissMemoHit) == 1);
     // A newly registered image is not ready yet (dirty/CPU upload only).
     cache.texture_cache.registered = true;
     ++cache.texture_cache.generation;
@@ -117,6 +121,7 @@ int main() {
         binary = Path(temporary) / "readback"
         source.write_text(harness)
         subprocess.run([args.cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
+                        "-I", str(args.source.parents[2]),
                         str(source), "-o", str(binary)], check=True)
         subprocess.run([str(binary)], check=True)
 
