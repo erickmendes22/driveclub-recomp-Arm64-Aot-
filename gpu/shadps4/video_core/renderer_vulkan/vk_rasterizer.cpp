@@ -2795,87 +2795,62 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {
         return false;
     }
 
-    // Descriptor order does not imply copy direction. A source must hold valid
-    // GPU pixels; a destination is allowed to be new or dirty, since the copy
-    // replaces it. The old fixed (true, false) lookup order could read stale
-    // source pixels when the shader listed its writable buffer first.
-    bool registered0 = false, registered1 = false;
-    const auto image0_id = texture_cache.FindImageFromRange(
-        buf0.base_address, buf0.GetSize(), !desc0.is_written, &registered0,
-        desc0.is_written ? "compute copy destination (buffer 0)" : "compute copy source (buffer 0)");
-    if (!image0_id) {
-        GraphicsForensics::Note(desc0.is_written
-            ? GraphicsForensics::Event::ComputeCopyDstFallback
-            : GraphicsForensics::Event::ComputeCopySrcFallback);
-        if (!desc0.is_written && registered0) {
-            static u32 logged{};
-            if (logged++ < 8) {
-                LOG_WARNING(Render_Vulkan,
-                            "Compute image copy fallback: source buffer 0 at {:#x}, {} bytes "
-                            "has no uniquely readable cached image (dirty/unmodified or ambiguous); "
-                            "shader={:#x} dispatch={}x{}x{} local={}x{}x{} dst={:#x} "
-                            "src_format={}/{} dst_format={}/{}",
-                            buf0.base_address, buf0.GetSize(), info.pgm_hash,
-                            cs_pgm.dim_x, cs_pgm.dim_y, cs_pgm.dim_z,
-                            cs_pgm.num_thread_x.full, cs_pgm.num_thread_y.full, cs_pgm.num_thread_z.full,
-                            buf1.base_address, static_cast<u32>(buf0.GetDataFmt()),
-                            static_cast<u32>(buf0.GetNumberFmt()), static_cast<u32>(buf1.GetDataFmt()),
-                            static_cast<u32>(buf1.GetNumberFmt()));
-            }
+    const auto& source = desc0.is_written ? buf1 : buf0;
+    const auto& destination = desc0.is_written ? buf0 : buf1;
+    const bool driveclub_raw_copy = GraphicsCompat::AndroidBuild && info.pgm_hash == 0x66315c56;
+    bool source_registered = false;
+    const auto source_id = texture_cache.FindImageFromRange(
+        source.base_address, source.GetSize(), true, &source_registered,
+        desc0.is_written ? "compute copy source (buffer 1)" : "compute copy source (buffer 0)");
+    if (!source_id) {
+        const u64 misses = GraphicsForensics::Note(GraphicsForensics::Event::ComputeCopySrcFallback);
+        if (source_registered && GraphicsForensics::Enabled() && (misses <= 12 || misses % 4096 == 0)) {
+            LOG_WARNING(Render_Vulkan,
+                        "GPU_FORENSICS compute copy source unavailable shader={:#x} src={:#x} "
+                        "dst={:#x} bytes={} (guest compute)",
+                        info.pgm_hash, source.base_address, destination.base_address, source.GetSize());
         }
         return false;
     }
-    const auto image1_id = texture_cache.FindImageFromRange(
-        buf1.base_address, buf1.GetSize(), !desc1.is_written, &registered1,
-        desc1.is_written ? "compute copy destination (buffer 1)" : "compute copy source (buffer 1)");
-    if (!image1_id) {
-        GraphicsForensics::Note(desc1.is_written
-            ? GraphicsForensics::Event::ComputeCopyDstFallback
-            : GraphicsForensics::Event::ComputeCopySrcFallback);
-        if (!desc1.is_written && registered1) {
-            static u32 logged{};
-            if (logged++ < 8) {
-                LOG_WARNING(Render_Vulkan,
-                            "Compute image copy fallback: source buffer 1 at {:#x}, {} bytes "
-                            "has no uniquely readable cached image (dirty/unmodified or ambiguous); "
-                            "shader={:#x} dispatch={}x{}x{} local={}x{}x{} dst={:#x} "
-                            "src_format={}/{} dst_format={}/{}",
-                            buf1.base_address, buf1.GetSize(), info.pgm_hash,
-                            cs_pgm.dim_x, cs_pgm.dim_y, cs_pgm.dim_z,
-                            cs_pgm.num_thread_x.full, cs_pgm.num_thread_y.full, cs_pgm.num_thread_z.full,
-                            buf0.base_address, static_cast<u32>(buf1.GetDataFmt()),
-                            static_cast<u32>(buf1.GetNumberFmt()), static_cast<u32>(buf0.GetDataFmt()),
-                            static_cast<u32>(buf0.GetNumberFmt()));
-            }
+    bool destination_registered = false;
+    const auto destination_id = texture_cache.FindImageFromRange(
+        destination.base_address, destination.GetSize(), false, &destination_registered,
+        desc0.is_written ? "compute copy destination (buffer 0)" : "compute copy destination (buffer 1)");
+
+    auto& src_image = texture_cache.GetImage(source_id);
+    auto* dst_image = destination_id ? &texture_cache.GetImage(destination_id) : nullptr;
+    const auto src_format = src_image.info.pixel_format;
+    const bool depth32 = driveclub_raw_copy &&
+                         (src_format == vk::Format::eD32Sfloat || src_format == vk::Format::eD32SfloatS8Uint);
+    const bool depth32_buffer_only = depth32 && !dst_image && destination_registered;
+    if (!dst_image && !depth32_buffer_only) {
+        const u64 misses = GraphicsForensics::Note(GraphicsForensics::Event::ComputeCopyDstFallback);
+        if (destination_registered && GraphicsForensics::Enabled() && misses <= 16) {
+            LOG_WARNING(Render_Vulkan,
+                        "GPU_FORENSICS compute copy destination unavailable shader={:#x} src={:#x} {} "
+                        "dst={:#x} bytes={} (guest compute)",
+                        info.pgm_hash, source.base_address, vk::to_string(src_format),
+                        destination.base_address, source.GetSize());
         }
         return false;
     }
 
-    // Image copy must be valid
-    VideoCore::Image& image0 = texture_cache.GetImage(image0_id);
-    VideoCore::Image& image1 = texture_cache.GetImage(image1_id);
-    if (image0.info.guest_size != image1.info.guest_size ||
-        image0.info.pitch != image1.info.pitch || image0.info.guest_size != buf0.GetSize() ||
-        image0.info.num_bits != image1.info.num_bits) {
-        const u64 miss = GraphicsForensics::Note(
-            GraphicsForensics::Event::ComputeCopyShapeMismatch);
+    if (dst_image && (src_image.info.guest_size != dst_image->info.guest_size ||
+                      src_image.info.pitch != dst_image->info.pitch ||
+                      src_image.info.guest_size != source.GetSize() ||
+                      src_image.info.num_bits != dst_image->info.num_bits)) {
+        const u64 miss = GraphicsForensics::Note(GraphicsForensics::Event::ComputeCopyShapeMismatch);
         if (miss <= 12) {
             LOG_WARNING(Render_Vulkan,
-                        "GPU_FORENSICS compute copy shape mismatch shader={:#x} "
-                        "buffer_bytes={} src={:#x} image_bytes={} pitch={} bits={} "
-                        "dst={:#x} image_bytes={} pitch={} bits={} "
-                        "(guest compute fallback; sample {}/12)",
-                        info.pgm_hash, buf0.GetSize(), buf0.base_address,
-                        image0.info.guest_size, image0.info.pitch, image0.info.num_bits,
-                        buf1.base_address, image1.info.guest_size, image1.info.pitch,
-                        image1.info.num_bits, miss);
+                        "GPU_FORENSICS compute copy shape mismatch shader={:#x} bytes={} "
+                        "src={:#x} pitch={} bits={} dst={:#x} pitch={} bits={} (guest compute)",
+                        info.pgm_hash, source.GetSize(), source.base_address, src_image.info.pitch,
+                        src_image.info.num_bits, destination.base_address, dst_image->info.pitch,
+                        dst_image->info.num_bits);
         }
         return false;
     }
 
-    // Perform image copy
-    VideoCore::Image& src_image = desc0.is_written ? image1 : image0;
-    VideoCore::Image& dst_image = desc0.is_written ? image0 : image1;
     // Render-pass setup normally resolves HTILE fast clears. A compute copy can be
     // the first reader when an empty depth pass has no draws, so materialize the
     // clear before copying the source's old pixels (including depth-to-color copies).
@@ -2894,79 +2869,75 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {
             texture_cache.TouchMeta(htile_address, slice, false);
         }
     }
-    // When the two forms cannot be copied between, let the game's own compute copy run.
-    const bool depth16_copy = GraphicsCompat::AndroidBuild && info.pgm_hash == 0x66315c56 &&
-                              src_image.info.pixel_format == vk::Format::eD16Unorm &&
-                              dst_image.info.pixel_format == vk::Format::eR16Unorm;
-    const bool optimized =
-        depth16_copy
-            ? CopyD16ToR16(src_image, dst_image, desc0.is_written ? buf1 : buf0,
-                           desc0.is_written ? buf0 : buf1)
-            : runtime.CopyColorAndDepth(&src_image, &dst_image);
+    const bool cached_color_copy = driveclub_raw_copy && dst_image &&
+        ((src_format == vk::Format::eD16Unorm &&
+          dst_image->info.pixel_format == vk::Format::eR16Unorm) ||
+         (depth32 && dst_image->info.pixel_format == vk::Format::eR32Sfloat));
+    // An image-only copy leaves the guest arena and the other cached shapes at
+    // the same destination address stale. This shader writes the whole range.
+    const bool optimized = cached_color_copy || depth32_buffer_only
+        ? CopyDepthToColorBuffer(src_image, dst_image, source, destination)
+        : runtime.CopyColorAndDepth(&src_image, dst_image);
     GraphicsForensics::Note(optimized ? GraphicsForensics::Event::ComputeCopyNative
                                      : GraphicsForensics::Event::ComputeCopyUnsupported);
     if (!optimized) {
         static std::atomic<u32> samples{};
         if (samples.fetch_add(1, std::memory_order_relaxed) < 8) {
             LOG_WARNING(Render_Vulkan,
-                "GPU_FORENSICS compute copy unsupported shader={:#x} src={:#x} {} {}x{} "
-                "mips={} layers={} samples={} depth={} dst={:#x} {} {}x{} "
-                "mips={} layers={} samples={} depth={} "
-                "(guest compute shader will run)",
-                info.pgm_hash, src_image.info.guest_address,
-                vk::to_string(src_image.info.pixel_format),
-                src_image.info.size.width, src_image.info.size.height,
-                src_image.info.resources.levels, src_image.info.resources.layers,
-                src_image.info.num_samples, static_cast<bool>(src_image.info.props.is_depth),
-                dst_image.info.guest_address, vk::to_string(dst_image.info.pixel_format),
-                dst_image.info.size.width, dst_image.info.size.height,
-                dst_image.info.resources.levels, dst_image.info.resources.layers,
-                dst_image.info.num_samples, static_cast<bool>(dst_image.info.props.is_depth));
+                        "GPU_FORENSICS compute copy unsupported shader={:#x} src={:#x} {} "
+                        "dst={:#x} bytes={} (guest compute)",
+                        info.pgm_hash, source.base_address, vk::to_string(src_format),
+                        destination.base_address, source.GetSize());
         }
     }
     return optimized;
 }
 
-bool Rasterizer::CopyD16ToR16(VideoCore::Image& src, VideoCore::Image& dst,
-                            const AmdGpu::Buffer& src_sharp, const AmdGpu::Buffer& dst_sharp) {
+bool Rasterizer::CopyDepthToColorBuffer(VideoCore::Image& src, VideoCore::Image* dst,
+                                        const AmdGpu::Buffer& src_sharp,
+                                        const AmdGpu::Buffer& dst_sharp) {
+    using GraphicsForensics::Event;
     const auto& src_info = src.info;
-    const auto& dst_info = dst.info;
-    const u32 bytes = src_info.guest_size;
+    const bool depth32 = src_info.pixel_format != vk::Format::eD16Unorm;
+    const u32 texel_bytes = depth32 ? sizeof(u32) : sizeof(u16);
+    const u32 bytes = src_sharp.GetSize();
+    const VAddr dst_address = dst_sharp.base_address;
     const auto raw_dwords = [](const AmdGpu::Buffer& sharp) {
         const u32 stride = sharp.GetStride();
         return sharp.Valid() && sharp.GetDataFmt() == AmdGpu::DataFormat::Format32 &&
                sharp.GetNumberFmt() == AmdGpu::NumberFormat::Uint && (stride == 0 || stride == 4) &&
                !sharp.swizzle_enable && !sharp.add_tid_enable && sharp.base_address % 4 == 0;
     };
-    const auto valid_image = [&](const VideoCore::Image& image, vk::Format format) {
+    const auto valid_image = [&](const VideoCore::Image& image) {
         const auto& info = image.info;
         const auto& mip = info.mips_layout[0];
-        return image.backing && image.backing->image.image_ci.format == format &&
-               info.num_samples == 1 && info.num_bits == 16 &&
+        return image.backing && image.backing->image.image_ci.format == info.pixel_format &&
+               info.num_samples == 1 && info.num_bits == texel_bytes * 8 &&
                info.type == AmdGpu::ImageType::Color2D && info.size.depth == 1 &&
                info.resources.levels == 1 && info.resources.layers == 1 &&
                info.size.width > 0 && info.size.height > 0 &&
                mip.offset == 0 && mip.pitch >= info.size.width && mip.height >= info.size.height &&
-               mip.size == bytes && u64(mip.pitch) * mip.height == bytes / sizeof(u16);
+               info.guest_size == bytes && mip.size == bytes &&
+               u64(mip.pitch) * mip.height == bytes / texel_bytes;
     };
-    const bool raw = raw_dwords(src_sharp) && raw_dwords(dst_sharp);
-    const bool geometry = src_info.size == dst_info.size && src_info.props.is_depth &&
-                          !dst_info.props.is_depth && !src_info.props.has_stencil &&
-                          valid_image(src, vk::Format::eD16Unorm) &&
-                          valid_image(dst, vk::Format::eR16Unorm);
-    const bool disjoint = !src.Overlaps(dst_info.guest_address, bytes);
+    const bool raw = raw_dwords(src_sharp) && raw_dwords(dst_sharp) && bytes <= (128u << 20);
+    const bool geometry = src_info.props.is_depth && (depth32 || !src_info.props.has_stencil) &&
+                          valid_image(src) &&
+                          (!dst || (src_info.size == dst->info.size && !dst->info.props.is_depth &&
+                                    valid_image(*dst)));
+    const bool disjoint = !src.Overlaps(dst_address, bytes);
     const bool mapped = memory->ClampRangeSize(src_info.guest_address, bytes) == bytes &&
-                        memory->ClampRangeSize(dst_info.guest_address, bytes) == bytes;
+                        memory->ClampRangeSize(dst_address, bytes) == bytes;
     if (!raw || !geometry || !disjoint || !mapped) {
-        const u64 rejected = GraphicsForensics::Note(GraphicsForensics::Event::Depth16CopyRejected);
-        if (GraphicsForensics::Enabled() && (rejected <= 6 || rejected % 1024 == 0)) {
+        const u64 rejected = GraphicsForensics::Note(depth32 ? Event::Depth32CopyRejected
+                                                             : Event::Depth16CopyRejected);
+        if (GraphicsForensics::Enabled() && (rejected <= 12 || rejected % 1024 == 0)) {
             LOG_WARNING(Render_Vulkan,
-                        "GPU_FORENSICS depth16 fallback src={:#x} dst={:#x} bytes={} raw={} "
-                        "geometry={} disjoint={} mapped={} src_sharp={}/{}/{} dst_sharp={}/{}/{}",
-                        src_info.guest_address, dst_info.guest_address, bytes, raw, geometry,
-                        disjoint, mapped, u32(src_sharp.GetDataFmt()), u32(src_sharp.GetNumberFmt()),
-                        src_sharp.GetStride(), u32(dst_sharp.GetDataFmt()),
-                        u32(dst_sharp.GetNumberFmt()), dst_sharp.GetStride());
+                        "GPU_FORENSICS depth-copy fallback bits={} src={:#x} {} dst={:#x} bytes={} "
+                        "raw={} geometry={} disjoint={} mapped={} dst_cached={} src_stride={} dst_stride={}",
+                        texel_bytes * 8, src_info.guest_address, vk::to_string(src_info.pixel_format),
+                        dst_address, bytes, raw, geometry, disjoint, mapped, dst != nullptr,
+                        src_sharp.GetStride(), dst_sharp.GetStride());
         }
         return false;
     }
@@ -2988,62 +2959,68 @@ bool Rasterizer::CopyD16ToR16(VideoCore::Image& src, VideoCore::Image& dst,
     tiling.TileImage(src, std::span{&download, 1}, source, source_offset,
                      padded ? &src_info : nullptr);
     const auto [destination, destination_offset] =
-        buffer_cache.ObtainBuffer(dst_info.guest_address, bytes, true);
+        buffer_cache.ObtainBuffer(dst_address, bytes, true);
     const vk::BufferCopy copy{source_offset, destination_offset, bytes};
     runtime.CopyBuffer(source, destination, std::span{&copy, 1});
     buffer_cache.NoteBindingsRecorded();
-    texture_cache.InvalidateMemoryFromGPU(dst_info.guest_address, bytes);
-    const auto [linear, linear_offset] = tiling.DetileImage(destination, destination_offset, dst_info);
-    const auto& dst_mip = dst_info.mips_layout[0];
-    const vk::BufferImageCopy upload{
-        .bufferOffset = linear_offset,
-        .bufferRowLength = dst_mip.pitch,
-        .bufferImageHeight = dst_mip.height,
-        .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-        .imageExtent = {dst_info.size.width, dst_info.size.height, 1},
-    };
-    runtime.UploadImage(&dst, linear, std::span{&upload, 1});
-    dst.flags |= VideoCore::ImageFlagBits::GpuModified;
-    GraphicsForensics::Note(GraphicsForensics::Event::Depth16Copy);
-    CaptureD16Copy(src, dst, source, source_offset, destination, destination_offset);
+    texture_cache.InvalidateMemoryFromGPU(dst_address, bytes);
+    if (dst) {
+        const auto& dst_info = dst->info;
+        const auto [linear, linear_offset] = tiling.DetileImage(destination, destination_offset, dst_info);
+        const auto& dst_mip = dst_info.mips_layout[0];
+        const vk::BufferImageCopy upload{
+            .bufferOffset = linear_offset,
+            .bufferRowLength = dst_mip.pitch,
+            .bufferImageHeight = dst_mip.height,
+            .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+            .imageExtent = {dst_info.size.width, dst_info.size.height, 1},
+        };
+        runtime.UploadImage(dst, linear, std::span{&upload, 1});
+        dst->flags |= VideoCore::ImageFlagBits::GpuModified;
+    } else {
+        // The first binding of the new shape uploads from the GPU-written arena.
+        GraphicsForensics::Note(Event::Depth32BufferOnly);
+    }
+    GraphicsForensics::Note(depth32 ? Event::Depth32Copy : Event::Depth16Copy);
+    CaptureDepthCopy(src, dst, dst_address, source, source_offset, destination, destination_offset);
     return true;
 }
 
-void Rasterizer::CaptureD16Copy(VideoCore::Image& src, VideoCore::Image& dst,
-                                const VideoCore::Buffer* src_buffer, u64 src_offset,
-                                const VideoCore::Buffer* dst_buffer, u64 dst_offset) {
+void Rasterizer::CaptureDepthCopy(VideoCore::Image& src, VideoCore::Image* dst, VAddr dst_address,
+                                  const VideoCore::Buffer* src_buffer, u64 src_offset,
+                                  const VideoCore::Buffer* dst_buffer, u64 dst_offset) {
+    using GraphicsForensics::Event;
     if (!GraphicsForensics::Enabled()) {
         return;
     }
     const auto& src_info = src.info;
-    const auto& dst_info = dst.info;
     const u32 width = src_info.size.width, height = src_info.size.height;
+    const u32 bits = src_info.num_bits, texel_bytes = bits / 8;
+    const bool depth32 = bits == 32;
     u64 observation{};
-    if (!depth16_capture_budget.Observe({0x66315c56, 0, width, height}, observation)) {
+    if (!depth_copy_capture_budget.Observe({0x66315c56, bits, width, height}, observation)) {
         return;
     }
+    const auto& dst_info = dst ? dst->info : src_info;
     const auto& src_mip = src_info.mips_layout[0];
     const auto& dst_mip = dst_info.mips_layout[0];
-    const bool same_layout = src_info.props.is_tiled == dst_info.props.is_tiled &&
+    const bool same_layout = dst && src_info.props.is_tiled == dst_info.props.is_tiled &&
                              src_info.tile_mode == dst_info.tile_mode &&
                              src_info.array_mode == dst_info.array_mode &&
                              src_info.bank_swizzle == dst_info.bank_swizzle &&
                              src_info.alt_tile == dst_info.alt_tile &&
                              src_info.micro_tiled_mips == dst_info.micro_tiled_mips &&
                              src_mip.pitch == dst_mip.pitch && src_mip.height == dst_mip.height;
-    // Compare three distributed texture rows and three raw guest ranges.
-    // The raw comparison is valid even when a different tiled view changes
-    // which texels a given byte sequence maps to.
     constexpr u64 row_bytes = 64;
     constexpr std::size_t rows = 3;
     constexpr u64 sample_bytes = row_bytes * rows;
     constexpr u64 total_bytes = sample_bytes * 4;
-    const u32 sample_width = std::min(width, u32(row_bytes / sizeof(u16)));
+    const u32 sample_width = dst ? std::min(width, u32(row_bytes / texel_bytes)) : 0;
     const u64 raw_bytes = std::min<u64>(row_bytes, src_info.guest_size);
     auto staging = std::unique_ptr<VideoCore::Buffer>(new (std::nothrow) VideoCore::Buffer(
-        instance, 0, total_bytes, VideoCore::MemoryType::HostCached, "DriveClub depth16 diagnostic"));
+        instance, 0, total_bytes, VideoCore::MemoryType::HostCached, "DriveClub depth copy diagnostic"));
     if (!staging || !staging->Handle() || staging->mapped_data.size() < total_bytes) {
-        LOG_WARNING(Render_Vulkan, "GPU_FORENSICS depth16 sample skipped: staging unavailable");
+        LOG_WARNING(Render_Vulkan, "GPU_FORENSICS depth-copy sample skipped: staging unavailable");
         return;
     }
     std::array<vk::BufferImageCopy, rows> regions{};
@@ -3062,35 +3039,49 @@ void Rasterizer::CaptureD16Copy(VideoCore::Image& src, VideoCore::Image& dst,
         destination_ranges[i] = vk::BufferCopy{dst_offset + raw_offset, 3 * sample_bytes + i * row_bytes,
                                                raw_bytes};
     }
-    runtime.DownloadImage(&src, staging.get(), regions);
-    for (auto& region : regions) {
-        region.bufferOffset += sample_bytes;
-        region.imageSubresource.aspectMask = vk::ImageAspectFlagBits::eColor;
+    if (dst) {
+        runtime.DownloadImage(&src, staging.get(), regions);
+        for (auto& region : regions) {
+            region.bufferOffset += sample_bytes;
+            region.imageSubresource.aspectMask = vk::ImageAspectFlagBits::eColor;
+        }
+        runtime.DownloadImage(dst, staging.get(), regions);
     }
-    runtime.DownloadImage(&dst, staging.get(), regions);
     runtime.CopyBuffer(src_buffer, staging.get(), source_ranges);
     runtime.CopyBuffer(dst_buffer, staging.get(), destination_ranges);
     scheduler.RequestHostReadBarrier();
-    const u64 sample = GraphicsForensics::Note(GraphicsForensics::Event::Depth16SampleQueued);
-    const VAddr src_address = src_info.guest_address, dst_address = dst_info.guest_address;
-    const u64 src_uid = src.image_uid, dst_uid = dst.image_uid;
+    const u64 sample = GraphicsForensics::Note(depth32 ? Event::Depth32SampleQueued
+                                                       : Event::Depth16SampleQueued);
+    const u64 dst_uid = dst ? dst->image_uid : 0;
+    const u64 tick = scheduler.CurrentTick();
+    if (depth32) {
+        // A new capture at the same guest address supersedes an unread one.
+        auto slot = std::ranges::find(depth_copy_destinations, dst_address, &DepthCopyDestination::address);
+        if (slot == depth_copy_destinations.end()) {
+            slot = std::ranges::min_element(depth_copy_destinations, {}, &DepthCopyDestination::sample);
+        }
+        *slot = {dst_address, sample, dst_uid, tick, src_info.guest_size};
+    }
     LOG_WARNING(Render_Vulkan,
-                "GPU_FORENSICS depth16 queued sample={} observation={} src={:#x}/{} dst={:#x}/{} {}x{} "
-                "bytes={} pitch_height={}x{}->{}x{} tile={}->{} bank={}->{} compatible_layout={}",
-                sample, observation, src_address, src_uid, dst_address, dst_uid, width, height,
-                src_info.guest_size, src_mip.pitch, src_mip.height, dst_mip.pitch, dst_mip.height,
-                u32(src_info.tile_mode), u32(dst_info.tile_mode), u32(src_info.bank_swizzle),
-                u32(dst_info.bank_swizzle), same_layout);
+                "GPU_FORENSICS depth-copy queued bits={} sample={} observation={} tick={} "
+                "src={:#x}/{} dst={:#x}/{} {}x{} bytes={} src_pitch={}x{} dst_cached={} compatible_layout={}",
+                bits, sample, observation, tick, src_info.guest_address, src.image_uid, dst_address,
+                dst_uid, width, height, src_info.guest_size, src_mip.pitch, src_mip.height,
+                dst != nullptr, same_layout);
     scheduler.DeferPriorityOperation(LightingDiagnostics::OwnReadback(
         std::move(staging), total_bytes,
-        [sample, sample_width, raw_bytes, same_layout](std::span<const u8> data) {
-            u32 texel_mismatches = 0, raw_mismatches = 0;
+        [sample, bits, texel_bytes, sample_width, raw_bytes, same_layout, depth32](std::span<const u8> data) {
+            u32 texel_mismatches = 0, raw_mismatches = 0, nonzero_depth = 0;
             for (std::size_t row = 0; row < rows; ++row) {
                 const auto* depth_row = data.data() + row * row_bytes;
                 const auto* color_row = depth_row + sample_bytes;
                 for (u32 x = 0; x < sample_width; ++x) {
-                    texel_mismatches += std::memcmp(depth_row + x * sizeof(u16),
-                                                    color_row + x * sizeof(u16), sizeof(u16)) != 0;
+                    const auto pixel_offset = x * texel_bytes;
+                    u32 depth_word{};
+                    std::memcpy(&depth_word, depth_row + pixel_offset, texel_bytes);
+                    nonzero_depth += depth_word != 0;
+                    texel_mismatches += std::memcmp(depth_row + pixel_offset, color_row + pixel_offset,
+                                                    texel_bytes) != 0;
                 }
                 const auto* raw_src = depth_row + 2 * sample_bytes;
                 const auto* raw_dst = raw_src + sample_bytes;
@@ -3098,16 +3089,37 @@ void Rasterizer::CaptureD16Copy(VideoCore::Image& src, VideoCore::Image& dst,
                     raw_mismatches += raw_src[byte] != raw_dst[byte];
                 }
             }
-            GraphicsForensics::Note(GraphicsForensics::Event::Depth16SampleChecked);
+            GraphicsForensics::Note(depth32 ? Event::Depth32SampleChecked : Event::Depth16SampleChecked);
             if (raw_mismatches || (same_layout && texel_mismatches)) {
-                GraphicsForensics::Note(GraphicsForensics::Event::Depth16SampleMismatch);
+                GraphicsForensics::Note(depth32 ? Event::Depth32SampleMismatch : Event::Depth16SampleMismatch);
             }
             LOG_WARNING(Render_Vulkan,
-                        "GPU_FORENSICS depth16 completed sample={} raw_mismatches={}/{} "
-                        "texel_differences={}/{} compatible_layout={}",
-                        sample, raw_mismatches, rows * raw_bytes, texel_mismatches,
-                        rows * sample_width, same_layout);
+                        "GPU_FORENSICS depth-copy completed bits={} sample={} raw_mismatches={}/{} "
+                        "texel_differences={}/{} nonzero_depth={} compatible_layout={}",
+                        bits, sample, raw_mismatches, rows * raw_bytes, texel_mismatches,
+                        rows * sample_width, nonzero_depth, same_layout);
         }));
+}
+
+void Rasterizer::NoteDepthCopyTexture(const VideoCore::Image& image, u64 shader, bool proxy) {
+    if (!GraphicsCompat::AndroidBuild || image.info.pixel_format != vk::Format::eR32Sfloat ||
+        !GraphicsForensics::Enabled()) {
+        return;
+    }
+    const auto slot = std::ranges::find(depth_copy_destinations, image.info.guest_address,
+                                        &DepthCopyDestination::address);
+    if (slot == depth_copy_destinations.end() || !slot->sample) {
+        return;
+    }
+    const auto captured = std::exchange(*slot, {});
+    GraphicsForensics::Note(GraphicsForensics::Event::Depth32TextureBound);
+    LOG_WARNING(Render_Vulkan,
+                "GPU_FORENSICS depth-copy texture-bound sample={} copy_tick={} bind_tick={} "
+                "shader={:#x} dst={:#x} expected_uid={} bound_uid={} expected_bytes={} "
+                "bound_bytes={} {}x{} proxy={}",
+                captured.sample, captured.tick, scheduler.CurrentTick(), shader, captured.address,
+                captured.uid, image.image_uid, captured.bytes, image.info.guest_size,
+                image.info.size.width, image.info.size.height, proxy);
 }
 
 bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
@@ -3250,16 +3262,18 @@ void Rasterizer::CaptureLightingList() {
     const vk::BufferCopy copy{.srcOffset = binding.offset, .dstOffset = 0, .size = bytes};
     runtime.CopyBuffer(source, staging.get(), std::span{&copy, 1});
     scheduler.RequestHostReadBarrier();
+    const u64 tick = scheduler.CurrentTick();
     scheduler.DeferPriorityOperation(LightingDiagnostics::OwnReadback(
-        std::move(staging), bytes, [binding, bytes](std::span<const u8> data) {
+        std::move(staging), bytes, [binding, bytes, tick](std::span<const u8> data) {
             const u64 expected_tiles = binding.required / LightingDiagnostics::TileBytes;
             const auto summary = LightingDiagnostics::Summarize(data, expected_tiles);
             const auto hash = XXH3_64bits(data.data(), data.size());
-            std::printf("GPU: lighting GPU sample writer_binding=%llu dimension=%ux%u "
+            std::printf("GPU: lighting GPU sample writer_binding=%llu tick=%llu dimension=%ux%u "
                         "binding=%s handle=%#llx guest=%#llx bytes=%llu/%llu scope=%s "
                         "tiles=%u/%llu hash=%016llx nonempty=%u count_max=%u over_24=%u "
                         "first_counts=%u,%u,%u,%u (completed GPU copy; counts are observations)\n",
-                        static_cast<unsigned long long>(binding.serial), binding.width, binding.height,
+                        static_cast<unsigned long long>(binding.serial),
+                        static_cast<unsigned long long>(tick), binding.width, binding.height,
                         binding.host ? "host" : "guest", static_cast<unsigned long long>(binding.handle),
                         static_cast<unsigned long long>(binding.guest),
                         static_cast<unsigned long long>(bytes),
@@ -4025,7 +4039,6 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             auto& image_view = texture_cache.FindTexture(
                 image_id, desc, memo_entry ? &memo_entry->view_memo : nullptr, !on_helper);
             const auto binding = image.binding;
-
             // Upscaling: the draw scaling the game's picture into the display buffer gets it
             // upscaled by FSR or DLSS (DriveAA::OnComposite) and samples that instead, below.
             if (drive_redirect && composite_pending && binding_proxy_ok[binding_index] && !is_storage &&
@@ -4050,6 +4063,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 vk::ImageView redirected;
                 vk::ImageLayout redirected_layout;
                 drive_aa->Redirect(image_view.info.mapping, redirected, redirected_layout);
+                NoteDepthCopyTexture(image, stage.pgm_hash, true);
                 image.usage.texture = 1u;
                 image_infos.emplace_back(VK_NULL_HANDLE, redirected, redirected_layout);
                 set_ok = false;
@@ -4061,6 +4075,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 !binding.is_target &&
                 !(upscaler->Enabled() && upscaler->RedirectsSampled(image_id))) {
                 if (const auto proxy = scene_targets->SampleProxy(image, desc.view_info)) {
+                    NoteDepthCopyTexture(image, stage.pgm_hash, true);
                     image.usage.texture = 1u;
                     image_infos.emplace_back(VK_NULL_HANDLE, proxy->view, proxy->layout);
                     if (set_ok && binding_index < resolved.size()) {
@@ -4140,6 +4155,9 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             if (upscaler->Enabled()) {
                 // bbport: the display pass reads the upscaled frame (scaled presets).
                 upscaler->RedirectSampled(image_id, image_view.info, view, layout);
+            }
+            if (!is_storage) {
+                NoteDepthCopyTexture(image, stage.pgm_hash, view != *image_view.image_view);
             }
             image_infos.emplace_back(VK_NULL_HANDLE, view, layout);
             if (set_ok && binding_index < resolved.size()) {
@@ -4320,6 +4338,7 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
         image.binding.is_bound = 1u;
         bound_images.emplace_back(entry.id);
         image.usage.texture = 1u;
+        NoteDepthCopyTexture(image, stage.pgm_hash, entry.proxy);
         if (entry.proxy) {
             image_infos.emplace_back(VK_NULL_HANDLE, entry.view,
                                      scene_targets->PrepareSample(image, entry.range.base.level));

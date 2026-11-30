@@ -42,7 +42,7 @@ using u32 = std::uint32_t;
 using u64 = std::uint64_t;
 using VAddr = std::uint64_t;
 #define LOG_WARNING(...) ((void)0)
-namespace vk { enum class Format { eUndefined, eD16Unorm, eR16Unorm }; }
+namespace vk { enum class Format { eUndefined, eD16Unorm, eR16Unorm, eD32Sfloat, eD32SfloatS8Uint, eR32Sfloat }; }
 namespace AmdGpu {
 struct Buffer {
     VAddr base_address = 0;
@@ -82,11 +82,17 @@ struct Pipeline {
 struct TextureCache {
     std::array<VideoCore::Image, 3> images{};
     std::vector<std::pair<u32, bool>> lookups;
+    bool destination_present = true;
+    bool destination_other_size = false;
     u32 FindImageFromRange(VAddr address, u32, bool require_valid = true,
                           bool* registered = nullptr, const char* = nullptr) {
         u32 id = address == 0x10000 ? 1u : address == 0x20000 ? 2u : 0u;
         if (registered) *registered = id != 0;
         lookups.emplace_back(id, require_valid);
+        if (id == 2 && (!destination_present || destination_other_size)) {
+            if (registered) *registered = destination_other_size;
+            return 0;
+        }
         return id && (!require_valid || images[id].SafeToDownload()) ? id : 0u;
     }
     VideoCore::Image& GetImage(u32 id) { return images.at(id); }
@@ -105,12 +111,14 @@ struct Runtime {
 struct Rasterizer {
     TextureCache texture_cache;
     Runtime runtime;
-    unsigned depth16_copies = 0;
-    bool CopyD16ToR16(VideoCore::Image& src, VideoCore::Image& dst,
-                      const AmdGpu::Buffer& src_sharp, const AmdGpu::Buffer& dst_sharp) {
+    unsigned depth_buffer_copies = 0;
+    int destination_arena = 0;
+    bool CopyDepthToColorBuffer(VideoCore::Image& src, VideoCore::Image* dst,
+                                const AmdGpu::Buffer& src_sharp, const AmdGpu::Buffer& dst_sharp) {
         assert(src_sharp.base_address == 0x10000 && dst_sharp.base_address == 0x20000);
-        ++depth16_copies;
-        dst.pixels = src.pixels;
+        ++depth_buffer_copies;
+        destination_arena = src.pixels;
+        if (dst) dst->pixels = src.pixels;
         return true;
     }
     struct Cs {
@@ -205,8 +213,42 @@ int main() {
         pipeline.info.pgm_hash = 0x66315c56;
         pipeline.info.buffers = destination_first ? std::vector{write, read} : std::vector{read, write};
         assert(rasterizer.IsComputeImageCopy(&pipeline) && destination.pixels == 123);
-        assert(rasterizer.depth16_copies == 1 && rasterizer.runtime.copies == 0);
+        assert(rasterizer.depth_buffer_copies == 1 && rasterizer.runtime.copies == 0);
         ++cases;
+    }
+    for (const auto source_format : {vk::Format::eD32Sfloat, vk::Format::eD32SfloatS8Uint}) {
+        for (const bool destination_first : {false, true}) {
+            for (const bool title_shader : {false, true}) {
+                for (const int destination_state : {0, 1, 2}) {
+                    Rasterizer rasterizer;
+                    auto& source = rasterizer.texture_cache.images[1];
+                    auto& destination = rasterizer.texture_cache.images[2];
+                    source.gpu_modified = true;
+                    source.pixels = 789;
+                    source.info.pixel_format = source_format;
+                    destination.info.pixel_format = vk::Format::eR32Sfloat;
+                    rasterizer.texture_cache.destination_present = destination_state == 0;
+                    rasterizer.texture_cache.destination_other_size = destination_state == 1;
+                    Descriptor read, write;
+                    read.buffer.base_address = 0x10000;
+                    write.buffer.base_address = 0x20000;
+                    write.is_written = true;
+                    Pipeline pipeline;
+                    pipeline.info.pgm_hash = title_shader ? 0x66315c56 : 0x1234;
+                    pipeline.info.buffers =
+                        destination_first ? std::vector{write, read} : std::vector{read, write};
+
+                    const bool copy_arena = title_shader && destination_state != 2;
+                    const bool copy_image = !title_shader && destination_state == 0;
+                    assert(rasterizer.IsComputeImageCopy(&pipeline) == (copy_arena || copy_image));
+                    assert(rasterizer.depth_buffer_copies == unsigned(copy_arena));
+                    assert(rasterizer.runtime.copies == unsigned(copy_image));
+                    assert(rasterizer.destination_arena == (copy_arena ? 789 : 0));
+                    assert(destination.pixels == (destination_state == 0 ? 789 : 0));
+                    ++cases;
+                }
+            }
+        }
     }
     std::printf("PASS: image copy validates roles, dispatch shape, byte coverage and diagnostic events (%u cases)\n", cases);
 }

@@ -24,14 +24,15 @@ struct Key {
 
 // Independent keys keep small reflection passes from using the main scene's
 // allowance. Capacity and milestones bound both work and log volume per session.
-template <std::size_t Capacity>
+template <std::size_t Capacity, bool IncludeLaterSamples = false>
 class Budget {
 public:
     bool Observe(const Key& key, std::uint64_t& observation) {
         for (auto& entry : entries) {
             if (entry.used && entry.key == key) {
                 observation = ++entry.observations;
-                return observation == 64;
+                return observation == 64 ||
+                       (IncludeLaterSamples && observation <= 2400 && observation % 600 == 0);
             }
         }
         for (auto& entry : entries) {

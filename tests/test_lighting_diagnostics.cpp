@@ -42,6 +42,12 @@ int main() {
         assert(budget.Observe({1, 1, i + 1, 1}, observation));
     }
     assert(!budget.Observe({9, 9, 9, 9}, observation) && observation == 0);
+    Budget<1, true> race_budget;
+    for (unsigned count = 1; count <= 3001; ++count) {
+        const bool expected = count == 1 || count == 64 ||
+                              (count <= 2400 && count % 600 == 0);
+        assert(race_budget.Observe(scene, observation) == expected && observation == count);
+    }
 
     assert(CaptureBytes(4096, 4097, 1024, 1024) == 0);
     assert(CaptureBytes(4096, 4096, 1024, 1024) == 0);

@@ -439,18 +439,25 @@ private:
         bool host{}, frozen_constants{};
     };
     LightingDiagnostics::Budget<24> lighting_binding_budget;
-    LightingDiagnostics::Budget<12> lighting_capture_budget;
+    LightingDiagnostics::Budget<12, true> lighting_capture_budget;
     std::array<LightingListBinding, 12> lighting_writers{};
     LightingListBinding pending_lighting_capture{};
     u64 lighting_writer_serial{};
     void NoteLightingList(LightingListBinding binding);
     void CaptureLightingList();
-    bool CopyD16ToR16(VideoCore::Image& src, VideoCore::Image& dst,
-                      const AmdGpu::Buffer& src_sharp, const AmdGpu::Buffer& dst_sharp);
-    void CaptureD16Copy(VideoCore::Image& src, VideoCore::Image& dst,
-                        const VideoCore::Buffer* src_buffer, u64 src_offset,
-                        const VideoCore::Buffer* dst_buffer, u64 dst_offset);
-    LightingDiagnostics::Budget<8> depth16_capture_budget;
+    bool CopyDepthToColorBuffer(VideoCore::Image& src, VideoCore::Image* dst,
+                               const AmdGpu::Buffer& src_sharp, const AmdGpu::Buffer& dst_sharp);
+    void CaptureDepthCopy(VideoCore::Image& src, VideoCore::Image* dst, VAddr dst_address,
+                          const VideoCore::Buffer* src_buffer, u64 src_offset,
+                          const VideoCore::Buffer* dst_buffer, u64 dst_offset);
+    void NoteDepthCopyTexture(const VideoCore::Image& image, u64 shader, bool proxy);
+    struct DepthCopyDestination {
+        VAddr address{};
+        u64 sample{}, uid{}, tick{};
+        u32 bytes{};
+    };
+    std::array<DepthCopyDestination, 8> depth_copy_destinations{};
+    LightingDiagnostics::Budget<8, true> depth_copy_capture_budget;
     AmdGpu::Liverpool* liverpool;
     Core::MemoryManager* memory;
     BbGpu::MappedMemoryRanges memory_ranges;

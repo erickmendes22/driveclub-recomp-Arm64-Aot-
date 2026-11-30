@@ -20,7 +20,8 @@ enum class Event : std::size_t {
     AttachmentlessPass, AttachmentlessScaleBlocked, HtileExpanded,
     ComputeCopyShapeMismatch, ShaderSharpRecovered,
     Depth16Copy, Depth16CopyRejected, Depth16SampleQueued, Depth16SampleChecked,
-    Depth16SampleMismatch, Count
+    Depth16SampleMismatch, Depth32Copy, Depth32BufferOnly, Depth32CopyRejected,
+    Depth32SampleQueued, Depth32SampleChecked, Depth32SampleMismatch, Depth32TextureBound, Count
 };
 inline constexpr std::array<const char*, static_cast<std::size_t>(Event::Count)> Names{
     "image_absent","image_unreadable","image_size_mismatch","image_ambiguous",
@@ -31,7 +32,8 @@ inline constexpr std::array<const char*, static_cast<std::size_t>(Event::Count)>
     "attachmentless_pass","attachmentless_scale_blocked","htile_expanded",
     "copy_shape_mismatch","sharp_shift_recovered",
     "depth16_copy","depth16_copy_rejected","depth16_sample_queued","depth16_sample_checked",
-    "depth16_sample_mismatch"
+    "depth16_sample_mismatch","depth32_copy","depth32_buffer_only","depth32_copy_rejected",
+    "depth32_sample_queued","depth32_sample_checked","depth32_sample_mismatch","depth32_texture_bound"
 };
 inline std::array<std::atomic<std::uint64_t>, Names.size()> Counts{};
 inline std::uint64_t Note(Event event) noexcept {
@@ -53,7 +55,7 @@ inline void Snapshot(std::uint64_t frame) {
     const char* memos = std::getenv("BB_TEXTURE_SET_LOCAL");
     const char* cubes = std::getenv("BB_CUBE_LOD_RANGE");
     if (frame == 1) {
-        std::printf("GPU_FORENSICS settings version=3 range_barriers=%d cube_lod=%d "
+        std::printf("GPU_FORENSICS settings version=4 range_barriers=%d cube_lod=%d "
                     "texture_set_local=%d forensic=%d "
                     "driver_unchanged=1 (override with BB_RANGE_BARRIERS, "
                     "BB_CUBE_LOD_RANGE, BB_TEXTURE_SET_LOCAL)\n",
@@ -61,7 +63,7 @@ inline void Snapshot(std::uint64_t frame) {
                     GraphicsCompat::CubeLodMode(cubes),
                     GraphicsCompat::LocalTextureSets(memos), Enabled());
     }
-    std::printf("GPU_FORENSICS snapshot version=3 frame=%llu",
+    std::printf("GPU_FORENSICS snapshot version=4 frame=%llu",
                 static_cast<unsigned long long>(frame));
     for (std::size_t i = 0; i < Counts.size(); ++i) {
         std::printf(" %s=%llu", Names[i],
