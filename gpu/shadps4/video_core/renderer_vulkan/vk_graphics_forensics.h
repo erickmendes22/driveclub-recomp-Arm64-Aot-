@@ -18,7 +18,7 @@ enum class Event : std::size_t {
     ComputeCopyUnsupported, GeneralBarrierKept, GeneralBarrierSkipped,
     TextureMemoHit, TextureMemoMiss, TextureMemoDisabled,
     AttachmentlessPass, AttachmentlessScaleBlocked, HtileExpanded,
-    Count
+    ComputeCopyShapeMismatch, ShaderSharpRecovered, Count
 };
 inline constexpr std::array<const char*, static_cast<std::size_t>(Event::Count)> Names{
     "image_absent","image_unreadable","image_size_mismatch","image_ambiguous",
@@ -26,7 +26,8 @@ inline constexpr std::array<const char*, static_cast<std::size_t>(Event::Count)>
     "copy_src_fallback","copy_dst_fallback","copy_native",
     "copy_unsupported","range_barrier_kept","range_barrier_skipped",
     "texture_memo_hit","texture_memo_miss","texture_memo_disabled",
-    "attachmentless_pass","attachmentless_scale_blocked","htile_expanded"
+    "attachmentless_pass","attachmentless_scale_blocked","htile_expanded",
+    "copy_shape_mismatch","sharp_shift_recovered"
 };
 inline std::array<std::atomic<std::uint64_t>, Names.size()> Counts{};
 inline std::uint64_t Note(Event event) noexcept {

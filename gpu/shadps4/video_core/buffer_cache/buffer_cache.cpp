@@ -1787,18 +1787,19 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
     auto& miss = image_miss_cache[((device_addr >> 6) ^ size * 0x9E3779B1u) % image_miss_cache.size()];
     if (miss.address == device_addr && miss.size == size && miss.generation == generation &&
         !BbToggle::Disabled(BbToggle::TextureBindingMemo)) {
-        GraphicsForensics::Note(GraphicsForensics::Event::TexelMissMemoHit);
+        Vulkan::GraphicsForensics::Note(Vulkan::GraphicsForensics::Event::TexelMissMemoHit);
         return false;
     }
     bool has_registered_image = false;
     const ImageId image_id =
-        texture_cache.FindImageFromRange(device_addr, size, true, &has_registered_image);
+        texture_cache.FindImageFromRange(device_addr, size, true, &has_registered_image,
+                                         "formatted-buffer GPU image readback");
     if (!image_id) {
         // Stencil has its own guest address but lives in the depth VkImage.
         // Its placeholder is deliberately not a downloadable color/depth image.
         if (has_registered_image &&
             texture_cache.ReadStencilMemory(device_addr, size, arena, arena->Offset(device_addr))) {
-            GraphicsForensics::Note(GraphicsForensics::Event::StencilReadback);
+            Vulkan::GraphicsForensics::Note(Vulkan::GraphicsForensics::Event::StencilReadback);
             return true;
         }
         if (!has_registered_image) {
@@ -1847,7 +1848,19 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
     }
     auto& tile_manager = texture_cache.GetTileManager();
     tile_manager.TileImage(image, buffer_copies, arena, arena_offset);
-    GraphicsForensics::Note(GraphicsForensics::Event::ImageReadback);
+    const u64 copies = Vulkan::GraphicsForensics::Note(
+        Vulkan::GraphicsForensics::Event::ImageReadback);
+    if (Vulkan::GraphicsForensics::Enabled() && copies <= 12) {
+        LOG_WARNING(Render_Vulkan,
+                    "GPU_FORENSICS image-to-buffer addr={:#x} requested={} image_bytes={} "
+                    "uid={} format={} dimensions={}x{} mips={} layers={} pitch={} tile={} "
+                    "copy_regions={} total={} (first 12 successful transfers)",
+                    device_addr, size, image.info.guest_size, image.image_uid,
+                    vk::to_string(image.info.pixel_format), image.info.size.width,
+                    image.info.size.height, image.info.resources.levels,
+                    image.info.resources.layers, image.info.pitch,
+                    static_cast<u32>(image.info.tile_mode), buffer_copies.size(), copies);
+    }
     if (size <= STREAM_THRESHOLD) {
         static std::atomic<u32> small_image_read_reports{};
         if (small_image_read_reports.fetch_add(1, std::memory_order_relaxed) < 8) {

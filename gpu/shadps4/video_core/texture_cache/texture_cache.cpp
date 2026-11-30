@@ -1068,9 +1068,9 @@ ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure
         return image_ids[static_cast<size_t>(exact_index)];
     }
     if (!image_ids.empty()) {
-        GraphicsForensics::Note(exact_index == -2
-            ? GraphicsForensics::Event::ImageAmbiguous
-            : GraphicsForensics::Event::ImageWrongSize);
+        Vulkan::GraphicsForensics::Note(exact_index == -2
+            ? Vulkan::GraphicsForensics::Event::ImageAmbiguous
+            : Vulkan::GraphicsForensics::Event::ImageWrongSize);
         // A reused allocation can have several incompatible cached shapes. Do
         // not pick one arbitrarily: retain enough descriptor/state information
         // to distinguish a padded target from a stale alias in the device log.
@@ -1093,7 +1093,7 @@ ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure
                         "Image copy alias misses total={}; further candidate details suppressed", miss);
         }
     } else if (ensure_valid && registered_candidates != 0) {
-        GraphicsForensics::Note(GraphicsForensics::Event::ImageUnreadable);
+        Vulkan::GraphicsForensics::Note(Vulkan::GraphicsForensics::Event::ImageUnreadable);
         // These candidates were filtered out before alias selection. Keep this
         // reason separate from ambiguous shapes, and sample distinct ranges so
         // a repeating early read cannot consume every diagnostic slot.
@@ -1137,7 +1137,7 @@ ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure
                         "repeated candidate details suppressed", miss);
         }
     } else if (registered_candidates == 0) {
-        const u64 misses = GraphicsForensics::Note(GraphicsForensics::Event::ImageAbsent);
+        const u64 misses = Vulkan::GraphicsForensics::Note(Vulkan::GraphicsForensics::Event::ImageAbsent);
         // Distinguish a normal unregistered texel buffer from a stale/ambiguous
         // registered image. Report sparse samples rather than spamming 30k lines.
         if (purpose && (misses <= 8 || misses % 8192 == 0)) {

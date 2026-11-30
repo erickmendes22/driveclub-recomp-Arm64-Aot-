@@ -4,6 +4,8 @@
 #include "common/assert.h"
 #include "shader_recompiler/ir/passes/ir_passes.h"
 #include "shader_recompiler/ir/passes/resource_pass.h"
+#include "video_core/renderer_vulkan/vk_graphics_forensics.h"
+#include <cstdio>
 #include "shader_recompiler/ir/program.h"
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/resource.h"
@@ -334,6 +336,13 @@ void DiscoverBufferSharp(IR::Block& block, IR::Inst& inst, ResourceDiscoveryList
         if (found) {
             vsharp.post_op = SharpFetchPostOp::ClearStrideAndBitshiftDw2WithImm;
             vsharp.post_op_data.dw2_shift = shift;
+            const u64 recovered = Vulkan::GraphicsForensics::Note(
+                Vulkan::GraphicsForensics::Event::ShaderSharpRecovered);
+            if (Vulkan::GraphicsForensics::Enabled() && recovered <= 16) {
+                std::printf("GPU_FORENSICS shader buffer V# cleared-stride shifted-records "
+                            "pattern shift=%u occurrence=%llu (shadPS4 #5352 / The Order)\n",
+                            shift, static_cast<unsigned long long>(recovered));
+            }
             vsharp.dwords[1] = dw1;
             vsharp.dwords[2] = dw2;
         }

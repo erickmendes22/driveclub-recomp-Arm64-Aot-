@@ -2857,6 +2857,19 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {
     if (image0.info.guest_size != image1.info.guest_size ||
         image0.info.pitch != image1.info.pitch || image0.info.guest_size != buf0.GetSize() ||
         image0.info.num_bits != image1.info.num_bits) {
+        const u64 miss = GraphicsForensics::Note(
+            GraphicsForensics::Event::ComputeCopyShapeMismatch);
+        if (miss <= 12) {
+            LOG_WARNING(Render_Vulkan,
+                        "GPU_FORENSICS compute copy shape mismatch shader={:#x} "
+                        "buffer_bytes={} src={:#x} image_bytes={} pitch={} bits={} "
+                        "dst={:#x} image_bytes={} pitch={} bits={} "
+                        "(guest compute fallback; sample {}/12)",
+                        info.pgm_hash, buf0.GetSize(), buf0.base_address,
+                        image0.info.guest_size, image0.info.pitch, image0.info.num_bits,
+                        buf1.base_address, image1.info.guest_size, image1.info.pitch,
+                        image1.info.num_bits, miss);
+        }
         return false;
     }
 
@@ -2897,11 +2910,11 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {
                 vk::to_string(src_image.info.pixel_format),
                 src_image.info.size.width, src_image.info.size.height,
                 src_image.info.resources.levels, src_image.info.resources.layers,
-                src_image.info.num_samples, src_image.info.props.is_depth,
+                src_image.info.num_samples, static_cast<bool>(src_image.info.props.is_depth),
                 dst_image.info.guest_address, vk::to_string(dst_image.info.pixel_format),
                 dst_image.info.size.width, dst_image.info.size.height,
                 dst_image.info.resources.levels, dst_image.info.resources.layers,
-                dst_image.info.num_samples, dst_image.info.props.is_depth);
+                dst_image.info.num_samples, static_cast<bool>(dst_image.info.props.is_depth));
         }
     }
     return optimized;
