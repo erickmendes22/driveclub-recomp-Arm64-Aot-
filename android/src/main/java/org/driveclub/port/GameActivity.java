@@ -29,6 +29,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                                         RuntimeFiles files, Surface surface);
     private static native void inputNative(int buttons, float lx, float ly, float rx, float ry, float l2, float r2);
     private static native double[] performanceNative();
+    private static native int graphicsCaptureNative(String archive);
     private boolean started, loaded;
     private volatile boolean ending;
     private ScreenshotPolicy screenshotPolicy;
@@ -66,6 +67,9 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         top.addView(close);
         hudToggle = new OverlayButton(this, "HUD", "Alterar indicador de desempenho");
         top.addView(hudToggle);
+        Button capture = new OverlayButton(this, "Quadro", "Capturar quadro para diagnóstico");
+        capture.setOnClickListener(v -> captureGraphics(capture));
+        top.addView(capture);
         FrameLayout.LayoutParams topParams = new FrameLayout.LayoutParams(-2, dp(48), Gravity.TOP | Gravity.START);
         topParams.topMargin = dp(8); topParams.leftMargin = dp(12);
         root.addView(top, topParams);
@@ -121,6 +125,40 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }
+    private void captureGraphics(Button button) {
+        if (!loaded || !started || ending) return;
+        if ((getWindow().getAttributes().flags & WindowManager.LayoutParams.FLAG_SECURE) != 0) {
+            Toast.makeText(this, "O jogo bloqueou a captura nesta tela.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        File destination = new File(getFilesDir(), PortLog.GRAPHICS_CAPTURE_FILE);
+        if (graphicsCaptureNative(destination.getAbsolutePath()) != 1) {
+            Toast.makeText(this, "Já existe uma captura em andamento.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        button.setEnabled(false);
+        log.write("Quadro", "Captura gráfica solicitada durante a execução");
+        Toast.makeText(this, "Capturando quadro. Aguarde antes de voltar à garagem.", Toast.LENGTH_SHORT).show();
+        waitForGraphicsCapture(button, 0);
+    }
+
+    private void waitForGraphicsCapture(Button button, int attempts) {
+        button.postDelayed(() -> {
+            if (ending) return;
+            int result = graphicsCaptureNative(null);
+            if (result == 1 && attempts < 100) {
+                waitForGraphicsCapture(button, attempts + 1);
+                return;
+            }
+            button.setEnabled(true);
+            String message = result == 2
+                    ? "Quadro pronto. Exporte em Sistema → Diagnóstico."
+                    : result == 1 ? "A captura ainda não terminou." : "Falha ao salvar o quadro.";
+            log.write("Quadro", message);
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+        }, 250);
+    }
+
     @Override public void surfaceCreated(SurfaceHolder holder) {
         if (!loaded || started || ending) return;
         started = true;

@@ -31,7 +31,7 @@ public final class PortActivity extends Activity {
     private long hostPageSize;
 
     private static final int SFO = 1, BASE = 2, UPDATE = 3, EXPORT_LOG = 4, INSTALL_PKG = 5,
-            IMPORT_DRIVER = 6;
+            IMPORT_DRIVER = 6, EXPORT_GRAPHICS = 7;
     private static final int BG = 0xff101116, PANEL = 0xff202128, RED = 0xffff394e,
             WHITE = 0xfffafafa, MUTED = 0xffc0c1ca;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
@@ -234,6 +234,15 @@ public final class PortActivity extends Activity {
             action(logs, "Exportar logs", () -> startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
                     .addCategory(Intent.CATEGORY_OPENABLE).setType("text/plain")
                     .putExtra(Intent.EXTRA_TITLE, "driveclub-diagnostico.txt"), EXPORT_LOG));
+            action(logs, "Exportar diagnóstico gráfico", () -> {
+                if (!new java.io.File(getFilesDir(), PortLog.GRAPHICS_CAPTURE_FILE).isFile()) {
+                    notice("Quadro", "Durante a corrida, toque em Quadro quando o defeito estiver visível.");
+                    return;
+                }
+                startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                        .addCategory(Intent.CATEGORY_OPENABLE).setType("application/zip")
+                        .putExtra(Intent.EXTRA_TITLE, "driveclub-diagnostico-grafico.zip"), EXPORT_GRAPHICS);
+            });
             LinearLayout controls = card("Controles do jogo");
             controls.addView(text("Direção analógica, pedais e botões na tela. Controle físico também é aceito.", 15, MUTED, false));
             action(controls, "Testar controle na tela", () -> startActivity(new Intent(this, ControlsPreviewActivity.class)));
@@ -714,6 +723,8 @@ public final class PortActivity extends Activity {
         Uri uri = data.getData();
         if (request == EXPORT_LOG) {
             worker.execute(() -> exportLog(uri));
+        } else if (request == EXPORT_GRAPHICS) {
+            worker.execute(() -> exportGraphicsCapture(uri));
         } else if (request == BASE || request == UPDATE) {
             try {
                 library.select(request == BASE ? GameLibrary.BASE : GameLibrary.UPDATE, uri);
@@ -769,6 +780,35 @@ public final class PortActivity extends Activity {
         }
         log.write("Exportação", result);
         String notice = result;
+        runOnUiThread(() -> Toast.makeText(this, notice, Toast.LENGTH_LONG).show());
+    }
+
+    private void exportGraphicsCapture(Uri uri) {
+        String message;
+        java.io.File source = new java.io.File(getFilesDir(), PortLog.GRAPHICS_CAPTURE_FILE);
+        try (java.util.zip.ZipFile capture = new java.util.zip.ZipFile(source);
+             java.io.OutputStream stream = getContentResolver().openOutputStream(uri, "wt")) {
+            if (stream == null) throw new IOException("Destino indisponível");
+            try (java.util.zip.ZipOutputStream archive = new java.util.zip.ZipOutputStream(stream)) {
+                java.util.Enumeration<? extends java.util.zip.ZipEntry> entries = capture.entries();
+                while (entries.hasMoreElements()) {
+                    java.util.zip.ZipEntry entry = entries.nextElement();
+                    archive.putNextEntry(new java.util.zip.ZipEntry(entry.getName()));
+                    try (java.io.InputStream image = capture.getInputStream(entry)) {
+                        image.transferTo(archive);
+                    }
+                    archive.closeEntry();
+                }
+                archive.putNextEntry(new java.util.zip.ZipEntry("driveclub-diagnostico.txt"));
+                archive.write(log.snapshot());
+                archive.closeEntry();
+            }
+            message = "Diagnóstico gráfico exportado.";
+        } catch (IOException | RuntimeException e) {
+            message = "Falha ao exportar o diagnóstico gráfico (" + e.getClass().getSimpleName() + ").";
+        }
+        log.write("Exportação", message);
+        String notice = message;
         runOnUiThread(() -> Toast.makeText(this, notice, Toast.LENGTH_LONG).show());
     }
 

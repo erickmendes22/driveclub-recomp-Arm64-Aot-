@@ -23,6 +23,7 @@
 #include "video_core/renderdoc.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/vk_anti_lag.h"
+#include "video_core/renderer_vulkan/vk_android_graphics_capture.h"
 #include "video_core/renderer_vulkan/vk_frame_generation.h"
 #include "bbport_overlay.h"
 #include "bbport_neural_settings.h"
@@ -689,6 +690,9 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     // the live counter is what a frame with no accepted flip falls back to.
     frame->content_frame_id = content_frame_id;
     frame->reflex_frame_id = content_frame_id;
+#ifdef __ANDROID__
+    frame->graphics_capture = AndroidGraphicsCapture::Take(content_frame_id);
+#endif
 
     const auto frame_subresources = vk::ImageSubresourceRange{
         .aspectMask = vk::ImageAspectFlagBits::eColor,
@@ -746,8 +750,48 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
             .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
         };
         cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_read});
+#ifdef __ANDROID__
+        if (auto& capture = frame->graphics_capture) {
+            // The temporal override has already composited the game display.
+            auto to_transfer = to_read;
+            to_transfer.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands;
+            to_transfer.srcAccessMask = vk::AccessFlagBits2::eMemoryWrite;
+            to_transfer.dstStageMask = vk::PipelineStageFlagBits2::eCopy;
+            to_transfer.dstAccessMask = vk::AccessFlagBits2::eTransferRead;
+            to_transfer.oldLayout = vk::ImageLayout::eShaderReadOnlyOptimal;
+            to_transfer.newLayout = vk::ImageLayout::eTransferSrcOptimal;
+            cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_transfer});
+            capture->Read(AndroidGraphicsCapture::Stage::Game, instance, draw_scheduler, cmdbuf,
+                          display.image, vk::ImageLayout::eTransferSrcOptimal, display.format,
+                          image_size, "temporal display override");
+            auto restore = to_read;
+            restore.srcStageMask = vk::PipelineStageFlagBits2::eCopy;
+            restore.srcAccessMask = vk::AccessFlagBits2::eTransferRead;
+            restore.oldLayout = vk::ImageLayout::eTransferSrcOptimal;
+            cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &restore});
+        }
+#endif
     } else {
         auto& image = texture_cache.GetImage(image_id);
+#ifdef __ANDROID__
+        if (auto& capture = frame->graphics_capture) {
+            const auto& backing = image.backing->image.image_ci;
+            if (backing.samples == vk::SampleCountFlagBits::e1 &&
+                (backing.usage & vk::ImageUsageFlagBits::eTransferSrc)) {
+                runtime.Transit(&image, vk::ImageLayout::eTransferSrcOptimal,
+                                vk::PipelineStageFlagBits2::eCopy, vk::AccessFlagBits2::eTransferRead);
+                runtime.FlushBarriers();
+                capture->Read(AndroidGraphicsCapture::Stage::Game, instance, draw_scheduler, cmdbuf,
+                              image.GetImage(), vk::ImageLayout::eTransferSrcOptimal, backing.format,
+                              {image.info.size.width, image.info.size.height},
+                              fmt::format("guest={:#x} image_uid={} draw_tick={} view={}", cpu_address,
+                                          image.image_uid, draw_scheduler.CurrentTick(),
+                                          vk::to_string(view_info.format)));
+            } else {
+                capture->Skip(AndroidGraphicsCapture::Stage::Game, "display image is not copyable");
+            }
+        }
+#endif
         if (frame_dump) {
             runtime.Transit(&image, vk::ImageLayout::eTransferSrcOptimal,
                             vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead);
@@ -1067,6 +1111,13 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     // Free the frame for reuse
     const auto free_frame = [&] {
         if (!is_reusing_frame) {
+#ifdef __ANDROID__
+            if (auto capture = std::exchange(frame->graphics_capture, {})) {
+                capture->Skip(AndroidGraphicsCapture::Stage::Port, "frame was not presented");
+                capture->Skip(AndroidGraphicsCapture::Stage::Swapchain, "frame was not presented");
+                capture->Finish("not submitted");
+            }
+#endif
             last_submit_frame = frame;
             std::scoped_lock fl{free_mutex};
             free_queue.push(frame);
@@ -1532,6 +1583,15 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool noti
     scheduler.SetFrameId(frame->reflex_frame_id);
     const bool reflex_ordinary = last && !reflex_grouped;
     const auto cmdbuf = scheduler.CommandBuffer();
+#ifdef __ANDROID__
+    auto capture = last && notify_launcher ? std::exchange(frame->graphics_capture, {}) : nullptr;
+#endif
+    const bool capture_swapchain =
+#ifdef __ANDROID__
+        bool(capture);
+#else
+        false;
+#endif
 
     if (EmulatorSettings.IsVkHostMarkersEnabled()) {
         cmdbuf.beginDebugUtilsLabelEXT(vk::DebugUtilsLabelEXT{
@@ -1576,6 +1636,16 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool noti
         cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
                                vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
                                {}, {}, pre_barriers);
+#ifdef __ANDROID__
+        if (capture) {
+            const auto format = hdr_frame ? vk::Format::eA2B10G10R10UnormPack32
+                                          : FrameGenerator::ColorFormat;
+            capture->Read(AndroidGraphicsCapture::Stage::Port, instance, scheduler, cmdbuf,
+                          image, vk::ImageLayout::eTransferSrcOptimal, format,
+                          {frame->width, frame->height},
+                          fmt::format("present_tick={} hdr={}", scheduler.CurrentTick(), hdr_frame));
+        }
+#endif
         const vk::ImageBlit blit =
             MakeImageBlitFit(frame->width, frame->height, extent.width, extent.height);
         // bbport: the clear only fills the bars around a frame of another aspect ratio; a blit covering the
@@ -1604,15 +1674,19 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool noti
         // bbport: the settings menu / FPS counter over the frame, at display resolution.
         BbOverlay::NotePresent();
         const bool overlay = BbOverlay::Visible() && !hdr_output;
+        const auto final_layout = capture_swapchain ? vk::ImageLayout::eTransferSrcOptimal
+                                                   : vk::ImageLayout::ePresentSrcKHR;
+        const auto final_access = capture_swapchain ? vk::AccessFlagBits::eTransferRead
+                                                   : vk::AccessFlagBits::eNone;
         const std::array post_barriers{
             vk::ImageMemoryBarrier{
                 .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
                 .dstAccessMask = overlay ? vk::AccessFlagBits::eColorAttachmentRead |
                                                vk::AccessFlagBits::eColorAttachmentWrite
-                                         : vk::AccessFlagBits::eNone,
+                                         : final_access,
                 .oldLayout = vk::ImageLayout::eTransferDstOptimal,
                 .newLayout = overlay ? vk::ImageLayout::eColorAttachmentOptimal
-                                     : vk::ImageLayout::ePresentSrcKHR,
+                                     : final_layout,
                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                 .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                 .image = swapchain_image,
@@ -1636,18 +1710,39 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool noti
             BbOverlay::Render(cmdbuf, swapchain.ImageView(), extent);
             const vk::ImageMemoryBarrier to_present{
                 .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
-                .dstAccessMask = vk::AccessFlagBits::eNone,
+                .dstAccessMask = final_access,
                 .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
-                .newLayout = vk::ImageLayout::ePresentSrcKHR,
+                .newLayout = final_layout,
                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                 .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                 .image = swapchain_image,
                 .subresourceRange = color_range,
             };
             cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput,
-                                   vk::PipelineStageFlagBits::eBottomOfPipe,
+                                   capture_swapchain ? vk::PipelineStageFlagBits::eTransfer
+                                                     : vk::PipelineStageFlagBits::eBottomOfPipe,
                                    vk::DependencyFlagBits::eByRegion, {}, {}, to_present);
         }
+#ifdef __ANDROID__
+        if (capture) {
+            const auto format = swapchain.GetHDR() ? vk::Format::eA2B10G10R10UnormPack32
+                                                   : swapchain.GetSurfaceFormat().format;
+            capture->Read(AndroidGraphicsCapture::Stage::Swapchain, instance, scheduler, cmdbuf,
+                          swapchain_image, vk::ImageLayout::eTransferSrcOptimal, format, extent,
+                          fmt::format("blit=({},{})->({},{}) port_overlay={} hdr={}",
+                                      blit.dstOffsets[0].x, blit.dstOffsets[0].y, blit.dstOffsets[1].x,
+                                      blit.dstOffsets[1].y, overlay, swapchain.GetHDR()));
+            const vk::ImageMemoryBarrier2 to_present{
+                .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
+                .srcAccessMask = vk::AccessFlagBits2::eTransferRead,
+                .oldLayout = vk::ImageLayout::eTransferSrcOptimal,
+                .newLayout = vk::ImageLayout::ePresentSrcKHR,
+                .image = swapchain_image,
+                .subresourceRange = color_range,
+            };
+            cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_present});
+        }
+#endif
     }
     if (EmulatorSettings.IsVkHostMarkersEnabled()) {
         cmdbuf.endDebugUtilsLabelEXT();
@@ -1673,6 +1768,11 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool noti
     {
         std::scoped_lock submit_lock{Scheduler::submit_mutex};
         const auto presentation = swapchain.Present();
+#ifdef __ANDROID__
+        if (capture) {
+            capture->Finish(presentation.CountsGameFrame(true) ? "queued" : "not queued");
+        }
+#endif
         if (presentation.CountsGameFrame(notify_launcher)) {
             const auto output = swapchain.GetExtent();
             BbPerformance::GameFramePresented(frame->width, frame->height,

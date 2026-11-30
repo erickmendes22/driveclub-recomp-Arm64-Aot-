@@ -18,6 +18,7 @@
 
 extern "C" int driveclub_runtime_main(int argc, char **argv);
 extern "C" void runtime_capture_set_screenshot_hook(int (*hook)(int enabled));
+extern "C" int bbgpu_android_graphics_capture(const char* archive);
 
 namespace {
 JavaVM *vm;
@@ -434,6 +435,20 @@ extern "C" JNIEXPORT jint JNICALL Java_org_driveclub_port_GameActivity_runNative
     const int result = driveclub_runtime_main(static_cast<int>(args.size()), argv.data());
     std::fprintf(stderr, "Android: runtime returned %d\n", result);
     return result;
+}
+
+extern "C" JNIEXPORT jint JNICALL Java_org_driveclub_port_GameActivity_graphicsCaptureNative(
+    JNIEnv* env, jclass, jstring archive) {
+    if (!archive) {
+        return bbgpu_android_graphics_capture(nullptr);
+    }
+    const char* path = env->GetStringUTFChars(archive, nullptr);
+    if (!path) {
+        return 0;
+    }
+    const int accepted = bbgpu_android_graphics_capture(path);
+    env->ReleaseStringUTFChars(archive, path);
+    return accepted;
 }
 
 extern "C" JNIEXPORT void JNICALL Java_org_driveclub_port_GameActivity_inputNative(

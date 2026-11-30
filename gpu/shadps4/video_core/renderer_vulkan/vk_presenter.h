@@ -33,6 +33,10 @@ struct Liverpool;
 
 namespace Vulkan {
 
+#ifdef __ANDROID__
+class AndroidGraphicsCapture;
+#endif
+
 struct Frame {
     u32 width;
     u32 height;
@@ -49,6 +53,9 @@ struct Frame {
     /// The same identity for the CPU-side latency trace, kept separate so a mode change cannot
     /// make a driver report and a local sample disagree about which frame they describe.
     u64 content_frame_id{};
+#ifdef __ANDROID__
+    std::shared_ptr<AndroidGraphicsCapture> graphics_capture;
+#endif
     /// Monotonic accepted-flip ticket the bounded backlog registers and retires by. It is not the
     /// content identity: a content id can repeat across accepted flips, which would make the
     /// backlog undercount its outstanding depth and stall the guest.

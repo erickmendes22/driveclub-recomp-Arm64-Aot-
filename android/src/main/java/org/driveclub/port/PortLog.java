@@ -12,6 +12,7 @@ import java.time.Instant;
 import java.util.List;
 
 final class PortLog {
+    static final String GRAPHICS_CAPTURE_FILE = "driveclub-quadro.zip";
     private final File current, previous, runtime, previousRuntime;
     private static final int LIMIT = 128 * 1024;
 
