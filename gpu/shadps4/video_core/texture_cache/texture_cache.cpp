@@ -27,6 +27,7 @@
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
+#include "video_core/renderer_vulkan/vk_graphics_forensics.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/texture_cache/host_compatibility.h"
 #include "video_core/texture_cache/texture_cache.h"
@@ -1067,6 +1068,9 @@ ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure
         return image_ids[static_cast<size_t>(exact_index)];
     }
     if (!image_ids.empty()) {
+        GraphicsForensics::Note(exact_index == -2
+            ? GraphicsForensics::Event::ImageAmbiguous
+            : GraphicsForensics::Event::ImageWrongSize);
         // A reused allocation can have several incompatible cached shapes. Do
         // not pick one arbitrarily: retain enough descriptor/state information
         // to distinguish a padded target from a stale alias in the device log.
@@ -1089,6 +1093,7 @@ ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure
                         "Image copy alias misses total={}; further candidate details suppressed", miss);
         }
     } else if (ensure_valid && registered_candidates != 0) {
+        GraphicsForensics::Note(GraphicsForensics::Event::ImageUnreadable);
         // These candidates were filtered out before alias selection. Keep this
         // reason separate from ambiguous shapes, and sample distinct ranges so
         // a repeating early read cannot consume every diagnostic slot.
@@ -1130,6 +1135,16 @@ ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure
             LOG_WARNING(Render_Vulkan,
                         "Image ranges without a GPU-readable candidate total={}; "
                         "repeated candidate details suppressed", miss);
+        }
+    } else if (registered_candidates == 0) {
+        const u64 misses = GraphicsForensics::Note(GraphicsForensics::Event::ImageAbsent);
+        // Distinguish a normal unregistered texel buffer from a stale/ambiguous
+        // registered image. Report sparse samples rather than spamming 30k lines.
+        if (purpose && (misses <= 8 || misses % 8192 == 0)) {
+            LOG_WARNING(Render_Vulkan,
+                        "GPU_FORENSICS image absent addr={:#x} size={:#x} valid={} "
+                        "purpose={} total={} (no registered image at this base)",
+                        address, size, ensure_valid, purpose, misses);
         }
     }
     return {};

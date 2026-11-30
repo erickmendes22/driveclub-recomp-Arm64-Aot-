@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#pragma once
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include "video_core/renderer_vulkan/vk_graphics_compat.h"
+// Lightweight cross-translation-unit counters. Do not allocate/read back GPU
+// memory from the render path. They are included in the normal Android log,
+// even if a later GPU/Android crash prevents a graceful shutdown.
+namespace Vulkan::GraphicsForensics {
+enum class Event : std::size_t {
+    ImageAbsent, ImageUnreadable, ImageWrongSize, ImageAmbiguous,
+    StencilReadback, ImageReadback, TexelMissMemoHit,
+    ComputeCopySrcFallback, ComputeCopyDstFallback, ComputeCopyNative,
+    ComputeCopyUnsupported, GeneralBarrierKept, GeneralBarrierSkipped,
+    TextureMemoHit, TextureMemoMiss, TextureMemoDisabled,
+    AttachmentlessPass, AttachmentlessScaleBlocked, HtileExpanded,
+    Count
+};
+inline constexpr std::array<const char*, static_cast<std::size_t>(Event::Count)> Names{
+    "image_absent","image_unreadable","image_size_mismatch","image_ambiguous",
+    "stencil_readback","image_readback","texel_miss_memo_hit",
+    "copy_src_fallback","copy_dst_fallback","copy_native",
+    "copy_unsupported","range_barrier_kept","range_barrier_skipped",
+    "texture_memo_hit","texture_memo_miss","texture_memo_disabled",
+    "attachmentless_pass","attachmentless_scale_blocked","htile_expanded"
+};
+inline std::array<std::atomic<std::uint64_t>, Names.size()> Counts{};
+inline std::uint64_t Note(Event event) noexcept {
+    return Counts[static_cast<std::size_t>(event)].fetch_add(1, std::memory_order_relaxed) + 1;
+}
+inline std::uint64_t Read(Event event) noexcept {
+    return Counts[static_cast<std::size_t>(event)].load(std::memory_order_relaxed);
+}
+inline bool Enabled() noexcept {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_GPU_FORENSICS");
+        return env ? env[0] != '0' : GraphicsCompat::AndroidBuild;
+    }();
+    return enabled;
+}
+inline void Snapshot(std::uint64_t frame) {
+    if (!Enabled() || (frame != 1 && frame % 240 != 0)) return;
+    const char* ranges = std::getenv("BB_RANGE_BARRIERS");
+    const char* memos = std::getenv("BB_TEXTURE_SET_LOCAL");
+    const char* cubes = std::getenv("BB_CUBE_LOD_RANGE");
+    if (frame == 1) {
+        std::printf("GPU_FORENSICS settings version=2 range_barriers=%d cube_lod=%d "
+                    "texture_set_local=%d forensic=%d "
+                    "driver_unchanged=1 (override with BB_RANGE_BARRIERS, "
+                    "BB_CUBE_LOD_RANGE, BB_TEXTURE_SET_LOCAL)\n",
+                    GraphicsCompat::RangeBarriers(ranges),
+                    GraphicsCompat::CubeLodMode(cubes),
+                    GraphicsCompat::LocalTextureSets(memos), Enabled());
+    }
+    std::printf("GPU_FORENSICS snapshot version=2 frame=%llu",
+                static_cast<unsigned long long>(frame));
+    for (std::size_t i = 0; i < Counts.size(); ++i) {
+        std::printf(" %s=%llu", Names[i],
+                    static_cast<unsigned long long>(Counts[i].load(std::memory_order_relaxed)));
+    }
+    std::printf("\n");
+    std::fflush(stdout);
+}
+} // namespace Vulkan::GraphicsForensics

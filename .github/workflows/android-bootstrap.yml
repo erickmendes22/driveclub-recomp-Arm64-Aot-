@@ -42,6 +42,9 @@ on:
       - 'tests/test_image_readback_memo.py'
       - 'tests/test_image_alias_policy.cpp'
       - 'tests/test_vk_buffer_copy_span.cpp'
+      - 'tests/test_gpu_graphics_compat.cpp'
+      - 'tests/test_gpu_graphics_forensics.cpp'
+      - 'tests/test_buffer_sharp_postop.cpp'
       - 'tests/test_shared_memory_barrier.cpp'
       - 'tests/test_depth_form_copy_guard.py'
       - 'tests/test_texel_buffer_stream.py'
@@ -103,6 +106,12 @@ jobs:
           /tmp/test-image-alias-policy
           c++ -std=c++20 -O2 -Wall -Wextra -Werror -Igpu/shadps4 tests/test_vk_buffer_copy_span.cpp -o /tmp/test-vk-buffer-copy-span
           /tmp/test-vk-buffer-copy-span
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror -Igpu/shadps4 tests/test_gpu_graphics_compat.cpp -o /tmp/test-gpu-graphics-compat
+          /tmp/test-gpu-graphics-compat
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror -Igpu/shadps4 tests/test_gpu_graphics_forensics.cpp -o /tmp/test-gpu-graphics-forensics
+          /tmp/test-gpu-graphics-forensics
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror -Igpu/shadps4 tests/test_buffer_sharp_postop.cpp -o /tmp/test-buffer-sharp-postop
+          /tmp/test-buffer-sharp-postop
           python3 tests/test_texel_buffer_stream.py
           python3 tests/test_bda_fault_drain.py
           c++ -std=c++20 -O1 -Wall -Wextra -Werror -Igpu/third_party/sirit/include -Igpu/third_party/sirit/src -Igpu/third_party/sirit/externals/SPIRV-Headers/include tests/test_bda_fault_atomic.cpp gpu/third_party/sirit/src/sirit.cpp gpu/third_party/sirit/src/instructions/*.cpp -o /tmp/test-bda-fault-atomic

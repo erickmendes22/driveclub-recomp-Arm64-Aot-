@@ -39,6 +39,27 @@ StridePatchResult CheckStridePatchPattern(IR::Value value) {
     return {inst->Arg(0), inst->Arg(1).U32(), true};
 }
 
+// shadPS4 #5352 (The Order): recover descriptors with a cleared stride
+// and record count shifted by a constant before a buffer load/store.
+struct ClearStrideAndPatchRecordsResult {
+    IR::Value vsharp_dw1;
+    IR::Value vsharp_dw2;
+    u32 records_shift;
+    bool found;
+};
+ClearStrideAndPatchRecordsResult CheckClearStrideAndPatchRecordsPattern(IR::Value dword1,
+                                                                        IR::Value dword2) {
+    auto* dw1 = dword1.TryInst();
+    auto* dw2 = dword2.TryInst();
+    if (!dw1 || !dw2 || dw1->GetOpcode() != IR::Opcode::BitwiseAnd32 ||
+        !dw1->Arg(1).IsImmediate() || dw1->Arg(1).U32() != 0xffffu ||
+        dw2->GetOpcode() != IR::Opcode::ShiftLeftLogical32 ||
+        !dw2->Arg(1).IsImmediate()) {
+        return {dword1, dword2, 0, false};
+    }
+    return {dw1->Arg(0), dw2->Arg(0), dw2->Arg(1).U32(), true};
+}
+
 struct InlineCbufResult {
     IR::Value vsharp_dw0;
     bool found;
@@ -307,6 +328,15 @@ void DiscoverBufferSharp(IR::Block& block, IR::Inst& inst, ResourceDiscoveryList
         vsharp.post_op = SharpFetchPostOp::BitwiseOrDw1WithImm;
         vsharp.post_op_data.dw1_mask = mask;
         vsharp.dwords[1] = dword1;
+    } else if (vsharp.num_dwords >= 3) {
+        const auto [dw1, dw2, shift, found] =
+            CheckClearStrideAndPatchRecordsPattern(handle->Arg(1), handle->Arg(2));
+        if (found) {
+            vsharp.post_op = SharpFetchPostOp::ClearStrideAndBitshiftDw2WithImm;
+            vsharp.post_op_data.dw2_shift = shift;
+            vsharp.dwords[1] = dw1;
+            vsharp.dwords[2] = dw2;
+        }
     }
 
     MarkReadConstBufferSharpSources(vsharp);

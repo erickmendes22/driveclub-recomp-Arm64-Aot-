@@ -43,6 +43,8 @@ extern "C" int runtime_motion_blur_clock(float*, uint64_t*);
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "bbport_threads.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
+#include "video_core/renderer_vulkan/vk_graphics_compat.h"
+#include "video_core/renderer_vulkan/vk_graphics_forensics.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_hle.h"
 #include "video_core/texture_cache/image_view.h"
@@ -2802,6 +2804,9 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {
         buf0.base_address, buf0.GetSize(), !desc0.is_written, &registered0,
         desc0.is_written ? "compute copy destination (buffer 0)" : "compute copy source (buffer 0)");
     if (!image0_id) {
+        GraphicsForensics::Note(desc0.is_written
+            ? GraphicsForensics::Event::ComputeCopyDstFallback
+            : GraphicsForensics::Event::ComputeCopySrcFallback);
         if (!desc0.is_written && registered0) {
             static u32 logged{};
             if (logged++ < 8) {
@@ -2824,6 +2829,9 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {
         buf1.base_address, buf1.GetSize(), !desc1.is_written, &registered1,
         desc1.is_written ? "compute copy destination (buffer 1)" : "compute copy source (buffer 1)");
     if (!image1_id) {
+        GraphicsForensics::Note(desc1.is_written
+            ? GraphicsForensics::Event::ComputeCopyDstFallback
+            : GraphicsForensics::Event::ComputeCopySrcFallback);
         if (!desc1.is_written && registered1) {
             static u32 logged{};
             if (logged++ < 8) {
@@ -2874,7 +2882,29 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {
         }
     }
     // When the two forms cannot be copied between, let the game's own compute copy run.
-    return runtime.CopyColorAndDepth(&src_image, &dst_image);
+    const bool optimized = runtime.CopyColorAndDepth(&src_image, &dst_image);
+    GraphicsForensics::Note(optimized ? GraphicsForensics::Event::ComputeCopyNative
+                                     : GraphicsForensics::Event::ComputeCopyUnsupported);
+    if (!optimized) {
+        static std::atomic<u32> samples{};
+        if (samples.fetch_add(1, std::memory_order_relaxed) < 8) {
+            LOG_WARNING(Render_Vulkan,
+                "GPU_FORENSICS compute copy unsupported shader={:#x} src={:#x} {} {}x{} "
+                "mips={} layers={} samples={} depth={} dst={:#x} {} {}x{} "
+                "mips={} layers={} samples={} depth={} "
+                "(guest compute shader will run)",
+                info.pgm_hash, src_image.info.guest_address,
+                vk::to_string(src_image.info.pixel_format),
+                src_image.info.size.width, src_image.info.size.height,
+                src_image.info.resources.levels, src_image.info.resources.layers,
+                src_image.info.num_samples, src_image.info.props.is_depth,
+                dst_image.info.guest_address, vk::to_string(dst_image.info.pixel_format),
+                dst_image.info.size.width, dst_image.info.size.height,
+                dst_image.info.resources.levels, dst_image.info.resources.layers,
+                dst_image.info.num_samples, dst_image.info.props.is_depth);
+        }
+    }
+    return optimized;
 }
 
 bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
@@ -3201,6 +3231,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                     return !value || std::atoi(value) != 0; // enabled by default; 0 restores baseline
                 }();
                 if (lighting_cull_fix && stage.pgm_hash == 0xbfce517cull && buffer_index == 1) {
+                    GraphicsForensics::Note(GraphicsForensics::Event::HtileExpanded);
                     runtime.FillBuffer(buffer, offset, size, 0x0003f00fu);
                     static u32 logged{};
                     if (logged++ < 8) {
@@ -3370,10 +3401,7 @@ Rasterizer::ImageDescCacheEntry& Rasterizer::CachedImageDescEntry(const AmdGpu::
 
 // BB_RANGE_BARRIERS: see BindTextures.
 static bool RangeBarriers() {
-    static const bool on = [] {
-        const char* env = std::getenv("BB_RANGE_BARRIERS");
-        return !env || env[0] != '0';
-    }();
+    static const bool on = GraphicsCompat::RangeBarriers(std::getenv("BB_RANGE_BARRIERS"));
     return on;
 }
 
@@ -3420,9 +3448,11 @@ static bool ContinueGeneralRun(VideoCore::Image& image, const Ranges& read, cons
                     skip ? "no barrier" : same_state ? "barrier (overlap)" : "barrier (new run)");
     }
     if (!skip) {
+        GraphicsForensics::Note(GraphicsForensics::Event::GeneralBarrierKept);
         barriers.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
+    GraphicsForensics::Note(GraphicsForensics::Event::GeneralBarrierSkipped);
     run.read.insert(run.read.end(), read.begin(), read.end());
     run.written.insert(run.written.end(), written.begin(), written.end());
     if ((skipped.fetch_add(1, std::memory_order_relaxed) & 4095) == 0) {
@@ -3649,11 +3679,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     };
     std::optional<CubeLod> cube_lod;
     u32 cube_sampler = 0; // BindSamplers: 1 isotropic, 2 point mips
-    static const int cube_mode = [] {
-        // Default =2; =0 off.
-        const char* env = std::getenv("BB_CUBE_LOD_RANGE");
-        return !env ? 2 : env[0] == '0' ? 0 : env[0] == '1' ? 1 : 2;
-    }();
+    static const int cube_mode = GraphicsCompat::CubeLodMode(std::getenv("BB_CUBE_LOD_RANGE"));
     if (cube_mode && RangeBarriers() && stage.sw_stage == Shader::SwStage::Compute &&
         stage.pgm_hash == 0xc56053b9 && stage.samplers.size() == 1 && !stage.buffers.empty() &&
         !stage.buffers[0].IsSpecial() && !stage.samplers[0].is_depth &&
@@ -4012,12 +4038,10 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
     // bbport: without a prepared draw (draw preparation is off in DriveClub) the T# hashes are
     // computed here from the current user data, so the set memo works on its own. Opt out with
     // BB_TEXTURE_SET_LOCAL=0.
-    static const bool local_sets = [] {
-        const char* env = std::getenv("BB_TEXTURE_SET_LOCAL");
-        return !(env && env[0] == '0');
-    }();
+    static const bool local_sets = GraphicsCompat::LocalTextureSets(std::getenv("BB_TEXTURE_SET_LOCAL"));
     if ((!prepared && !local_sets) || count == 0 || count > TextureSet::MaxImages ||
         BbToggle::Disabled(BbToggle::TextureSetMemo) || FrameCapture::Active()) {
+        GraphicsForensics::Note(GraphicsForensics::Event::TextureMemoDisabled);
         return false;
     }
     for (const auto& image : stage.images) {
@@ -4046,6 +4070,7 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
     if (!match) {
         ++texture_set_why[set.key != key ? 0 : set.generation != generation ? 1 : 3];
         ++texture_set_misses;
+        GraphicsForensics::Note(GraphicsForensics::Event::TextureMemoMiss);
         set.key = key;
         set.stage = &stage;
         set.count = 0;
@@ -4073,11 +4098,13 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
             (upscaler->Enabled() && upscaler->RedirectsSampled(entry.id))) {
             ++texture_set_why[2];
             ++texture_set_misses;
+            GraphicsForensics::Note(GraphicsForensics::Event::TextureMemoMiss);
             set.generation = ~0ull;
             return false;
         }
     }
     ++texture_set_hits;
+    GraphicsForensics::Note(GraphicsForensics::Event::TextureMemoHit);
     slot = nullptr;
     for (u32 i = 0; i < count; ++i) {
         const auto& entry = set.entries[i];
@@ -4185,7 +4212,23 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         scene_targets->EligibleScene(texture_cache.GetImage(db_desc.first))) scene_started = true;
     // A proxy attachment cannot represent MSAA or a feedback loop that reads the
     // same image through the guest's native descriptor during this draw.
-    bool reduced = scene_started && upscaler->RasterScaling() && key.num_samples == 1;
+    const bool has_attachments = key.mrt_mask != 0 || bool(db_desc.first);
+    if (scene_started && !has_attachments) {
+        const auto count = GraphicsForensics::Note(GraphicsForensics::Event::AttachmentlessPass);
+        if (upscaler->RasterScaling() && key.num_samples == 1) {
+            GraphicsForensics::Note(GraphicsForensics::Event::AttachmentlessScaleBlocked);
+            if (count <= 8) {
+                LOG_WARNING(Render_Vulkan,
+                    "GPU_FORENSICS attachmentless GDS/light-grid pass kept at native size "
+                    "vs={:#x} ps={:#x} (The Order viewport scaling correction; sample {}/8)",
+                    pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash,
+                    key.mrt_mask ? pipeline->GetStage(Shader::SwStage::Fragment).pgm_hash : 0,
+                    count);
+            }
+        }
+    }
+    bool reduced = GraphicsCompat::ReducedPass(
+        scene_started, has_attachments, upscaler->RasterScaling(), key.num_samples);
     // BB_SCENE_DEBUG=<file>: once the file exists, why the passes of one frame keep the
     // native size (see NoteFrameStart).
     const bool debug_pass = scene_debug_frame && scene_started;
@@ -5229,6 +5272,7 @@ void Rasterizer::NoteFrameStart() {
         profiler->BeginFrame();
     }
     const u64 frame = BbStats::gpu_frames.fetch_add(1, std::memory_order_relaxed) + 1;
+    GraphicsForensics::Snapshot(frame);
     // BB_BUFFER_STATS=1: how many earlier frames the GPU has not finished when the GPU thread
     // starts a frame - the lag that decides whether guest memory can be read in place.
     static const bool stats = [] {

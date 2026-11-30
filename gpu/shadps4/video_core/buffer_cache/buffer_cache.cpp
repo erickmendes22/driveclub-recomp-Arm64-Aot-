@@ -31,6 +31,7 @@ extern "C" int runtime_memory_write_backing(uintptr_t address, const void* data,
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
+#include "video_core/renderer_vulkan/vk_graphics_forensics.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_draw_pipe.h"
 #include "video_core/texture_cache/texture_cache.h"
@@ -1786,6 +1787,7 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
     auto& miss = image_miss_cache[((device_addr >> 6) ^ size * 0x9E3779B1u) % image_miss_cache.size()];
     if (miss.address == device_addr && miss.size == size && miss.generation == generation &&
         !BbToggle::Disabled(BbToggle::TextureBindingMemo)) {
+        GraphicsForensics::Note(GraphicsForensics::Event::TexelMissMemoHit);
         return false;
     }
     bool has_registered_image = false;
@@ -1796,6 +1798,7 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
         // Its placeholder is deliberately not a downloadable color/depth image.
         if (has_registered_image &&
             texture_cache.ReadStencilMemory(device_addr, size, arena, arena->Offset(device_addr))) {
+            GraphicsForensics::Note(GraphicsForensics::Event::StencilReadback);
             return true;
         }
         if (!has_registered_image) {
@@ -1844,6 +1847,7 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
     }
     auto& tile_manager = texture_cache.GetTileManager();
     tile_manager.TileImage(image, buffer_copies, arena, arena_offset);
+    GraphicsForensics::Note(GraphicsForensics::Event::ImageReadback);
     if (size <= STREAM_THRESHOLD) {
         static std::atomic<u32> small_image_read_reports{};
         if (small_image_read_reports.fetch_add(1, std::memory_order_relaxed) < 8) {

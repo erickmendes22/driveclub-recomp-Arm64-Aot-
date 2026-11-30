@@ -29,7 +29,8 @@ static u32 ShaderBinaryVersion() {
         // 84: floating-point atomic fallback branches before modifying memory.
         // 86: atomically record BDA faults without losing concurrent page requests.
         // 87: specialize lane/coherent buffers and preserve mip-array bindings on cache hits.
-        return (87u << 16) +
+        // 88: recover GCN descriptors with cleared stride/shifted record count (#5352).
+        return (88u << 16) +
                (BbSettings::Get().startup_texture_repetition ? 1024u : 0u) +
                (nan && std::atoi(nan) != 0 ? 1u : 0u) +
                (undef && std::atoi(undef) != 0 ? 2u : 0u) +
@@ -42,7 +43,7 @@ static u32 ShaderBinaryVersion() {
 }
 // Each translator generation and switch combination keeps its own cache.
 u32 ShaderCacheVersion() { return ShaderBinaryVersion(); }
-static constexpr u32 ShaderMetaVersion = 11u;
+static constexpr u32 ShaderMetaVersion = 12u; // BufferResource gains records shift post-op
 static constexpr u32 PipelineKeyVersion = 9u;
 
 } // namespace Serialization

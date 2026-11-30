@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#pragma once
+#include <cstdint>
+namespace Vulkan::GraphicsCompat {
+#ifdef __ANDROID__
+inline constexpr bool AndroidBuild = true;
+#else
+inline constexpr bool AndroidBuild = false;
+#endif
+// The Order/GOW3/Uncharted don't use DriveClub's subresource barrier elision
+// and unprepared descriptor-set memo. Start Android in the conservative path
+// while preserving explicit opt-in and the existing PC performance default.
+constexpr bool RangeBarriers(const char* env, bool android = AndroidBuild) {
+    return env ? env[0] != '0' : !android;
+}
+constexpr bool LocalTextureSets(const char* env, bool android = AndroidBuild) {
+    return env ? env[0] != '0' : !android;
+}
+constexpr int CubeLodMode(const char* env, bool android = AndroidBuild) {
+    return env ? env[0] == '0' ? 0 : env[0] == '1' ? 1 : 2 : android ? 0 : 2;
+}
+// The Order fix: attachmentless passes render light volumes into GDS/tile
+// masks. Scaling just the raster viewport drops rows of the grid.
+constexpr bool ReducedPass(bool scene_started, bool has_attachments,
+                           bool raster_scaling, std::uint32_t samples) {
+    return scene_started && has_attachments && raster_scaling && samples == 1;
+}
+} // namespace Vulkan::GraphicsCompat
