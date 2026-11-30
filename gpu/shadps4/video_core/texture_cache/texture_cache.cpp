@@ -569,6 +569,20 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
             }
             return {merged_image_id, -1, -1};
         }
+        if (image_info.props.is_block != cache_image.info.props.is_block) {
+            static std::atomic<u32> bc_view_reports{};
+            if (bc_view_reports.fetch_add(1, std::memory_order_relaxed) < 8) {
+                LOG_WARNING(Render_Vulkan,
+                            "BC/linear 128-bit view of shared allocation at {:#x}: "
+                            "guest pitches {} (block={}) and {} (block={}), "
+                            "physical pitches {} and {} (first 8)",
+                            image_info.guest_address, image_info.pitch,
+                            image_info.props.is_block, cache_image.info.pitch,
+                            cache_image.info.props.is_block,
+                            image_info.pitch >> (image_info.props.is_block ? 2 : 0),
+                            cache_image.info.pitch >> (cache_image.info.props.is_block ? 2 : 0));
+            }
+        }
         if (!ImageAliasPolicy::SameBackingLayout(image_info, cache_image.info)) {
             static std::atomic<u32> view_reports{};
             if (view_reports.fetch_add(1, std::memory_order_relaxed) < 8) {

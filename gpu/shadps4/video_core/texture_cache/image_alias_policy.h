@@ -23,9 +23,17 @@ constexpr bool SameBackingLayout(const A& a, const B& b) {
 // and expansion after this core storage-layout gate.
 template <typename A, typename B>
 constexpr bool CompatibleOverlapLayout(const A& a, const B& b) {
-    return a.pitch == b.pitch && a.tile_mode == b.tile_mode &&
-           a.array_mode == b.array_mode && a.num_bits == b.num_bits &&
-           a.num_samples == b.num_samples;
+    // PS4 BC textures describe pitch in texels, while a view that reinterprets
+    // their storage as 128-bit words describes it in 4x4 blocks. Rejecting
+    // 2048-pitch BC vs 512-pitch raw aliases discards the real GPU contents
+    // and can produce wrong textures even though the backing is identical.
+    // ResolveOverlap has already compared the 2-D block dimensions.
+    // Do not relax sample count, bit width, tiling or array organization.
+    const auto physical_pitch_a = a.pitch >> (a.props.is_block ? 2 : 0);
+    const auto physical_pitch_b = b.pitch >> (b.props.is_block ? 2 : 0);
+    return physical_pitch_a == physical_pitch_b &&
+           a.tile_mode == b.tile_mode && a.array_mode == b.array_mode &&
+           a.num_bits == b.num_bits && a.num_samples == b.num_samples;
 }
 constexpr bool Overlaps(std::uint64_t first, std::uint64_t first_size,
                         std::uint64_t second, std::uint64_t second_size) {

@@ -41,6 +41,7 @@ on:
       - 'tests/test_compute_image_copy_roles.py'
       - 'tests/test_image_readback_memo.py'
       - 'tests/test_image_alias_policy.cpp'
+      - 'tests/test_vk_buffer_copy_span.cpp'
       - 'tests/test_shared_memory_barrier.cpp'
       - 'tests/test_depth_form_copy_guard.py'
       - 'tests/test_texel_buffer_stream.py'
@@ -100,6 +101,8 @@ jobs:
           python3 tests/test_image_readback_memo.py
           c++ -std=c++20 -O2 -Wall -Wextra -Werror -Igpu/shadps4 tests/test_image_alias_policy.cpp -o /tmp/test-image-alias-policy
           /tmp/test-image-alias-policy
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror -Igpu/shadps4 tests/test_vk_buffer_copy_span.cpp -o /tmp/test-vk-buffer-copy-span
+          /tmp/test-vk-buffer-copy-span
           python3 tests/test_texel_buffer_stream.py
           python3 tests/test_bda_fault_drain.py
           c++ -std=c++20 -O1 -Wall -Wextra -Werror -Igpu/third_party/sirit/include -Igpu/third_party/sirit/src -Igpu/third_party/sirit/externals/SPIRV-Headers/include tests/test_bda_fault_atomic.cpp gpu/third_party/sirit/src/sirit.cpp gpu/third_party/sirit/src/instructions/*.cpp -o /tmp/test-bda-fault-atomic

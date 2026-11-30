@@ -21,6 +21,7 @@
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
+#include "video_core/renderer_vulkan/vk_buffer_copy_policy.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "video_core/renderer_vulkan/vk_scene_resolution.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -96,7 +97,7 @@ static std::pair<u32, u32> SanitizeCopyLayers(const VideoCore::ImageInfo& src_in
     return std::make_pair(src_layers, dst_layers);
 }
 
-static u32 BufferImageCopySize(const vk::BufferImageCopy& copy, vk::Format pixel_format) {
+static u64 BufferImageCopySize(const vk::BufferImageCopy& copy, vk::Format pixel_format) {
     // A buffer copy contains one aspect, not interleaved depth+stencil texels.
     // D32S8 therefore occupies four bytes for depth or one byte for stencil,
     // never the five-byte combined format. Size the buffer hazard range likewise.
@@ -117,20 +118,16 @@ static u32 BufferImageCopySize(const vk::BufferImageCopy& copy, vk::Format pixel
             break;
         }
     }
-    const u32 row_length = copy.bufferRowLength ? copy.bufferRowLength : copy.imageExtent.width;
-    const u32 height = copy.bufferImageHeight ? copy.bufferImageHeight : copy.imageExtent.height;
-
     const auto block = vk::blockExtent(pixel_format);
     const u32 block_size = vk::blockSize(pixel_format);
-    const u32 row_pitch = (row_length / block[0]) * block_size;
-    const u32 slice_pitch = (height / block[1]) * row_pitch;
-
-    const u32 width_in_blocks = (copy.imageExtent.width + block[0] - 1) / block[0];
-    const u32 height_in_blocks = (copy.imageExtent.height + block[1] - 1) / block[1];
-    const u32 num_slices = copy.imageExtent.depth * copy.imageSubresource.layerCount;
-
-    return (num_slices - 1) * slice_pitch + (height_in_blocks - 1) * row_pitch +
-           width_in_blocks * block_size;
+    // A BC mip smaller than the 4x4 block still consumes a full block.
+    // The former floor-divided row and slice pitch to zero for 1x1/2x2
+    // mips and therefore undertracked buffer hazards for additional layers.
+    // Track exactly the last copied byte, including block-rounded pitches.
+    return BufferCopyPolicy::ByteSpan(
+        copy.imageExtent.width, copy.imageExtent.height, copy.imageExtent.depth,
+        copy.imageSubresource.layerCount, copy.bufferRowLength, copy.bufferImageHeight,
+        block[0], block[1], block_size);
 }
 
 Runtime::Runtime(const Instance& instance_, Scheduler& scheduler_)
