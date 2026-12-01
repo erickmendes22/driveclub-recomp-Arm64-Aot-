@@ -54,14 +54,8 @@ namespace Vulkan {
 
 namespace {
 #ifdef __ANDROID__
-constexpr u64 SceneAfterSky = 0xba0c0089ull;
-constexpr VAddr HdrPostprocessTarget = 0x500b2b0000ull;
-constexpr std::array<u64, 3> LateSceneDraws{0x63b26ca4ull, 0xe40b5f55ull, 0x6c96ab56ull};
-constexpr vk::Extent3D LateSceneExtent{1280, 720, 1};
-constexpr vk::BufferImageCopy LateSceneCopy{
-    .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-    .imageExtent = LateSceneExtent,
-};
+constexpr std::array<u64, 3> LateSceneDraws{
+    0x63b26ca4ull, 0xe40b5f55ull, AndroidGraphicsCapture::CorruptColorShader};
 #endif
 DriveMotion* g_drive_motion = nullptr;
 bool g_taa_noted = false; ///< BindBuffers noted the anti-aliasing camera last time (its threads, one at a time)
@@ -1374,14 +1368,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const bool trace_scene_copy = trace_root && capture_ps && cb_descs[0].first &&
                                   regs.color_buffers[0].Address() == trace_root &&
                                   capture_ps->pgm_hash == AndroidGraphicsCapture::SceneCopyShader;
-    const bool restore_scene_copy = late_scene_uid && capture_ps && cb_descs[0].first &&
-        regs.color_buffers[0].Address() == HdrPostprocessTarget &&
-        capture_ps->pgm_hash == AndroidGraphicsCapture::SceneCopyShader &&
-        AndroidGraphicsCapture::PreserveLateScene();
     const bool trace_origin = trace_root && capture_ps && cb_descs[0].first &&
                               regs.color_buffers[0].Address() == AndroidGraphicsCapture::KnownSceneSource &&
                               (regs.num_indices == 3 || regs.num_indices == 4 || regs.num_indices == 6);
-    if (trace_composite || trace_scene_copy || trace_origin || restore_scene_copy) {
+    if (trace_composite || trace_scene_copy || trace_origin) {
         scene_capture_inputs = {};
         scene_capture_binding = true;
     }
@@ -1404,20 +1394,15 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         return;
     }
 #ifdef __ANDROID__
-    u32 original_lights{}, empty_lights{}, bypasses{}, late_saves{}, late_restores{};
+    u32 original_lights{}, empty_lights{}, bypasses{}, color_draws{}, color_masked{};
     if (frame_display) {
-        late_scene_uid = 0;
-        late_scene_passes = 0;
-        late_saves = std::exchange(late_scene_saves, 0);
-        late_restores = std::exchange(late_scene_restores, 0);
+        color_draws = std::exchange(scene_color_draws, 0);
+        color_masked = std::exchange(scene_color_masked, 0);
     }
     if (frame_display && capture_ps && capture_ps->pgm_hash == 0xcf007151ull) {
         original_lights = std::exchange(light_lists_original, 0);
         empty_lights = std::exchange(light_lists_empty, 0);
         bypasses = std::exchange(temporal_bypass_count, 0);
-    }
-    if (restore_scene_copy && scene_capture_inputs.front().id) {
-        RestoreLateScene(scene_capture_inputs.front().id);
     }
     if ((trace_scene_copy || trace_origin) && scene_capture_inputs.front().id) {
         const auto& input = scene_capture_inputs.front();
@@ -1444,8 +1429,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             display, scene.info.guest_address, scene.image_uid);
         if (scene_capture) {
             scene_capture->SetTemporalTrial(bypasses, AndroidGraphicsCapture::BypassTemporal());
-            scene_capture->SetLateSceneTrial(AndroidGraphicsCapture::PreserveLateScene(),
-                                             late_saves, late_restores);
+            scene_capture->SetSceneColorFix(
+                AndroidGraphicsCapture::MaskCorruptColor(instance.GetModelName()),
+                color_draws, color_masked);
             capture_context = fmt::format("display={:#x} ps={:#x} draw_tick={} vertices={} "
                                           "local_light_lists_original={} local_light_lists_empty={}",
                                           display, capture_ps->pgm_hash, scheduler.CurrentTick(),
@@ -1649,8 +1635,23 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
     });
 #ifdef __ANDROID__
-    if (trace_root || AndroidGraphicsCapture::PreserveLateScene()) {
-        ObserveLateScene(state, capture_ps ? capture_ps->pgm_hash : 0, num_indices);
+    if (capture_ps) {
+        const auto& key = pipeline->GetGraphicsKey();
+        const bool writes_color = bool(key.write_masks[0]);
+        if (AndroidGraphicsCapture::IsCorruptColorDraw(
+                capture_ps->pgm_hash, regs.color_buffers[0].Address(), num_indices, key.mrt_mask)) {
+            ++scene_color_draws;
+            scene_color_masked += !writes_color;
+            if (last_scene_color_mask != int(writes_color)) {
+                last_scene_color_mask = writes_color;
+                std::printf("GPU_SCENE_COLOR_FIX shader=6c96ab56 writes_color=%d masked=%d\n",
+                            writes_color, !writes_color);
+                std::fflush(stdout);
+            }
+        }
+        if (trace_root) {
+            CaptureLateScene(state, capture_ps->pgm_hash, num_indices, writes_color);
+        }
     }
     if (AndroidGraphicsCapture::TraceTarget()) {
         TraceSceneDraw(pipeline, state, num_instances == 1 ? num_indices : 0);
@@ -1707,7 +1708,12 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
 }
 
 #ifdef __ANDROID__
-void Rasterizer::ObserveLateScene(const RenderState& state, u64 shader, u32 vertices) {
+void Rasterizer::CaptureLateScene(const RenderState& state, u64 shader, u32 vertices,
+                                   bool writes_color) {
+    const auto found = std::ranges::find(LateSceneDraws, shader);
+    if (found == LateSceneDraws.end()) {
+        return;
+    }
     const auto targets = std::span{cb_descs}.first(state.num_color_attachments);
     const auto target = std::ranges::find_if(targets, [](const auto& attachment) {
         return attachment.first &&
@@ -1718,84 +1724,25 @@ void Rasterizer::ObserveLateScene(const RenderState& state, u64 shader, u32 vert
     }
     const auto& [id, desc] = *target;
     if (desc.view_info.range.base.level != 0 || desc.view_info.range.base.layer != 0) {
-        late_scene_uid = 0;
         return;
     }
     auto& image = texture_cache.GetImage(id);
     const auto slot = static_cast<size_t>(target - targets.begin());
     if (state.color_attachments[slot].image_view != *image.FindView(desc.view_info, false).image_view) {
-        late_scene_uid = 0;
         return;
     }
 
-    const auto found = std::ranges::find(LateSceneDraws, shader);
     const u32 step = static_cast<u32>(found - LateSceneDraws.begin());
-    if (found != LateSceneDraws.end()) {
-        using Stage = AndroidGraphicsCapture::Stage;
-        const auto stage = static_cast<Stage>(static_cast<u32>(Stage::LateDraw0) + step);
-        if (auto capture = AndroidGraphicsCapture::Trace();
-            capture && capture->ReserveLateDraw(step, image.image_uid)) {
-            CaptureSceneImage(*capture, stage, id, desc.view_info.format,
-                              fmt::format("after_ps={:#x} tick={} vertices={} attachments={} feedback={}",
-                                          shader, scheduler.CurrentTick(), vertices,
-                                          state.num_color_attachments, bool(image.binding.is_bound)));
-        }
-        // Restore only the known sequence on the same Vulkan image. Any unexpected writer
-        // or reordered/skipped draw cancels this frame's substitution.
-        if (late_scene_uid == image.image_uid && late_scene_image == image.GetImage() &&
-            late_scene_passes == step) {
-            ++late_scene_passes;
-        } else {
-            late_scene_uid = 0;
-        }
-        return;
+    using Stage = AndroidGraphicsCapture::Stage;
+    const auto stage = static_cast<Stage>(static_cast<u32>(Stage::LateDraw0) + step);
+    if (auto capture = AndroidGraphicsCapture::Trace();
+        capture && capture->ReserveLateDraw(step, image.image_uid)) {
+        CaptureSceneImage(*capture, stage, id, desc.view_info.format,
+                          fmt::format("after_ps={:#x} tick={} vertices={} attachments={} feedback={} "
+                                      "writes_color={}", shader, scheduler.CurrentTick(), vertices,
+                                      state.num_color_attachments, bool(image.binding.is_bound),
+                                      writes_color));
     }
-
-    late_scene_uid = 0;
-    if (shader != SceneAfterSky || !AndroidGraphicsCapture::PreserveLateScene()) {
-        return;
-    }
-    const auto& ci = image.backing->image.image_ci;
-    if (image.info.size.width != LateSceneExtent.width ||
-        image.info.size.height != LateSceneExtent.height ||
-        ci.extent != LateSceneExtent || ci.imageType != vk::ImageType::e2D ||
-        ci.format != vk::Format::eB10G11R11UfloatPack32 || ci.mipLevels != 1 || ci.arrayLayers != 1 ||
-        ci.samples != vk::SampleCountFlagBits::e1 || image.info.num_samples != 1 || image.scene_proxy ||
-        !(ci.usage & vk::ImageUsageFlagBits::eTransferSrc) ||
-        !(ci.usage & vk::ImageUsageFlagBits::eTransferDst)) {
-        return;
-    }
-    if (!late_scene_backup) {
-        const u64 bytes = u64(LateSceneExtent.width) * LateSceneExtent.height * sizeof(u32);
-        auto buffer = std::make_unique<VideoCore::Buffer>(
-            instance, 0, bytes, VideoCore::MemoryType::DeviceLocal, "DriveClub late scene backup");
-        if (!buffer->Handle()) {
-            return;
-        }
-        late_scene_backup = std::move(buffer);
-    }
-    runtime.DownloadImage(&image, late_scene_backup.get(), std::span{&LateSceneCopy, 1});
-    late_scene_uid = image.image_uid;
-    late_scene_image = image.GetImage();
-    late_scene_passes = 0;
-    ++late_scene_saves;
-}
-
-void Rasterizer::RestoreLateScene(VideoCore::ImageId input) {
-    const u64 uid = std::exchange(late_scene_uid, 0);
-    auto& image = texture_cache.GetImage(input);
-    if (!uid || late_scene_passes != LateSceneDraws.size() ||
-        image.info.guest_address != AndroidGraphicsCapture::KnownSceneSource ||
-        image.image_uid != uid || image.GetImage() != late_scene_image) {
-        return;
-    }
-    // Keep the original draws and their other writes. Present the saved RGB only after
-    // this frame has completed all three suspect draws, just before the HDR texture is read.
-    const auto restore = image.backing->state;
-    runtime.UploadImage(&image, late_scene_backup.get(), std::span{&LateSceneCopy, 1});
-    runtime.Transit(&image, restore.layout, restore.pl_stage, restore.access_mask);
-    runtime.FlushBarriers();
-    ++late_scene_restores;
 }
 
 void Rasterizer::TraceSceneDraw(const GraphicsPipeline* pipeline, const RenderState& state,
@@ -2315,9 +2262,6 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         }
     });
 #ifdef __ANDROID__
-    if (late_scene_uid) {
-        ObserveLateScene(state, 0, 0);
-    }
     if (AndroidGraphicsCapture::TraceTarget()) {
         TraceSceneDraw(pipeline, state, 0);
     }
@@ -2562,10 +2506,6 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         ++temporal_bypass_count;
     }
     if (scene_storage_output.id) {
-        if (texture_cache.GetImage(scene_storage_output.id).info.guest_address ==
-            AndroidGraphicsCapture::KnownSceneSource) {
-            late_scene_uid = 0;
-        }
         TraceSceneWrite(scene_storage_output.id, scene_storage_output.view_format,
                         cs.pgm_hash, true, true);
     }
@@ -2668,10 +2608,6 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
     DebugState.IncDispatch();
 #ifdef __ANDROID__
     if (scene_storage_output.id) {
-        if (texture_cache.GetImage(scene_storage_output.id).info.guest_address ==
-            AndroidGraphicsCapture::KnownSceneSource) {
-            late_scene_uid = 0;
-        }
         TraceSceneWrite(scene_storage_output.id, scene_storage_output.view_format,
                         pipeline->GetStage(Shader::SwStage::Compute).pgm_hash, true, true);
     }
@@ -4183,9 +4119,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
 #ifdef __ANDROID__
     const bool trace_textures = scene_capture_binding && stage.sw_stage == Shader::SwStage::Fragment;
     const VAddr trace_storage = stage.sw_stage == Shader::SwStage::Compute
-        ? (late_scene_uid ? AndroidGraphicsCapture::KnownSceneSource
-                          : AndroidGraphicsCapture::TraceTarget())
-        : 0;
+                                    ? AndroidGraphicsCapture::TraceTarget()
+                                    : 0;
 #else
     constexpr bool trace_textures = false;
 #endif

@@ -26,6 +26,7 @@
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/motion_history.h"
 #include "video_core/renderer_vulkan/vehicle_motion_policy.h"
+#include "video_core/renderer_vulkan/vk_android_graphics_capture.h"
 #include "video_core/renderer_vulkan/vk_draw_prep.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
@@ -414,6 +415,13 @@ const GraphicsPipeline* PipelineCache::TryPreparedPipeline(const PreparedDraw& p
     const auto& regs = liverpool->regs;
     for (u32 i = 0; i < prepared.num_stages; ++i) {
         const auto& stage = prepared.stages[i];
+#ifdef __ANDROID__
+        // The comparison menu can change the write mask after this draw was prepared.
+        if (AndroidGraphicsCapture::IsCorruptColorDraw(stage.hash, regs.color_buffers[0].Address(),
+                                                      regs.num_indices, prepared.key.mrt_mask)) {
+            return nullptr;
+        }
+#endif
         const auto* pgm = regs.ProgramForStage(static_cast<u32>(stage.hw_stage));
         if (!pgm || !pgm->Address<u32*>()) {
             return nullptr;
@@ -700,6 +708,21 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
             key.num_samples = key.depth_samples;
         }
     }
+
+#ifdef __ANDROID__
+    const auto* fragment = sel.infos[static_cast<u32>(Shader::SwStage::Fragment)];
+    if (fragment && AndroidGraphicsCapture::IsCorruptColorDraw(
+                        fragment->pgm_hash, regs.color_buffers[0].Address(),
+                        regs.num_indices, key.mrt_mask) &&
+        LiverpoolToVK::TrySurfaceFormat(key.color_buffers[0].data_format,
+                                       key.color_buffers[0].num_format) ==
+            vk::Format::eB10G11R11UfloatPack32 &&
+        AndroidGraphicsCapture::MaskCorruptColor(instance.GetModelName())) {
+        // Frame 5150 first shows the band after this four-vertex HDR draw. Use
+        // the existing static/dynamic write-mask paths and keep the draw itself.
+        key.write_masks[0] = {};
+    }
+#endif
 
     return true;
 }

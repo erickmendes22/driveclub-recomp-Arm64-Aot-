@@ -230,7 +230,7 @@ std::shared_ptr<AndroidGraphicsCapture> AndroidGraphicsCapture::Take(u64 frame, 
 }
 
 void AndroidGraphicsCapture::SetTrial(int mode) {
-    trial.store(std::clamp(mode, 0, 3), std::memory_order_relaxed);
+    trial.store(std::clamp(mode, 0, 4), std::memory_order_relaxed);
     std::printf("GPU_FRAME_CAPTURE trial=%d\n", trial.load(std::memory_order_relaxed));
     std::fflush(stdout);
 }
@@ -243,8 +243,9 @@ bool AndroidGraphicsCapture::BypassTemporal() {
     return trial.load(std::memory_order_relaxed) == 2;
 }
 
-bool AndroidGraphicsCapture::PreserveLateScene() {
-    return trial.load(std::memory_order_relaxed) == 3;
+bool AndroidGraphicsCapture::MaskCorruptColor(std::string_view gpu) {
+    const int mode = trial.load(std::memory_order_relaxed);
+    return mode == 4 || (mode != 3 && gpu == "Adreno (TM) 840");
 }
 
 bool AndroidGraphicsCapture::Reserve(Stage stage) {
@@ -274,10 +275,10 @@ void AndroidGraphicsCapture::SetTemporalTrial(u32 applied, bool requested) {
     spatial_trial = requested;
 }
 
-void AndroidGraphicsCapture::SetLateSceneTrial(bool requested, u32 saved, u32 applied) {
-    late_scene_saved = saved;
-    late_scene_applied = applied;
-    late_scene_requested = requested;
+void AndroidGraphicsCapture::SetSceneColorFix(bool enabled, u32 matched_draws, u32 masked_draws) {
+    scene_color_fix_enabled = enabled;
+    scene_color_draws = matched_draws;
+    scene_color_masked = masked_draws;
 }
 
 std::optional<AndroidGraphicsCapture::Stage> AndroidGraphicsCapture::RecordProducer(
@@ -379,7 +380,7 @@ void AndroidGraphicsCapture::Write(std::shared_ptr<AndroidGraphicsCapture> captu
     auto temporary = capture->archive;
     temporary += ".tmp";
     std::ostringstream description;
-    description << "schema=5\ncontent_frame=" << capture->frame << '\n'
+    description << "schema=6\ncontent_frame=" << capture->frame << '\n'
                 << "presentation=" << capture->presentation << '\n'
                 << "00-cena-entrada: textura principal lida pelo primeiro passe de composicao encontrado\n"
                 << "00-cena-auxiliar: segunda textura de cena do mesmo passe, quando disponivel\n"
@@ -392,15 +393,15 @@ void AndroidGraphicsCapture::Write(std::shared_ptr<AndroidGraphicsCapture> captu
                 << "07-temporal-profundidade: previa logaritmica da textura R32F lida pelo shader\n"
                 << "08-temporal-movimento: RGB da textura de movimento lida pelo shader\n"
                 << "09-origem-entrada: HDR lido antes de um escritor da textura de origem\n"
-                << "10 a 12: HDR imediatamente apos cada draw investigado, antes de restaurar cores\n"
+                << "10 a 12: HDR imediatamente apos cada draw investigado\n"
                 << "origem: draws/dispatches que escreveram a textura lida por 9eff1777\n"
                 << "Texturas float usam sqrt(linear/(1+linear)) em PNG, demais formatos usam os valores armazenados.\n"
                 << "As imagens internas exigem leitura GPU e podem alterar o agrupamento de passes.\n";
     description << "temporal_trial_requested=" << capture->spatial_trial
                 << " temporal_bypass_applied=" << capture->temporal_applied << '\n'
-                << "late_scene_requested=" << capture->late_scene_requested
-                << " late_scene_backup_saved=" << capture->late_scene_saved
-                << " late_scene_restore_applied=" << capture->late_scene_applied << '\n'
+                << "scene_color_fix_enabled=" << capture->scene_color_fix_enabled
+                << " scene_color_draws=" << capture->scene_color_draws
+                << " scene_color_masked=" << capture->scene_color_masked << '\n'
                 << "producer_trace_matching_uid=" << capture->composite_scene_uid
                 << " source_trace_matching_uid=" << capture->source_uid
                 << " omitted_events=" << capture->unrecorded_producers << '\n';

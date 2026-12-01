@@ -134,11 +134,12 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }
     private void showGraphicsTrials(Button capture) {
         PopupMenu menu = new PopupMenu(this, capture);
-        menu.getMenu().add(0, 0, 0, "Renderização padrão");
-        menu.getMenu().add(0, 3, 1, "Preservar cores da cena");
-        menu.getMenu().add(0, 2, 2, "Testar sem AA temporal");
-        menu.getMenu().add(0, 1, 3, "Testar sem luzes locais");
-        String[] labels = {"Quadro", "Quadro luzes", "Quadro TAA", "Quadro HDR"};
+        menu.getMenu().add(0, 0, 0, "Correção automática");
+        menu.getMenu().add(0, 3, 1, "Comparar com shader original");
+        menu.getMenu().add(0, 4, 2, "Forçar correção dos blocos");
+        menu.getMenu().add(0, 2, 3, "Testar sem AA temporal");
+        menu.getMenu().add(0, 1, 4, "Testar sem luzes locais");
+        String[] labels = {"Quadro", "Quadro luzes", "Quadro TAA", "Quadro original", "Quadro corrigido"};
         menu.setOnMenuItemClickListener(item -> {
             int mode = item.getItemId();
             graphicsTrialNative(mode);

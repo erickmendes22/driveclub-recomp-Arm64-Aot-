@@ -332,17 +332,15 @@ private:
     void TraceSceneWrite(VideoCore::ImageId id, vk::Format view, u64 shader, bool compute,
                          bool snapshot);
     bool CopyPastTemporal(VideoCore::ImageId input, VideoCore::ImageId output);
-    void ObserveLateScene(const RenderState& state, u64 shader, u32 vertices);
-    void RestoreLateScene(VideoCore::ImageId input);
+    void CaptureLateScene(const RenderState& state, u64 shader, u32 vertices,
+                          bool writes_color);
     bool scene_capture_binding{};
     std::array<SceneCaptureInput, 2> scene_capture_inputs{};
     SceneCaptureInput scene_storage_output{};
     u32 light_lists_original{}, light_lists_empty{};
     u32 temporal_bypass_count{};
-    std::unique_ptr<VideoCore::Buffer> late_scene_backup;
-    u64 late_scene_uid{};
-    vk::Image late_scene_image{};
-    u32 late_scene_passes{}, late_scene_saves{}, late_scene_restores{};
+    u32 scene_color_draws{}, scene_color_masked{};
+    int last_scene_color_mask{-1};
 #endif
     u32 GuestTemporalOutput(const Shader::Info& cs);
     u32 batch_draws{};

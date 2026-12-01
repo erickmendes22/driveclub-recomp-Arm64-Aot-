@@ -8,6 +8,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "common/types.h"
@@ -42,16 +43,21 @@ public:
     bool ReserveLateDraw(u32 step, u64 uid);
     void SetSourceUid(u64 uid);
     void SetTemporalTrial(u32 applied, bool using_spatial);
-    void SetLateSceneTrial(bool requested, u32 saved, u32 applied);
+    void SetSceneColorFix(bool enabled, u32 matched_draws, u32 masked_draws);
 
     std::optional<Stage> RecordProducer(u64 image_uid, u64 shader, u64 tick,
                                         bool compute, bool snapshot, bool source = false);
     static constexpr u64 SceneCopyShader = 0x9eff1777ull;
     static constexpr VAddr KnownSceneSource = 0x50078c0000ull;
+    static constexpr u64 CorruptColorShader = 0x6c96ab56ull;
+    static constexpr bool IsCorruptColorDraw(u64 shader, VAddr target, u32 vertices, u32 target_mask) {
+        return shader == CorruptColorShader && target == KnownSceneSource &&
+               vertices == 4 && target_mask == 1;
+    }
     static void SetTrial(int mode);
     static bool IgnoreLocalLights();
     static bool BypassTemporal();
-    static bool PreserveLateScene();
+    static bool MaskCorruptColor(std::string_view gpu);
 
     static bool Supports(vk::Format format);
 
@@ -85,8 +91,8 @@ private:
     std::array<u64, 3> late_draw_uids{};
     unsigned unrecorded_producers{};
     u64 composite_scene_uid{}, source_uid{};
-    u32 reserved{}, temporal_applied{}, late_scene_saved{}, late_scene_applied{};
-    bool spatial_trial{}, late_scene_requested{};
+    u32 reserved{}, temporal_applied{}, scene_color_draws{}, scene_color_masked{};
+    bool spatial_trial{}, scene_color_fix_enabled{};
     std::string presentation;
     std::mutex mutex;
     bool finished{}, writing{};
