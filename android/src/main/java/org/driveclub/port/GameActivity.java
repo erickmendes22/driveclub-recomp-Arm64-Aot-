@@ -135,12 +135,14 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private void showGraphicsTrials(Button capture) {
         PopupMenu menu = new PopupMenu(this, capture);
         menu.getMenu().add(0, 0, 0, "Renderização padrão");
-        menu.getMenu().add(0, 2, 1, "Testar sem AA temporal");
-        menu.getMenu().add(0, 1, 2, "Testar sem luzes locais");
+        menu.getMenu().add(0, 3, 1, "Preservar cores da cena");
+        menu.getMenu().add(0, 2, 2, "Testar sem AA temporal");
+        menu.getMenu().add(0, 1, 3, "Testar sem luzes locais");
+        String[] labels = {"Quadro", "Quadro luzes", "Quadro TAA", "Quadro HDR"};
         menu.setOnMenuItemClickListener(item -> {
             int mode = item.getItemId();
             graphicsTrialNative(mode);
-            capture.setText(mode == 0 ? "Quadro" : mode == 2 ? "Quadro TAA" : "Quadro luzes");
+            capture.setText(labels[mode]);
             log.write("Quadro", item.getTitle().toString());
             Toast.makeText(this, item.getTitle(), Toast.LENGTH_SHORT).show();
             return true;

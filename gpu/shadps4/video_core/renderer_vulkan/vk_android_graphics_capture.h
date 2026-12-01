@@ -21,7 +21,8 @@ class AndroidGraphicsCapture : public std::enable_shared_from_this<AndroidGraphi
 public:
     enum class Stage { Scene, SceneAux, Composite, Game, Port, Swapchain,
                        SourceCopyInput, TemporalInput, TemporalOutput, TemporalDepth,
-                       TemporalMotion, SourceWriterInput, Producer0, Producer1, Producer2, Producer3,
+                       TemporalMotion, SourceWriterInput, LateDraw0, LateDraw1, LateDraw2,
+                       Producer0, Producer1, Producer2, Producer3,
                        SourceProducer0, SourceProducer1, SourceProducer2, SourceProducer3, Count };
     static bool Request(std::filesystem::path archive);
     static int Status();
@@ -38,8 +39,10 @@ public:
     void Skip(Stage stage, std::string reason);
     void Finish(std::string presentation);
     bool Reserve(Stage stage);
+    bool ReserveLateDraw(u32 step, u64 uid);
     void SetSourceUid(u64 uid);
     void SetTemporalTrial(u32 applied, bool using_spatial);
+    void SetLateSceneTrial(bool requested, u32 saved, u32 applied);
 
     std::optional<Stage> RecordProducer(u64 image_uid, u64 shader, u64 tick,
                                         bool compute, bool snapshot, bool source = false);
@@ -48,6 +51,7 @@ public:
     static void SetTrial(int mode);
     static bool IgnoreLocalLights();
     static bool BypassTemporal();
+    static bool PreserveLateScene();
 
     static bool Supports(vk::Format format);
 
@@ -78,10 +82,11 @@ private:
     std::array<Checkpoint, static_cast<size_t>(Stage::Count)> checkpoints;
     std::vector<Producer> producers;
     std::array<unsigned, 2> producer_pictures{};
+    std::array<u64, 3> late_draw_uids{};
     unsigned unrecorded_producers{};
     u64 composite_scene_uid{}, source_uid{};
-    u32 reserved{}, temporal_applied{};
-    bool spatial_trial{};
+    u32 reserved{}, temporal_applied{}, late_scene_saved{}, late_scene_applied{};
+    bool spatial_trial{}, late_scene_requested{};
     std::string presentation;
     std::mutex mutex;
     bool finished{}, writing{};

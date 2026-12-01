@@ -36,6 +36,7 @@ constexpr std::array names{"00-cena-entrada.png", "00-cena-auxiliar.png", "00-co
                            "04-entrada-9eff1777.png", "05-temporal-entrada.png",
                            "06-temporal-saida.png", "07-temporal-profundidade.png",
                            "08-temporal-movimento.png", "09-origem-entrada.png",
+                           "10-apos-63b26ca4.png", "11-apos-e40b5f55.png", "12-apos-6c96ab56.png",
                            "passo-1.png", "passo-2.png",
                            "passo-3.png", "passo-4.png", "origem-1.png", "origem-2.png",
                            "origem-3.png", "origem-4.png"};
@@ -229,7 +230,7 @@ std::shared_ptr<AndroidGraphicsCapture> AndroidGraphicsCapture::Take(u64 frame, 
 }
 
 void AndroidGraphicsCapture::SetTrial(int mode) {
-    trial.store(std::clamp(mode, 0, 2), std::memory_order_relaxed);
+    trial.store(std::clamp(mode, 0, 3), std::memory_order_relaxed);
     std::printf("GPU_FRAME_CAPTURE trial=%d\n", trial.load(std::memory_order_relaxed));
     std::fflush(stdout);
 }
@@ -242,12 +243,25 @@ bool AndroidGraphicsCapture::BypassTemporal() {
     return trial.load(std::memory_order_relaxed) == 2;
 }
 
+bool AndroidGraphicsCapture::PreserveLateScene() {
+    return trial.load(std::memory_order_relaxed) == 3;
+}
+
 bool AndroidGraphicsCapture::Reserve(Stage stage) {
     const u32 bit = 1u << static_cast<u32>(stage);
     if (reserved & bit) {
         return false;
     }
     reserved |= bit;
+    return true;
+}
+
+bool AndroidGraphicsCapture::ReserveLateDraw(u32 step, u64 uid) {
+    const auto stage = static_cast<Stage>(static_cast<u32>(Stage::LateDraw0) + step);
+    if (step >= late_draw_uids.size() || !Reserve(stage)) {
+        return false;
+    }
+    late_draw_uids[step] = uid;
     return true;
 }
 
@@ -258,6 +272,12 @@ void AndroidGraphicsCapture::SetSourceUid(u64 uid) {
 void AndroidGraphicsCapture::SetTemporalTrial(u32 applied, bool requested) {
     temporal_applied = applied;
     spatial_trial = requested;
+}
+
+void AndroidGraphicsCapture::SetLateSceneTrial(bool requested, u32 saved, u32 applied) {
+    late_scene_saved = saved;
+    late_scene_applied = applied;
+    late_scene_requested = requested;
 }
 
 std::optional<AndroidGraphicsCapture::Stage> AndroidGraphicsCapture::RecordProducer(
@@ -359,7 +379,7 @@ void AndroidGraphicsCapture::Write(std::shared_ptr<AndroidGraphicsCapture> captu
     auto temporary = capture->archive;
     temporary += ".tmp";
     std::ostringstream description;
-    description << "schema=4\ncontent_frame=" << capture->frame << '\n'
+    description << "schema=5\ncontent_frame=" << capture->frame << '\n'
                 << "presentation=" << capture->presentation << '\n'
                 << "00-cena-entrada: textura principal lida pelo primeiro passe de composicao encontrado\n"
                 << "00-cena-auxiliar: segunda textura de cena do mesmo passe, quando disponivel\n"
@@ -372,11 +392,15 @@ void AndroidGraphicsCapture::Write(std::shared_ptr<AndroidGraphicsCapture> captu
                 << "07-temporal-profundidade: previa logaritmica da textura R32F lida pelo shader\n"
                 << "08-temporal-movimento: RGB da textura de movimento lida pelo shader\n"
                 << "09-origem-entrada: HDR lido antes de um escritor da textura de origem\n"
+                << "10 a 12: HDR imediatamente apos cada draw investigado, antes de restaurar cores\n"
                 << "origem: draws/dispatches que escreveram a textura lida por 9eff1777\n"
                 << "Texturas float usam sqrt(linear/(1+linear)) em PNG, demais formatos usam os valores armazenados.\n"
                 << "As imagens internas exigem leitura GPU e podem alterar o agrupamento de passes.\n";
     description << "temporal_trial_requested=" << capture->spatial_trial
                 << " temporal_bypass_applied=" << capture->temporal_applied << '\n'
+                << "late_scene_requested=" << capture->late_scene_requested
+                << " late_scene_backup_saved=" << capture->late_scene_saved
+                << " late_scene_restore_applied=" << capture->late_scene_applied << '\n'
                 << "producer_trace_matching_uid=" << capture->composite_scene_uid
                 << " source_trace_matching_uid=" << capture->source_uid
                 << " omitted_events=" << capture->unrecorded_producers << '\n';
@@ -403,6 +427,12 @@ void AndroidGraphicsCapture::Write(std::shared_ptr<AndroidGraphicsCapture> captu
     unsigned count{};
     if (opened) {
         for (size_t stage = 0; stage < names.size(); ++stage) {
+            constexpr size_t first_late = static_cast<size_t>(Stage::LateDraw0);
+            if (stage >= first_late && stage < first_producer && (capture->reserved & (1u << stage)) &&
+                capture->late_draw_uids[stage - first_late] != capture->source_uid) {
+                description << names[stage] << " saved=0 source UID differs from 9eff1777 input\n";
+                continue;
+            }
             if (stage >= first_producer &&
                 std::ranges::none_of(capture->producers, [&](const auto& producer) {
                     return matches(producer) && producer.picture == static_cast<Stage>(stage);
