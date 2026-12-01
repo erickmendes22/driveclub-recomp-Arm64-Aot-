@@ -1383,15 +1383,23 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         return;
     }
 #ifdef __ANDROID__
+    u32 original_lights{}, empty_lights{};
+    if (frame_display && capture_ps && capture_ps->pgm_hash == 0xcf007151ull) {
+        original_lights = std::exchange(light_lists_original, 0);
+        empty_lights = std::exchange(light_lists_empty, 0);
+    }
     std::shared_ptr<AndroidGraphicsCapture> scene_capture;
     std::string capture_context;
     if (trace_composite && scene_capture_inputs.front().id) {
         const VAddr display = regs.color_buffers[0].Address();
-        scene_capture = AndroidGraphicsCapture::BeginComposite(display);
+        const auto& scene = texture_cache.GetImage(scene_capture_inputs.front().id);
+        scene_capture = AndroidGraphicsCapture::BeginComposite(
+            display, scene.info.guest_address, scene.image_uid);
         if (scene_capture) {
-            capture_context = fmt::format("display={:#x} ps={:#x} draw_tick={} vertices={}",
+            capture_context = fmt::format("display={:#x} ps={:#x} draw_tick={} vertices={} "
+                                          "local_light_lists_original={} local_light_lists_empty={}",
                                           display, capture_ps->pgm_hash, scheduler.CurrentTick(),
-                                          regs.num_indices);
+                                          regs.num_indices, original_lights, empty_lights);
             constexpr std::array stages{AndroidGraphicsCapture::Stage::Scene,
                                          AndroidGraphicsCapture::Stage::SceneAux};
             for (size_t i = 0; i < stages.size(); ++i) {
@@ -1591,6 +1599,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
     });
 #ifdef __ANDROID__
+    if (AndroidGraphicsCapture::TraceTarget()) {
+        TraceSceneDraw(pipeline, state, num_instances == 1 ? num_indices : 0);
+    }
     if (scene_capture) {
         const auto& [id, desc] = cb_descs[0];
         const auto& attachment = state.color_attachments[0];
@@ -1643,6 +1654,55 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
 }
 
 #ifdef __ANDROID__
+void Rasterizer::TraceSceneDraw(const GraphicsPipeline* pipeline, const RenderState& state,
+                                u32 vertices) {
+    const VAddr address = AndroidGraphicsCapture::TraceTarget();
+    const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+    for (u32 slot = 0; slot < state.num_color_attachments; ++slot) {
+        const auto& [id, desc] = cb_descs[slot];
+        if (!id || desc.info.guest_address != address ||
+            desc.view_info.range.base.level != 0 || desc.view_info.range.base.layer != 0) {
+            continue;
+        }
+        auto& image = texture_cache.GetImage(id);
+        const bool native = state.color_attachments[slot].image_view ==
+                            *image.FindView(desc.view_info, false).image_view;
+        if (native) {
+            TraceSceneWrite(id, desc.view_info.format, ps ? ps->pgm_hash : 0,
+                            false, vertices == 3 || vertices == 4 || vertices == 6);
+        }
+    }
+}
+
+void Rasterizer::TraceSceneWrite(VideoCore::ImageId id, vk::Format view, u64 shader, bool compute,
+                                 bool snapshot) {
+    const auto& image = texture_cache.GetImage(id);
+    const auto capture = AndroidGraphicsCapture::Trace(image.info.guest_address);
+    if (!capture) {
+        return;
+    }
+    const u64 tick = scheduler.CurrentTick();
+    if (const auto stage = capture->RecordProducer(image.image_uid, shader, tick, compute, snapshot)) {
+        auto context = fmt::format("{}={:#x} draw_tick={} other_bound_images=",
+                                   compute ? "cs" : "ps", shader, tick);
+        std::array<VideoCore::ImageId, 8> seen{};
+        size_t count{};
+        for (const auto bound : bound_images) {
+            if (!bound || bound == id || std::ranges::find(seen, bound) != seen.end()) {
+                continue;
+            }
+            const auto& info = texture_cache.GetImage(bound).info;
+            context += fmt::format("{:#x}:{}x{}:{},", info.guest_address, info.size.width,
+                                   info.size.height, vk::to_string(info.pixel_format));
+            seen[count++] = bound;
+            if (count == seen.size()) {
+                break;
+            }
+        }
+        CaptureSceneImage(*capture, *stage, id, view, std::move(context));
+    }
+}
+
 void Rasterizer::FindSceneCaptureInput(VideoCore::ImageId id, const VideoCore::ImageViewInfo& view,
                                        u32 binding) {
     const auto& image = texture_cache.GetImage(id);
@@ -2085,6 +2145,11 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
             cmdbuf.drawIndirect(args, args_offset, max_count, stride);
         }
     });
+#ifdef __ANDROID__
+    if (AndroidGraphicsCapture::TraceTarget()) {
+        TraceSceneDraw(pipeline, state, 0);
+    }
+#endif
     DebugState.IncDrawCall();
 
     ResetBindings(false);
@@ -2198,6 +2263,9 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         }
     }
 
+#ifdef __ANDROID__
+    scene_storage_output = {};
+#endif
     if (!BindResources(pipeline)) {
         return;
     }
@@ -2232,6 +2300,12 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         }
     });
     DebugState.IncDispatch();
+#ifdef __ANDROID__
+    if (scene_storage_output.id) {
+        TraceSceneWrite(scene_storage_output.id, scene_storage_output.view_format,
+                        cs.pgm_hash, true, true);
+    }
+#endif
 
     // The game's temporal anti-aliasing pass: FSR or DLSS replaces its result.
     if (drive_aa->Active() && fg_depth) {
@@ -2329,6 +2403,9 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
     scheduler.PopPendingOperations();
     const u32 offset = 0;
 
+#ifdef __ANDROID__
+    scene_storage_output = {};
+#endif
     if (!BindResources(pipeline)) {
         return;
     }
@@ -2351,6 +2428,12 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
         cmdbuf.dispatchIndirect(args, args_offset);
     });
     DebugState.IncDispatch();
+#ifdef __ANDROID__
+    if (scene_storage_output.id) {
+        TraceSceneWrite(scene_storage_output.id, scene_storage_output.view_format,
+                        pipeline->GetStage(Shader::SwStage::Compute).pgm_hash, true, true);
+    }
+#endif
 
     ResetBindings(true);
     CaptureLightingList();
@@ -3675,6 +3758,34 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                     }
                     NoteLightingList(observed);
                 }
+#ifdef __ANDROID__
+                if (list_reader) {
+                    // Keep the shader and all its other bindings unchanged. A zero count means
+                    // this tile has no local lights or probes, with the original buffer intact.
+                    const bool suppress = AndroidGraphicsCapture::IgnoreLocalLights() &&
+                                          !desc.is_written && size % sizeof(u32) == 0 &&
+                                          vsharp.GetStride() == LightingDiagnostics::TileBytes &&
+                                          list_required &&
+                                          list_required <= size && size <= (4u << 20);
+                    if (suppress && !empty_light_tiles) {
+                        constexpr u64 capacity = 4u << 20;
+                        auto empty = std::make_unique<VideoCore::Buffer>(
+                            instance, 0, capacity, VideoCore::MemoryType::DeviceLocal,
+                            "DriveClub local-light A/B");
+                        if (empty->Handle()) {
+                            runtime.FillBuffer(empty.get(), 0, capacity, 0);
+                            empty_light_tiles = std::move(empty);
+                        }
+                    }
+                    if (suppress && empty_light_tiles) {
+                        buffer = empty_light_tiles.get();
+                        offset = 0;
+                        ++light_lists_empty;
+                    } else {
+                        ++light_lists_original;
+                    }
+                }
+#endif
                 const u64 offset_aligned = Common::AlignDown(offset, alignment);
                 const u64 adjust = offset - offset_aligned;
                 if (adjust % 4 != 0) {
@@ -3829,6 +3940,9 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     const bool composite_pending = fg_in_display && (drive_aa->LatePending() || hdr_capture_next);
 #ifdef __ANDROID__
     const bool trace_textures = scene_capture_binding && stage.sw_stage == Shader::SwStage::Fragment;
+    const VAddr trace_storage = stage.sw_stage == Shader::SwStage::Compute
+                                    ? AndroidGraphicsCapture::TraceTarget()
+                                    : 0;
 #else
     constexpr bool trace_textures = false;
 #endif
@@ -4306,6 +4420,11 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
 #ifdef __ANDROID__
             if (trace_textures && !is_storage && !binding.is_target && view == *image_view.image_view) {
                 FindSceneCaptureInput(image_id, image_view.info, binding_index);
+            }
+            if (trace_storage && is_storage && image.info.guest_address == trace_storage &&
+                image_view.info.range.base.level == 0 && image_view.info.range.base.layer == 0 &&
+                view == *image_view.image_view) {
+                scene_storage_output = {image_id, image_view.info.format, binding_index, 0};
             }
 #endif
             image_infos.emplace_back(VK_NULL_HANDLE, view, layout);

@@ -30,6 +30,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private static native void inputNative(int buttons, float lx, float ly, float rx, float ry, float l2, float r2);
     private static native double[] performanceNative();
     private static native int graphicsCaptureNative(String archive);
+    private static native boolean toggleLocalLightsNative();
     private boolean started, loaded;
     private volatile boolean ending;
     private ScreenshotPolicy screenshotPolicy;
@@ -67,8 +68,20 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         top.addView(close);
         hudToggle = new OverlayButton(this, "HUD", "Alterar indicador de desempenho");
         top.addView(hudToggle);
-        Button capture = new OverlayButton(this, "Quadro", "Capturar quadro para diagnóstico");
+        Button capture = new OverlayButton(this, "Quadro",
+                "Capturar quadro. Mantenha pressionado para alternar o teste de iluminação local.");
         capture.setOnClickListener(v -> captureGraphics(capture));
+        capture.setOnLongClickListener(v -> {
+            if (loaded && started && !ending) {
+                boolean suppressed = toggleLocalLightsNative();
+                capture.setText(suppressed ? "Quadro A/B" : "Quadro");
+                String message = suppressed ? "Teste A/B com luzes locais desativadas."
+                                            : "Luzes locais restauradas.";
+                log.write("Quadro", message);
+                Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
+            }
+            return true;
+        });
         top.addView(capture);
         FrameLayout.LayoutParams topParams = new FrameLayout.LayoutParams(-2, dp(48), Gravity.TOP | Gravity.START);
         topParams.topMargin = dp(8); topParams.leftMargin = dp(12);

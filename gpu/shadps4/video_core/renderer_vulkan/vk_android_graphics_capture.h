@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -18,11 +19,15 @@ class Scheduler;
 
 class AndroidGraphicsCapture : public std::enable_shared_from_this<AndroidGraphicsCapture> {
 public:
-    enum class Stage { Scene, SceneAux, Composite, Game, Port, Swapchain, Count };
+    enum class Stage { Scene, SceneAux, Composite, Game, Port, Swapchain,
+                       Producer0, Producer1, Producer2, Producer3, Count };
     static bool Request(std::filesystem::path archive);
     static int Status();
     static bool WantsComposite();
-    static std::shared_ptr<AndroidGraphicsCapture> BeginComposite(VAddr display_address);
+    static VAddr TraceTarget();
+    static std::shared_ptr<AndroidGraphicsCapture> Trace(VAddr address);
+    static std::shared_ptr<AndroidGraphicsCapture> BeginComposite(VAddr display_address,
+                                                                 VAddr scene_address, u64 scene_uid);
     static std::shared_ptr<AndroidGraphicsCapture> Take(u64 frame, VAddr display_address);
 
     void Read(Stage stage, const Instance& instance, Scheduler& scheduler,
@@ -30,6 +35,11 @@ public:
               vk::Format format, vk::Extent2D extent, std::string context);
     void Skip(Stage stage, std::string reason);
     void Finish(std::string presentation);
+
+    std::optional<Stage> RecordProducer(u64 image_uid, u64 shader, u64 tick,
+                                        bool compute, bool snapshot);
+    static bool ToggleLocalLights();
+    static bool IgnoreLocalLights();
 
     static bool Supports(vk::Format format);
 
@@ -41,6 +51,12 @@ private:
         std::vector<u8> pixels;
         bool complete{};
     };
+    struct Producer {
+        u64 image_uid{}, shader{}, first_tick{}, last_tick{};
+        bool compute{};
+        unsigned count{};
+        std::optional<Stage> picture;
+    };
 
     explicit AndroidGraphicsCapture(std::filesystem::path archive);
     static void Complete(std::shared_ptr<AndroidGraphicsCapture> capture, Stage stage,
@@ -51,6 +67,9 @@ private:
     std::filesystem::path archive;
     u64 frame{};
     std::array<Checkpoint, static_cast<size_t>(Stage::Count)> checkpoints;
+    std::vector<Producer> producers;
+    unsigned producer_pictures{}, unrecorded_producers{};
+    u64 composite_scene_uid{};
     std::string presentation;
     std::mutex mutex;
     bool finished{}, writing{};

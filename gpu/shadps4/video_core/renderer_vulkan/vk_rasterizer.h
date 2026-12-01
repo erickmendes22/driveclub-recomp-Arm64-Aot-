@@ -327,8 +327,14 @@ private:
                                u32 binding);
     void CaptureSceneImage(AndroidGraphicsCapture& capture, AndroidGraphicsCapture::Stage stage,
                            VideoCore::ImageId id, vk::Format view_format, std::string context);
+    void TraceSceneDraw(const GraphicsPipeline* pipeline, const RenderState& state,
+                        u32 vertices);
+    void TraceSceneWrite(VideoCore::ImageId id, vk::Format view, u64 shader, bool compute,
+                         bool snapshot);
     bool scene_capture_binding{};
     std::array<SceneCaptureInput, 2> scene_capture_inputs{};
+    SceneCaptureInput scene_storage_output{};
+    u32 light_lists_original{}, light_lists_empty{};
 #endif
     u32 batch_draws{};
     u64 batch_tick{};
@@ -445,6 +451,9 @@ private:
     VideoCore::TextureCache texture_cache;
     // Host-only expansion: high-resolution tile lists must not overwrite guest allocations.
     std::unordered_map<VAddr, std::unique_ptr<VideoCore::Buffer>> lighting_lists;
+#ifdef __ANDROID__
+    std::unique_ptr<VideoCore::Buffer> empty_light_tiles;
+#endif
     struct LightingListBinding {
         const VideoCore::Buffer* buffer{}; // used only until this dispatch has been recorded
         VAddr guest{};

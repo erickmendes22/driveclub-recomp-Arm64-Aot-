@@ -19,6 +19,7 @@
 extern "C" int driveclub_runtime_main(int argc, char **argv);
 extern "C" void runtime_capture_set_screenshot_hook(int (*hook)(int enabled));
 extern "C" int bbgpu_android_graphics_capture(const char* archive);
+extern "C" int bbgpu_android_toggle_local_lights();
 
 namespace {
 JavaVM *vm;
@@ -449,6 +450,11 @@ extern "C" JNIEXPORT jint JNICALL Java_org_driveclub_port_GameActivity_graphicsC
     const int accepted = bbgpu_android_graphics_capture(path);
     env->ReleaseStringUTFChars(archive, path);
     return accepted;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_org_driveclub_port_GameActivity_toggleLocalLightsNative(JNIEnv*, jclass) {
+    return bbgpu_android_toggle_local_lights() != 0;
 }
 
 extern "C" JNIEXPORT void JNICALL Java_org_driveclub_port_GameActivity_inputNative(
