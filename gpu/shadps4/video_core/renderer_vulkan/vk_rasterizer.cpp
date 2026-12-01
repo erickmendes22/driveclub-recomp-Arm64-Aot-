@@ -1360,7 +1360,14 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const auto* capture_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
     const bool trace_composite = frame_display && cb_descs[0].first && capture_ps &&
                                  AndroidGraphicsCapture::WantsComposite();
-    if (trace_composite) {
+    const auto trace_root = AndroidGraphicsCapture::TraceTarget();
+    const bool trace_scene_copy = trace_root && capture_ps && cb_descs[0].first &&
+                                  regs.color_buffers[0].Address() == trace_root &&
+                                  capture_ps->pgm_hash == AndroidGraphicsCapture::SceneCopyShader;
+    const bool trace_origin = trace_root && capture_ps && cb_descs[0].first &&
+                              regs.color_buffers[0].Address() == AndroidGraphicsCapture::KnownSceneSource &&
+                              (regs.num_indices == 3 || regs.num_indices == 4 || regs.num_indices == 6);
+    if (trace_composite || trace_scene_copy || trace_origin) {
         scene_capture_inputs = {};
         scene_capture_binding = true;
     }
@@ -1383,10 +1390,27 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         return;
     }
 #ifdef __ANDROID__
-    u32 original_lights{}, empty_lights{};
+    u32 original_lights{}, empty_lights{}, bypasses{};
     if (frame_display && capture_ps && capture_ps->pgm_hash == 0xcf007151ull) {
         original_lights = std::exchange(light_lists_original, 0);
         empty_lights = std::exchange(light_lists_empty, 0);
+        bypasses = std::exchange(temporal_bypass_count, 0);
+    }
+    if ((trace_scene_copy || trace_origin) && scene_capture_inputs.front().id) {
+        const auto& input = scene_capture_inputs.front();
+        const auto& image = texture_cache.GetImage(input.id);
+        const auto capture = AndroidGraphicsCapture::Trace(trace_root);
+        const auto stage = trace_scene_copy ? AndroidGraphicsCapture::Stage::SourceCopyInput
+                                            : AndroidGraphicsCapture::Stage::SourceWriterInput;
+        if (capture && input.view_format == vk::Format::eB10G11R11UfloatPack32 &&
+            capture->Reserve(stage)) {
+            if (trace_scene_copy) {
+                capture->SetSourceUid(image.image_uid);
+            }
+            CaptureSceneImage(*capture, stage, input.id, input.view_format,
+                              fmt::format("before_ps={:#x} binding={} ticks={}",
+                                          capture_ps->pgm_hash, input.binding, scheduler.CurrentTick()));
+        }
     }
     std::shared_ptr<AndroidGraphicsCapture> scene_capture;
     std::string capture_context;
@@ -1396,6 +1420,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         scene_capture = AndroidGraphicsCapture::BeginComposite(
             display, scene.info.guest_address, scene.image_uid);
         if (scene_capture) {
+            scene_capture->SetTemporalTrial(bypasses, AndroidGraphicsCapture::BypassTemporal());
             capture_context = fmt::format("display={:#x} ps={:#x} draw_tick={} vertices={} "
                                           "local_light_lists_original={} local_light_lists_empty={}",
                                           display, capture_ps->pgm_hash, scheduler.CurrentTick(),
@@ -1660,7 +1685,8 @@ void Rasterizer::TraceSceneDraw(const GraphicsPipeline* pipeline, const RenderSt
     const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
     for (u32 slot = 0; slot < state.num_color_attachments; ++slot) {
         const auto& [id, desc] = cb_descs[slot];
-        if (!id || desc.info.guest_address != address ||
+        if (!id || (desc.info.guest_address != address &&
+                    desc.info.guest_address != AndroidGraphicsCapture::KnownSceneSource) ||
             desc.view_info.range.base.level != 0 || desc.view_info.range.base.layer != 0) {
             continue;
         }
@@ -1682,7 +1708,9 @@ void Rasterizer::TraceSceneWrite(VideoCore::ImageId id, vk::Format view, u64 sha
         return;
     }
     const u64 tick = scheduler.CurrentTick();
-    if (const auto stage = capture->RecordProducer(image.image_uid, shader, tick, compute, snapshot)) {
+    const bool source = image.info.guest_address != AndroidGraphicsCapture::TraceTarget();
+    if (const auto stage =
+            capture->RecordProducer(image.image_uid, shader, tick, compute, snapshot, source)) {
         auto context = fmt::format("{}={:#x} draw_tick={} other_bound_images=",
                                    compute ? "cs" : "ps", shader, tick);
         std::array<VideoCore::ImageId, 8> seen{};
@@ -1701,6 +1729,27 @@ void Rasterizer::TraceSceneWrite(VideoCore::ImageId id, vk::Format view, u64 sha
         }
         CaptureSceneImage(*capture, *stage, id, view, std::move(context));
     }
+}
+
+bool Rasterizer::CopyPastTemporal(VideoCore::ImageId input, VideoCore::ImageId output) {
+    auto& src = texture_cache.GetImage(input);
+    auto& dst = texture_cache.GetImage(output);
+    const auto& a = src.backing->image.image_ci;
+    const auto& b = dst.backing->image.image_ci;
+    constexpr auto hdr = vk::Format::eB10G11R11UfloatPack32;
+    if (src.scene_proxy || dst.scene_proxy || src.GetImage() == dst.GetImage() ||
+        a.imageType != vk::ImageType::e2D || b.imageType != vk::ImageType::e2D ||
+        a.format != hdr || b.format != hdr || a.extent != b.extent ||
+        a.samples != vk::SampleCountFlagBits::e1 || b.samples != vk::SampleCountFlagBits::e1 ||
+        a.arrayLayers != 1 || b.arrayLayers != 1 || a.mipLevels != 1 || b.mipLevels != 1 ||
+        !(a.usage & vk::ImageUsageFlagBits::eTransferSrc) ||
+        !(b.usage & vk::ImageUsageFlagBits::eTransferDst)) {
+        return false;
+    }
+    // The guest pass still runs, including its history, masks and depth writes.
+    // Replace only the color produced for the rest of this frame.
+    runtime.CopyImage(&src, &dst);
+    return true;
 }
 
 void Rasterizer::FindSceneCaptureInput(VideoCore::ImageId id, const VideoCore::ImageViewInfo& view,
@@ -1747,7 +1796,8 @@ void Rasterizer::CaptureSceneImage(AndroidGraphicsCapture& capture,
     const auto restore = subresources.empty() ? image.backing->state : subresources.front();
     context += fmt::format(" guest={:#x} uid={} view={} mip=0 layer=0",
                            image.info.guest_address, image.image_uid, vk::to_string(view_format));
-    if (backing.imageType != vk::ImageType::e2D ||
+    if (image.aspect_mask != vk::ImageAspectFlagBits::eColor ||
+        backing.imageType != vk::ImageType::e2D ||
         backing.samples != vk::SampleCountFlagBits::e1 ||
         !(backing.usage & vk::ImageUsageFlagBits::eTransferSrc) ||
         !AndroidGraphicsCapture::Supports(backing.format) ||
@@ -2176,6 +2226,31 @@ void Rasterizer::DispatchDirect() {
     DispatchRecord(pipeline);
 }
 
+u32 Rasterizer::GuestTemporalOutput(const Shader::Info& cs) {
+    const auto format = [&](u32 i) {
+        return texture_cache.GetImage(bound_images[i]).info.pixel_format;
+    };
+    constexpr auto hdr = vk::Format::eB10G11R11UfloatPack32;
+    const auto count = bound_images.size();
+    if (count < 6 || count > 8 || cs.images.size() != count ||
+        format(0) != hdr || format(1) != vk::Format::eR8G8B8A8Unorm ||
+        format(2) != vk::Format::eR32Sfloat || format(count - 1) != vk::Format::eR32Sfloat) {
+        return 0;
+    }
+    // Menu cameras may add one or two R8 outputs before the HDR result.
+    if ((count == 7 &&
+         ((format(3) != vk::Format::eR8Srgb && format(3) != vk::Format::eR8Uint) ||
+          format(5) != hdr)) ||
+        (count == 8 && (format(3) != vk::Format::eR8Srgb || !cs.images[3].is_written ||
+                        format(4) != vk::Format::eR8Uint || cs.images[4].is_written ||
+                        format(6) != hdr))) {
+        return 0;
+    }
+    const u32 out = count == 8 ? 5 : count == 7 ? 4 :
+        cs.images[3].is_written ? 3 : cs.images[4].is_written ? 4 : 0;
+    return out && cs.images[out].is_written && format(out) == hdr ? out : 0;
+}
+
 void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     buffer_cache.ApplyQueuedStores();
     fg_in_display = false;
@@ -2276,6 +2351,64 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         return;
     }
 
+    const bool upscaler_temporal = drive_aa->Active() && fg_depth;
+#ifdef __ANDROID__
+    const bool temporal_test = AndroidGraphicsCapture::BypassTemporal();
+    const bool trace_temporal = AndroidGraphicsCapture::TraceTarget() != 0;
+    const bool want_temporal = upscaler_temporal || temporal_test || trace_temporal;
+#else
+    const bool want_temporal = upscaler_temporal;
+#endif
+    const u32 aa_out = want_temporal ? GuestTemporalOutput(cs) : 0;
+#ifdef __ANDROID__
+    const bool main_temporal = [&] {
+        if (!aa_out || cs.images[0].is_written) {
+            return false;
+        }
+        const auto& size = texture_cache.GetImage(bound_images[0]).info.size;
+        return size.width == BbFrame::scene_w.load(std::memory_order_relaxed) &&
+               size.height == BbFrame::scene_h.load(std::memory_order_relaxed);
+    }();
+    using CaptureStage = AndroidGraphicsCapture::Stage;
+    const auto temporal_capture = trace_temporal && main_temporal ? AndroidGraphicsCapture::Trace()
+                                                                  : nullptr;
+    const auto capture_temporal = [&](CaptureStage checkpoint, u32 image_index) {
+        if (temporal_capture && temporal_capture->Reserve(checkpoint)) {
+            const auto id = bound_images[image_index];
+            const auto format = texture_cache.GetImage(id).info.pixel_format;
+            CaptureSceneImage(*temporal_capture, checkpoint, id, format,
+                              fmt::format("cs={:#x} slot={} tick={}", cs.pgm_hash, image_index,
+                                          scheduler.CurrentTick()));
+        }
+    };
+    capture_temporal(CaptureStage::TemporalInput, 0);
+    capture_temporal(CaptureStage::TemporalMotion, 1);
+    capture_temporal(CaptureStage::TemporalDepth, 2);
+    if (scene_storage_output.id && !temporal_capture && cs.images.size() == bound_images.size()) {
+        const auto& output = texture_cache.GetImage(scene_storage_output.id);
+        if (output.info.guest_address == AndroidGraphicsCapture::KnownSceneSource) {
+            for (size_t slot = 0; slot < bound_images.size(); ++slot) {
+                const auto id = bound_images[slot];
+                if (cs.images[slot].is_written || id == scene_storage_output.id) {
+                    continue;
+                }
+                const auto& input = texture_cache.GetImage(id);
+                constexpr auto hdr = vk::Format::eB10G11R11UfloatPack32;
+                if (input.info.size == output.info.size && input.info.pixel_format == hdr &&
+                    !input.scene_proxy) {
+                    if (auto capture = AndroidGraphicsCapture::Trace();
+                        capture && capture->Reserve(CaptureStage::SourceWriterInput)) {
+                        CaptureSceneImage(*capture, CaptureStage::SourceWriterInput, id, hdr,
+                                          fmt::format("before_cs={:#x} slot={} tick={}",
+                                                      cs.pgm_hash, slot, scheduler.CurrentTick()));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+#endif
+
     if (needs_barrier) {
         runtime.FlushBarriers();
     }
@@ -2301,75 +2434,54 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     });
     DebugState.IncDispatch();
 #ifdef __ANDROID__
+    capture_temporal(CaptureStage::TemporalOutput, aa_out);
+    if (temporal_test && !upscaler_temporal && main_temporal &&
+        CopyPastTemporal(bound_images[0], bound_images[aa_out])) {
+        ++temporal_bypass_count;
+    }
     if (scene_storage_output.id) {
         TraceSceneWrite(scene_storage_output.id, scene_storage_output.view_format,
                         cs.pgm_hash, true, true);
     }
 #endif
 
-    // The game's temporal anti-aliasing pass: FSR or DLSS replaces its result.
-    if (drive_aa->Active() && fg_depth) {
-        const auto format = [&](u32 i) {
-            return texture_cache.GetImage(bound_images[i]).info.pixel_format;
-        };
-        constexpr auto hdr = vk::Format::eB10G11R11UfloatPack32;
-        const u32 image_count = static_cast<u32>(bound_images.size());
-        if ((image_count == 6 || image_count == 7 || image_count == 8) && cs.images.size() == image_count &&
-            format(0) == hdr && format(1) == vk::Format::eR8G8B8A8Unorm &&
-            format(2) == vk::Format::eR32Sfloat &&
-            format(image_count - 1) == vk::Format::eR32Sfloat) {
-            // Menu cameras use one or two R8 masks before the HDR result. The
-            // eight-image variant appears across pre-race camera fade transitions.
-            // Keep the game's dispatch so it still produces masks for later passes.
-            const bool one_mask = image_count == 7;
-            const bool two_masks = image_count == 8;
-            const bool valid_mask = image_count == 6 ||
-                (one_mask &&
-                 (format(3) == vk::Format::eR8Srgb || format(3) == vk::Format::eR8Uint) &&
-                 format(5) == hdr) ||
-                (two_masks && format(3) == vk::Format::eR8Srgb && cs.images[3].is_written &&
-                 format(4) == vk::Format::eR8Uint && !cs.images[4].is_written &&
-                 format(6) == hdr);
-            const u32 out = two_masks ? 5 : one_mask ? 4 :
-                cs.images[3].is_written ? 3 : cs.images[4].is_written ? 4 : 0;
-            if (valid_mask && out && cs.images[out].is_written && format(out) == hdr) {
-                DriveAA::DcInputs dc_inputs{};
-                bool dc_ok = false;
-                if (cs.buffers.size() >= 3 &&
-                    !cs.buffers[0].IsSpecial() && !cs.buffers[1].IsSpecial() && !cs.buffers[2].IsSpecial()) {
-                    const u64 alignment = instance.StorageMinAlignment();
-                    dc_ok = true;
-                    for (u32 b = 0; b < 3; ++b) {
-                        const auto sharp = cs.buffers[b].GetSharp(cs);
-                        const VAddr addr = sharp.base_address;
-                        const u32 size = sharp.GetSize();
-                        if (!addr || !size) {
-                            dc_ok = false;
-                            break;
-                        }
-                        auto [buf, offset] = buffer_cache.ObtainBuffer(addr, size, false);
-                        if (!buf) {
-                            dc_ok = false;
-                            break;
-                        }
-                        const u64 offset_aligned = Common::AlignDown(offset, alignment);
-                        const u64 adjust = offset - offset_aligned;
-                        dc_inputs.buffers[b] = {
-                            .buffer = buf->Handle(),
-                            .offset = offset_aligned,
-                            .size = size + adjust,
-                        };
-                        dc_inputs.dword_offsets[b] = static_cast<u32>(adjust / 4);
-                    }
-                    if (dc_ok && memory->IsValidGpuMapping(cs.buffers[0].GetSharp(cs).base_address, 0)) {
-                        const auto* f0 = reinterpret_cast<const float*>(cs.buffers[0].GetSharp(cs).base_address);
-                        dc_inputs.tan_half_fov_y = f0[93];
-                    }
+    // The optional port upscaler can replace the game's native temporal result.
+    if (upscaler_temporal && aa_out) {
+        DriveAA::DcInputs dc_inputs{};
+        bool dc_ok = false;
+        if (cs.buffers.size() >= 3 &&
+            !cs.buffers[0].IsSpecial() && !cs.buffers[1].IsSpecial() && !cs.buffers[2].IsSpecial()) {
+            const u64 alignment = instance.StorageMinAlignment();
+            dc_ok = true;
+            for (u32 b = 0; b < 3; ++b) {
+                const auto sharp = cs.buffers[b].GetSharp(cs);
+                const VAddr addr = sharp.base_address;
+                const u32 size = sharp.GetSize();
+                if (!addr || !size) {
+                    dc_ok = false;
+                    break;
                 }
-                drive_aa->OnTaa(bound_images[0], fg_depth, bound_images[out], bound_images[1],
-                                dc_ok ? &dc_inputs : nullptr);
+                auto [buf, offset] = buffer_cache.ObtainBuffer(addr, size, false);
+                if (!buf) {
+                    dc_ok = false;
+                    break;
+                }
+                const u64 offset_aligned = Common::AlignDown(offset, alignment);
+                const u64 adjust = offset - offset_aligned;
+                dc_inputs.buffers[b] = {
+                    .buffer = buf->Handle(),
+                    .offset = offset_aligned,
+                    .size = size + adjust,
+                };
+                dc_inputs.dword_offsets[b] = static_cast<u32>(adjust / 4);
+            }
+            if (dc_ok && memory->IsValidGpuMapping(cs.buffers[0].GetSharp(cs).base_address, 0)) {
+                const auto* f0 = reinterpret_cast<const float*>(cs.buffers[0].GetSharp(cs).base_address);
+                dc_inputs.tan_half_fov_y = f0[93];
             }
         }
+        drive_aa->OnTaa(bound_images[0], fg_depth, bound_images[aa_out], bound_images[1],
+                        dc_ok ? &dc_inputs : nullptr);
     }
 
     ResetBindings(true);
@@ -4421,7 +4533,9 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             if (trace_textures && !is_storage && !binding.is_target && view == *image_view.image_view) {
                 FindSceneCaptureInput(image_id, image_view.info, binding_index);
             }
-            if (trace_storage && is_storage && image.info.guest_address == trace_storage &&
+            if (trace_storage && is_storage &&
+                (image.info.guest_address == trace_storage ||
+                 image.info.guest_address == AndroidGraphicsCapture::KnownSceneSource) &&
                 image_view.info.range.base.level == 0 && image_view.info.range.base.layer == 0 &&
                 view == *image_view.image_view) {
                 scene_storage_output = {image_id, image_view.info.format, binding_index, 0};

@@ -20,12 +20,14 @@ class Scheduler;
 class AndroidGraphicsCapture : public std::enable_shared_from_this<AndroidGraphicsCapture> {
 public:
     enum class Stage { Scene, SceneAux, Composite, Game, Port, Swapchain,
-                       Producer0, Producer1, Producer2, Producer3, Count };
+                       SourceCopyInput, TemporalInput, TemporalOutput, TemporalDepth,
+                       TemporalMotion, SourceWriterInput, Producer0, Producer1, Producer2, Producer3,
+                       SourceProducer0, SourceProducer1, SourceProducer2, SourceProducer3, Count };
     static bool Request(std::filesystem::path archive);
     static int Status();
     static bool WantsComposite();
     static VAddr TraceTarget();
-    static std::shared_ptr<AndroidGraphicsCapture> Trace(VAddr address);
+    static std::shared_ptr<AndroidGraphicsCapture> Trace(VAddr address = 0);
     static std::shared_ptr<AndroidGraphicsCapture> BeginComposite(VAddr display_address,
                                                                  VAddr scene_address, u64 scene_uid);
     static std::shared_ptr<AndroidGraphicsCapture> Take(u64 frame, VAddr display_address);
@@ -35,11 +37,17 @@ public:
               vk::Format format, vk::Extent2D extent, std::string context);
     void Skip(Stage stage, std::string reason);
     void Finish(std::string presentation);
+    bool Reserve(Stage stage);
+    void SetSourceUid(u64 uid);
+    void SetTemporalTrial(u32 applied, bool using_spatial);
 
     std::optional<Stage> RecordProducer(u64 image_uid, u64 shader, u64 tick,
-                                        bool compute, bool snapshot);
-    static bool ToggleLocalLights();
+                                        bool compute, bool snapshot, bool source = false);
+    static constexpr u64 SceneCopyShader = 0x9eff1777ull;
+    static constexpr VAddr KnownSceneSource = 0x50078c0000ull;
+    static void SetTrial(int mode);
     static bool IgnoreLocalLights();
+    static bool BypassTemporal();
 
     static bool Supports(vk::Format format);
 
@@ -54,6 +62,7 @@ private:
     struct Producer {
         u64 image_uid{}, shader{}, first_tick{}, last_tick{};
         bool compute{};
+        bool source{};
         unsigned count{};
         std::optional<Stage> picture;
     };
@@ -68,8 +77,11 @@ private:
     u64 frame{};
     std::array<Checkpoint, static_cast<size_t>(Stage::Count)> checkpoints;
     std::vector<Producer> producers;
-    unsigned producer_pictures{}, unrecorded_producers{};
-    u64 composite_scene_uid{};
+    std::array<unsigned, 2> producer_pictures{};
+    unsigned unrecorded_producers{};
+    u64 composite_scene_uid{}, source_uid{};
+    u32 reserved{}, temporal_applied{};
+    bool spatial_trial{};
     std::string presentation;
     std::mutex mutex;
     bool finished{}, writing{};

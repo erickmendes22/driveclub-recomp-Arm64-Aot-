@@ -17,6 +17,7 @@ import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.PopupMenu;
 import android.widget.Toast;
 import java.io.File;
 import java.nio.file.Files;
@@ -30,7 +31,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private static native void inputNative(int buttons, float lx, float ly, float rx, float ry, float l2, float r2);
     private static native double[] performanceNative();
     private static native int graphicsCaptureNative(String archive);
-    private static native boolean toggleLocalLightsNative();
+    private static native void graphicsTrialNative(int mode);
     private boolean started, loaded;
     private volatile boolean ending;
     private ScreenshotPolicy screenshotPolicy;
@@ -69,17 +70,10 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         hudToggle = new OverlayButton(this, "HUD", "Alterar indicador de desempenho");
         top.addView(hudToggle);
         Button capture = new OverlayButton(this, "Quadro",
-                "Capturar quadro. Mantenha pressionado para alternar o teste de iluminação local.");
+                "Capturar quadro. Mantenha pressionado para abrir os testes gráficos.");
         capture.setOnClickListener(v -> captureGraphics(capture));
         capture.setOnLongClickListener(v -> {
-            if (loaded && started && !ending) {
-                boolean suppressed = toggleLocalLightsNative();
-                capture.setText(suppressed ? "Quadro A/B" : "Quadro");
-                String message = suppressed ? "Teste A/B com luzes locais desativadas."
-                                            : "Luzes locais restauradas.";
-                log.write("Quadro", message);
-                Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
-            }
+            if (loaded && started && !ending) showGraphicsTrials(capture);
             return true;
         });
         top.addView(capture);
@@ -138,6 +132,22 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }
+    private void showGraphicsTrials(Button capture) {
+        PopupMenu menu = new PopupMenu(this, capture);
+        menu.getMenu().add(0, 0, 0, "Renderização padrão");
+        menu.getMenu().add(0, 2, 1, "Testar sem AA temporal");
+        menu.getMenu().add(0, 1, 2, "Testar sem luzes locais");
+        menu.setOnMenuItemClickListener(item -> {
+            int mode = item.getItemId();
+            graphicsTrialNative(mode);
+            capture.setText(mode == 0 ? "Quadro" : mode == 2 ? "Quadro TAA" : "Quadro luzes");
+            log.write("Quadro", item.getTitle().toString());
+            Toast.makeText(this, item.getTitle(), Toast.LENGTH_SHORT).show();
+            return true;
+        });
+        menu.show();
+    }
+
     private void captureGraphics(Button button) {
         if (!loaded || !started || ending) return;
         if ((getWindow().getAttributes().flags & WindowManager.LayoutParams.FLAG_SECURE) != 0) {

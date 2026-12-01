@@ -27,17 +27,25 @@ std::mutex request_mutex;
 std::shared_ptr<AndroidGraphicsCapture> pending_capture;
 std::atomic<bool> wants_composite{};
 std::atomic<VAddr> trace_target{};
-std::atomic<bool> ignore_local_lights{};
+std::atomic<int> trial{};
 VAddr composite_display{};
 unsigned unmatched_flips{};
 std::atomic<int> status{0}; // 0 idle, 1 pending, 2 stored, -1 failed
 constexpr std::array names{"00-cena-entrada.png", "00-cena-auxiliar.png", "00-composicao.png",
                            "01-jogo.png", "02-port.png", "03-swapchain.png",
-                           "passo-1.png", "passo-2.png", "passo-3.png", "passo-4.png"};
+                           "04-entrada-9eff1777.png", "05-temporal-entrada.png",
+                           "06-temporal-saida.png", "07-temporal-profundidade.png",
+                           "08-temporal-movimento.png", "09-origem-entrada.png",
+                           "passo-1.png", "passo-2.png",
+                           "passo-3.png", "passo-4.png", "origem-1.png", "origem-2.png",
+                           "origem-3.png", "origem-4.png"};
 static_assert(names.size() == static_cast<size_t>(AndroidGraphicsCapture::Stage::Count));
+static_assert(names.size() < 32);
+constexpr size_t first_optional = static_cast<size_t>(AndroidGraphicsCapture::Stage::SourceCopyInput);
 constexpr size_t first_producer = static_cast<size_t>(AndroidGraphicsCapture::Stage::Producer0);
+constexpr size_t first_source = static_cast<size_t>(AndroidGraphicsCapture::Stage::SourceProducer0);
 
-enum class Packing { Rgba, Bgra, Rgb10, Bgr10, Rgb111110, Rgba16f, Unknown };
+enum class Packing { Rgba, Bgra, Rgb10, Bgr10, Rgb111110, Rgba16f, DepthPreview, Unknown };
 
 Packing ColorPacking(vk::Format format) {
     switch (format) {
@@ -57,6 +65,8 @@ Packing ColorPacking(vk::Format format) {
         return Packing::Rgb111110;
     case vk::Format::eR16G16B16A16Sfloat:
         return Packing::Rgba16f;
+    case vk::Format::eR32Sfloat:
+        return Packing::DepthPreview;
     default:
         return Packing::Unknown;
     }
@@ -91,6 +101,13 @@ std::vector<u8> MakeRgb(const std::vector<u8>& pixels, vk::Format format) {
                 const u32 half = src[2 * c] | (u32(src[2 * c + 1]) << 8);
                 dst[c] = half & 0x8000 ? 0 : PreviewFloat(half, 10);
             }
+        } else if (packing == Packing::DepthPreview) {
+            float depth;
+            std::memcpy(&depth, src, sizeof(depth));
+            const float normalized = depth > 0.0f && std::isfinite(depth)
+                                         ? std::clamp((24.0f + std::log2(depth)) / 24.0f, 0.0f, 1.0f)
+                                         : 0.0f;
+            std::fill_n(dst, 3, u8(std::lround(normalized * 255.0f)));
         } else {
             u32 word{};
             std::memcpy(&word, src, sizeof(word));
@@ -145,7 +162,9 @@ VAddr AndroidGraphicsCapture::TraceTarget() {
 
 std::shared_ptr<AndroidGraphicsCapture> AndroidGraphicsCapture::Trace(VAddr address) {
     std::scoped_lock lock{request_mutex};
-    return address && address == TraceTarget() ? pending_capture : nullptr;
+    const auto root = TraceTarget();
+    return root && (!address || address == root || address == KnownSceneSource) ? pending_capture
+                                                                                 : nullptr;
 }
 
 std::shared_ptr<AndroidGraphicsCapture> AndroidGraphicsCapture::BeginComposite(
@@ -184,7 +203,7 @@ std::shared_ptr<AndroidGraphicsCapture> AndroidGraphicsCapture::Take(u64 frame, 
             return {};
         }
         // An unrelated buffer or a menu must never supply another frame's internal images.
-        if (recorded_display && recorded_display != display_address) {
+        if (!recorded_display || recorded_display != display_address) {
             capture = std::shared_ptr<AndroidGraphicsCapture>{
                 new AndroidGraphicsCapture{std::move(pending_capture->archive)}};
             pending_capture.reset();
@@ -209,35 +228,57 @@ std::shared_ptr<AndroidGraphicsCapture> AndroidGraphicsCapture::Take(u64 frame, 
     return capture;
 }
 
-bool AndroidGraphicsCapture::ToggleLocalLights() {
-    bool old = ignore_local_lights.load();
-    while (!ignore_local_lights.compare_exchange_weak(old, !old)) {}
-    std::printf("GPU_FRAME_CAPTURE local_light_test=%s\n", old ? "original" : "empty_tile_lists");
+void AndroidGraphicsCapture::SetTrial(int mode) {
+    trial.store(std::clamp(mode, 0, 2), std::memory_order_relaxed);
+    std::printf("GPU_FRAME_CAPTURE trial=%d\n", trial.load(std::memory_order_relaxed));
     std::fflush(stdout);
-    return !old;
 }
 
 bool AndroidGraphicsCapture::IgnoreLocalLights() {
-    return ignore_local_lights.load(std::memory_order_relaxed);
+    return trial.load(std::memory_order_relaxed) == 1;
+}
+
+bool AndroidGraphicsCapture::BypassTemporal() {
+    return trial.load(std::memory_order_relaxed) == 2;
+}
+
+bool AndroidGraphicsCapture::Reserve(Stage stage) {
+    const u32 bit = 1u << static_cast<u32>(stage);
+    if (reserved & bit) {
+        return false;
+    }
+    reserved |= bit;
+    return true;
+}
+
+void AndroidGraphicsCapture::SetSourceUid(u64 uid) {
+    source_uid = uid;
+}
+
+void AndroidGraphicsCapture::SetTemporalTrial(u32 applied, bool requested) {
+    temporal_applied = applied;
+    spatial_trial = requested;
 }
 
 std::optional<AndroidGraphicsCapture::Stage> AndroidGraphicsCapture::RecordProducer(
-    u64 image_uid, u64 shader, u64 tick, bool compute, bool snapshot) {
+    u64 image_uid, u64 shader, u64 tick, bool compute, bool snapshot, bool source) {
     if (!producers.empty() && producers.back().image_uid == image_uid &&
         producers.back().shader == shader && producers.back().compute == compute) {
         ++producers.back().count;
         producers.back().last_tick = tick;
         return {};
     }
-    if (producers.size() == 48) {
+    if (producers.size() == 96) {
         ++unrecorded_producers;
         return {};
     }
     std::optional<Stage> photo;
-    if (snapshot && producer_pictures < names.size() - first_producer) {
-        photo = static_cast<Stage>(first_producer + producer_pictures++);
+    auto& count = producer_pictures[source];
+    if (snapshot && count < first_source - first_producer) {
+        photo = static_cast<Stage>((source ? first_source : first_producer) + count++);
+        Reserve(*photo);
     }
-    producers.push_back({image_uid, shader, tick, tick, compute, 1, photo});
+    producers.push_back({image_uid, shader, tick, tick, compute, source, 1, photo});
     return photo;
 }
 
@@ -300,11 +341,14 @@ void AndroidGraphicsCapture::Finish(std::string result) {
 void AndroidGraphicsCapture::MaybeWrite(std::shared_ptr<AndroidGraphicsCapture> capture) {
     {
         std::scoped_lock lock{capture->mutex};
-        if (!capture->finished || capture->writing ||
-            !std::ranges::all_of(
-                std::span{capture->checkpoints}.first(first_producer + capture->producer_pictures),
-                &Checkpoint::complete)) {
+        if (!capture->finished || capture->writing) {
             return;
+        }
+        for (size_t i = 0; i < capture->checkpoints.size(); ++i) {
+            if ((i < first_optional || (capture->reserved & (1u << i))) &&
+                !capture->checkpoints[i].complete) {
+                return;
+            }
         }
         capture->writing = true;
     }
@@ -315,7 +359,7 @@ void AndroidGraphicsCapture::Write(std::shared_ptr<AndroidGraphicsCapture> captu
     auto temporary = capture->archive;
     temporary += ".tmp";
     std::ostringstream description;
-    description << "schema=3\ncontent_frame=" << capture->frame << '\n'
+    description << "schema=4\ncontent_frame=" << capture->frame << '\n'
                 << "presentation=" << capture->presentation << '\n'
                 << "00-cena-entrada: textura principal lida pelo primeiro passe de composicao encontrado\n"
                 << "00-cena-auxiliar: segunda textura de cena do mesmo passe, quando disponivel\n"
@@ -323,12 +367,25 @@ void AndroidGraphicsCapture::Write(std::shared_ptr<AndroidGraphicsCapture> captu
                 << "01-jogo: entrada selecionada para o processamento final do port\n"
                 << "02-port: saida do port antes da escala e das barras da janela\n"
                 << "03-swapchain: imagem entregue a fila Vulkan de apresentacao\n"
+                << "04-entrada-9eff1777: textura HDR efetivamente ligada antes do draw\n"
+                << "05-temporal-entrada / 06-temporal-saida: antes e depois do dispatch do jogo\n"
+                << "07-temporal-profundidade: previa logaritmica da textura R32F lida pelo shader\n"
+                << "08-temporal-movimento: RGB da textura de movimento lida pelo shader\n"
+                << "09-origem-entrada: HDR lido antes de um escritor da textura de origem\n"
+                << "origem: draws/dispatches que escreveram a textura lida por 9eff1777\n"
                 << "Texturas float usam sqrt(linear/(1+linear)) em PNG, demais formatos usam os valores armazenados.\n"
                 << "As imagens internas exigem leitura GPU e podem alterar o agrupamento de passes.\n";
-    description << "producer_trace_matching_uid=" << capture->composite_scene_uid
+    description << "temporal_trial_requested=" << capture->spatial_trial
+                << " temporal_bypass_applied=" << capture->temporal_applied << '\n'
+                << "producer_trace_matching_uid=" << capture->composite_scene_uid
+                << " source_trace_matching_uid=" << capture->source_uid
                 << " omitted_events=" << capture->unrecorded_producers << '\n';
+    const auto matches = [&](const Producer& producer) {
+        return producer.image_uid == (producer.source ? capture->source_uid
+                                                       : capture->composite_scene_uid);
+    };
     for (const auto& producer : capture->producers) {
-        if (producer.image_uid != capture->composite_scene_uid) {
+        if (!matches(producer)) {
             continue;
         }
         description << (producer.compute ? "cs=" : "ps=") << std::hex << producer.shader
@@ -348,12 +405,15 @@ void AndroidGraphicsCapture::Write(std::shared_ptr<AndroidGraphicsCapture> captu
         for (size_t stage = 0; stage < names.size(); ++stage) {
             if (stage >= first_producer &&
                 std::ranges::none_of(capture->producers, [&](const auto& producer) {
-                    return producer.image_uid == capture->composite_scene_uid &&
-                           producer.picture == static_cast<Stage>(stage);
+                    return matches(producer) && producer.picture == static_cast<Stage>(stage);
                 })) {
                 continue;
             }
             auto& checkpoint = capture->checkpoints[stage];
+            if (stage >= first_optional && !(capture->reserved & (1u << stage))) {
+                description << names[stage] << " saved=0 not observed in this frame\n";
+                continue;
+            }
             bool saved = false;
             if (!checkpoint.pixels.empty()) {
                 auto rgb = MakeRgb(checkpoint.pixels, checkpoint.format);
@@ -395,7 +455,7 @@ extern "C" int bbgpu_android_graphics_capture(const char* archive) {
     return archive ? Vulkan::AndroidGraphicsCapture::Request(archive)
                    : Vulkan::AndroidGraphicsCapture::Status();
 }
-extern "C" int bbgpu_android_toggle_local_lights() {
-    return Vulkan::AndroidGraphicsCapture::ToggleLocalLights();
+extern "C" void bbgpu_android_graphics_trial(int mode) {
+    Vulkan::AndroidGraphicsCapture::SetTrial(mode);
 }
 #endif

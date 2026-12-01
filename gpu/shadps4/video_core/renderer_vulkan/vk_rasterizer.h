@@ -331,11 +331,14 @@ private:
                         u32 vertices);
     void TraceSceneWrite(VideoCore::ImageId id, vk::Format view, u64 shader, bool compute,
                          bool snapshot);
+    bool CopyPastTemporal(VideoCore::ImageId input, VideoCore::ImageId output);
     bool scene_capture_binding{};
     std::array<SceneCaptureInput, 2> scene_capture_inputs{};
     SceneCaptureInput scene_storage_output{};
     u32 light_lists_original{}, light_lists_empty{};
+    u32 temporal_bypass_count{};
 #endif
+    u32 GuestTemporalOutput(const Shader::Info& cs);
     u32 batch_draws{};
     u64 batch_tick{};
     /// Everything of a direct draw after the pipeline selection (GPU thread or stage B).
