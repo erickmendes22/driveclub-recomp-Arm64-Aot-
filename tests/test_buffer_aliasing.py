@@ -246,6 +246,8 @@ public:
     struct AccessMemo { u64 resource, start, end; u32 epoch, access; };
     std::array<AccessMemo, 512> access_memo{};
     u32 access_epoch = 1;
+    void (*sparse_write_hook)(void*, VAddr, u64) = nullptr;
+    void* sparse_write_context = nullptr;
 };
 @RUNTIME@
 }
@@ -307,6 +309,25 @@ int main(int argc, char** argv) {
         runtime.CopyBuffer(&buffer, &buffer, empty);
         runtime.scheduler.Drain();
         Require(Test::copies == 0 && runtime.staging_pool.requests.empty(), "empty copy allocated or dispatched");
+    });
+    run("readback invalidation follows sparse writes even on memo hits", [] {
+        Runtime runtime;
+        Buffer old(8192, MemoryType::Sparse, 0x6000);
+        Buffer migrated(16384, MemoryType::Sparse, 0x4000, old.backing);
+        Buffer ordinary(64);
+        std::vector<std::pair<VAddr, u64>> writes;
+        runtime.sparse_write_context = &writes;
+        runtime.sparse_write_hook = [](void* context, VAddr address, u64 size) {
+            static_cast<decltype(writes)*>(context)->emplace_back(address, size);
+        };
+        constexpr auto copy = vk::PipelineStageFlagBits2::eCopy;
+        constexpr auto write = vk::AccessFlagBits2::eTransferWrite;
+        runtime.AccessBuffer(&old, 32, 16, copy, write);
+        runtime.AccessBuffer(&migrated, 0x2020, 16, copy, write);
+        runtime.AccessBuffer(&ordinary, 32, 16, copy, write);
+        runtime.AccessBuffer(&old, 32, 16, copy, vk::AccessFlagBits2::eTransferRead);
+        Require(writes == std::vector<std::pair<VAddr, u64>>{{0x6020, 16}, {0x6020, 16}},
+                "a real sparse write missed invalidation or a read invalidated the copy");
     });
     run("migration actual copy barrier", [] {
         Runtime runtime; Buffer upload(64), output(64);

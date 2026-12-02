@@ -80,6 +80,7 @@ struct DrawIndirectParams {
 
 namespace AmdGpu {
 union Regs;
+struct ComputeProgram;
 }
 
 namespace Vulkan {
@@ -88,6 +89,7 @@ namespace Vulkan {
 /// (PipelineCache::sel); draw-preparation workers use their own with their register copies.
 struct PipelineSelection {
     const AmdGpu::Regs* regs{};
+    const AmdGpu::ComputeProgram* compute_program{};
     std::array<Shader::RuntimeInfo, MaxShaderStages> runtime_infos{};
     std::array<const Shader::Info*, MaxShaderStages> infos{};
     std::array<vk::ShaderModule, MaxShaderStages> modules{};
@@ -155,7 +157,7 @@ public:
         return used_prepared;
     }
 
-    const ComputePipeline* GetComputePipeline();
+    const ComputePipeline* GetComputePipeline(const AmdGpu::ComputeProgram& program);
 
     using Result = std::tuple<const Shader::Info*, vk::ShaderModule, u64>;
     Result GetProgram(PipelineSelection& sel, Shader::HwStage stage, Shader::SwStage l_stage,

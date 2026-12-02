@@ -175,7 +175,16 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
                     arena_host_visible ? "yes" : "no");
         // bbport: copies of hot readback windows at the end of the submission that wrote them (BB_READBACK_EARLY=0: off).
         const char* early = std::getenv("BB_READBACK_EARLY");
+#ifdef __ANDROID__
+        early_readback = !early || early[0] != '0';
+#else
         early_readback = !(early && early[0] == '0') && !arena_host_visible;
+#endif
+        if (early_readback) {
+            runtime.SetSparseWriteHook([](void* context, VAddr addr, u64 size) {
+                static_cast<BufferCache*>(context)->InvalidateEarlyReadbacks(addr, size);
+            }, this);
+        }
         std::printf("GPU: early readback copies at submission end: %s\n", early_readback ? "on" : "off");
         // bbport: BB_EARLY_BINDING_GUARD=0: early copies may be taken by a submission made inside a binding.
         const char* guard = std::getenv("BB_EARLY_BINDING_GUARD");
@@ -245,6 +254,7 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
 
 BufferCache::~BufferCache() {
     g_bb_cache = nullptr;
+    runtime.SetSparseWriteHook(nullptr, nullptr);
     if (guard_memory) {
         instance.GetDevice().freeMemory(guard_memory);
     }
@@ -292,13 +302,18 @@ void BufferCache::ExtendWriteFault(VAddr device_addr) {
     memory_tracker->ExtendWriteFault(Common::AlignDown(device_addr, window), window);
 }
 
-// bbport: BB_READBACK_WINDOW_KB (power of two, 16-4096, default 512): the unit of an offloaded readback, of its wait
+// bbport: BB_READBACK_WINDOW_KB (power of two, 16-4096): the unit of an offloaded readback, of its wait
 // and of the early copies. A read waits for every GPU write recorded in its window, and an early copy is dropped when
 // anything else in the window is written: DriveClub reads a 4-byte count 8 KB below a compute shader's output that
 // is rewritten every frame. The GPU write sequence that validates early copies is per 16 KB (region_manager.h).
 static const u64 READBACK_WINDOW_SIZE = [] {
     const char* env = std::getenv("BB_READBACK_WINDOW_KB");
-    const u64 kib = env ? std::strtoull(env, nullptr, 10) : 512;
+#ifdef __ANDROID__
+    constexpr u64 default_kib = 64;
+#else
+    constexpr u64 default_kib = 512;
+#endif
+    const u64 kib = env ? std::strtoull(env, nullptr, 10) : default_kib;
     return std::bit_ceil(std::clamp<u64>(kib, 16, 4096)) * 1024;
 }();
 
@@ -409,20 +424,16 @@ u64 BufferCache::CollectDownloads(const Buffer* arena, VAddr device_addr, u64 si
 }
 
 void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size) {
-    if (lazy_readback_tick >= scheduler.CurrentTick()) {
-        scheduler.Flush(); // a lazy readback in the range would otherwise wait for this thread to submit
-    }
     {
         // A pending offloaded readback owns the GPU modified pages of its window until it finishes.
         std::unique_lock lk{readback_mutex};
+        if (IsReadbackPending(device_addr, size) && lazy_readback_tick >= scheduler.CurrentTick()) {
+            lk.unlock();
+            scheduler.Flush();
+            lk.lock();
+        }
         readback_cv.wait(lk, [&] { return !IsReadbackPending(device_addr, size); });
         MergeReadbackReturns();
-    }
-    if (!early_readbacks.empty()) {
-        for (VAddr w = Common::AlignDown(device_addr, READBACK_WINDOW_SIZE); w < device_addr + size;
-             w += READBACK_WINDOW_SIZE) {
-            DropEarlyReadback(w);
-        }
     }
     ApplyQueuedStores();
     DownloadCopies copies;
@@ -430,6 +441,32 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
     const u64 total_size_bytes = CollectDownloads(arena, device_addr, size, copies);
     if (total_size_bytes == 0) {
         return;
+    }
+    if (early_readback && size == READBACK_WINDOW_SIZE && device_addr % READBACK_WINDOW_SIZE == 0) {
+        NoteReadbackDemand(device_addr);
+        if (auto early = TakeEarlyReadback(device_addr, arena_base, copies)) {
+            // The copy already belongs to an earlier submission. It never forces
+            // submission of the recording thread's current work.
+            if (!scheduler.IsFree(early->tick)) {
+#ifdef __ANDROID__
+                BbAndroidPerf::prefetched_readback_waits.fetch_add(1, std::memory_order_relaxed);
+#endif
+                scheduler.Wait(early->tick, 1);
+            }
+            early->staging.Invalidate();
+            for (const auto& copy : early->copies) {
+                const VAddr address = arena_base + copy.srcOffset;
+                memory->TryWriteBacking(std::bit_cast<u8*>(address),
+                                        early->staging.mapped + (copy.dstOffset - early->staging.offset),
+                                        copy.size);
+                gpu_byte_map.Clear(address, copy.size);
+            }
+            memory_tracker->UnmarkRegionAsGpuModified(device_addr, size);
+            staging_pool.FreeDeferred(early->staging);
+            return;
+        }
+    } else {
+        InvalidateEarlyReadbacks(device_addr, size);
     }
 #ifdef __ANDROID__
     // Bionic faults on the recording thread must run here. They cannot enqueue
@@ -569,10 +606,11 @@ void BufferCache::StampGpuWrite(VAddr device_addr, u64 size) {
         for (u64 w = device_addr / READBACK_WINDOW_SIZE; w <= (device_addr + size - 1) / READBACK_WINDOW_SIZE; ++w) {
             const VAddr window = w * READBACK_WINDOW_SIZE;
             // Hot: read back lately.
-            if (hot_window[w & 4095] == window && tick - hot_tick[w & 4095] < 64) {
-                if (std::ranges::find(early_pending, window) == early_pending.end()) {
-                    early_pending.push_back(window);
-                }
+            if (hot_window[w & 4095] != window || tick - hot_tick[w & 4095] >= 64) {
+                continue;
+            }
+            if (std::ranges::find(early_pending, window) == early_pending.end()) {
+                early_pending.push_back(window);
             }
             if (early_binding_guard && std::ranges::find(unrecorded_windows, window) == unrecorded_windows.end()) {
                 unrecorded_windows.push_back(window);
@@ -747,55 +785,40 @@ void BufferCache::RecordReadback(Readback& job) {
     job.arena_base = arena->cpu_addr;
     job.write_seq = memory_tracker->GpuWriteSeq(job.window, READBACK_WINDOW_SIZE);
     if (early_readback) {
-        const u64 slot = (job.window / READBACK_WINDOW_SIZE) & 4095;
-        hot_window[slot] = job.window;
-        hot_tick[slot] = scheduler.CurrentTick();
-        // The copy made at the end of the submission that wrote the window holds what is downloaded now when no GPU
-        // write was marked in the window since and the ranges are the same.
-        const auto it = std::ranges::find(early_readbacks, job.window, &EarlyReadback::window);
-        if (it != early_readbacks.end()) {
-            bool same = it->write_seq == job.write_seq && it->arena_base == job.arena_base &&
-                        it->copies.size() == job.copies.size();
-            for (size_t i = 0; same && i < job.copies.size(); ++i) {
-                same = it->copies[i].srcOffset == job.copies[i].srcOffset && it->copies[i].size == job.copies[i].size;
-            }
-            if (same) {
-                // BB_READBACK_EARLY_VERIFY=N: every Nth use also makes the usual copy; FinishReadback compares.
-                static const int verify_every = [] {
-                    const char* env = BB_DIAGNOSTIC_ENV("BB_READBACK_EARLY_VERIFY");
-                    return env ? std::atoi(env) : 0;
-                }();
-                static u64 uses = 0;
-                if (verify_every > 0 && (++uses % u64(verify_every)) == 0) {
-                    job.early_verify =
-                        staging_pool.Request(total_size_bytes, VideoCore::MemoryType::HostCached, 0, true);
-                    DownloadCopies verify_copies = job.copies;
-                    for (auto& copy : verify_copies) {
-                        copy.dstOffset += job.early_verify.offset;
-                    }
-                    runtime.CopyBuffer(arena, job.early_verify.buffer, verify_copies);
+        NoteReadbackDemand(job.window);
+        if (auto early = TakeEarlyReadback(job.window, job.arena_base, job.copies)) {
+            // BB_READBACK_EARLY_VERIFY=N: every Nth use also makes the usual copy; FinishReadback compares.
+            static const int verify_every = [] {
+                const char* env = BB_DIAGNOSTIC_ENV("BB_READBACK_EARLY_VERIFY");
+                return env ? std::atoi(env) : 0;
+            }();
+            static u64 uses = 0;
+            if (verify_every > 0 && (++uses % u64(verify_every)) == 0) {
+                job.early_verify =
+                    staging_pool.Request(total_size_bytes, VideoCore::MemoryType::HostCached, 0, true);
+                DownloadCopies verify_copies = job.copies;
+                for (auto& copy : verify_copies) {
+                    copy.dstOffset += job.early_verify.offset;
                 }
-                const DownloadCopies packed = job.copies;
-                job.copies = it->copies;
-                job.staging = it->staging;
-                job.tick = it->tick;
-                early_readbacks.erase(it);
-                if constexpr (BB_DIAGNOSTICS) BbStats::readback_paths[7].fetch_add(1, std::memory_order_relaxed);
-                if (job.early_verify.buffer) {
-                    // Packed offsets of the verify copy, in the same order as job.copies.
-                    job.spans.clear();
-                    for (size_t i = 0; i < packed.size(); ++i) {
-                        job.spans.push_back({job.early_verify.mapped + packed[i].dstOffset, 0, packed[i].size});
-                    }
-                    job.tick = scheduler.CurrentTick();
-                    scheduler.Flush();
-                }
-                std::scoped_lock lk{readback_mutex};
-                pending_readbacks.push_back(job.window);
-                return;
+                runtime.CopyBuffer(arena, job.early_verify.buffer, verify_copies);
             }
-            staging_pool.FreeDeferred(it->staging);
-            early_readbacks.erase(it);
+            DownloadCopies packed = std::move(job.copies);
+            job.copies = std::move(early->copies);
+            job.staging = early->staging;
+            job.tick = early->tick;
+            if constexpr (BB_DIAGNOSTICS) BbStats::readback_paths[7].fetch_add(1, std::memory_order_relaxed);
+            if (job.early_verify.buffer) {
+                // Packed offsets of the verify copy, in the same order as job.copies.
+                job.spans.clear();
+                for (size_t i = 0; i < packed.size(); ++i) {
+                    job.spans.push_back({job.early_verify.mapped + packed[i].dstOffset, 0, packed[i].size});
+                }
+                job.tick = scheduler.CurrentTick();
+                scheduler.Flush();
+            }
+            std::scoped_lock lk{readback_mutex};
+            pending_readbacks.push_back(job.window);
+            return;
         }
     }
 
@@ -1067,6 +1090,46 @@ void BufferCache::DropEarlyReadback(VAddr window) {
     }
 }
 
+void BufferCache::InvalidateEarlyReadbacks(VAddr address, u64 size) {
+    std::erase_if(early_readbacks, [&](const EarlyReadback& early) {
+        if (address >= early.window + READBACK_WINDOW_SIZE || early.window >= address + size) {
+            return false;
+        }
+        staging_pool.FreeDeferred(early.staging);
+        return true;
+    });
+}
+
+void BufferCache::NoteReadbackDemand(VAddr window) {
+    const u64 slot = (window / READBACK_WINDOW_SIZE) & 4095;
+    hot_window[slot] = window;
+    hot_tick[slot] = scheduler.CurrentTick();
+}
+
+std::optional<BufferCache::EarlyReadback> BufferCache::TakeEarlyReadback(
+    VAddr window, VAddr arena_base, const DownloadCopies& copies) {
+    const auto it = std::ranges::find(early_readbacks, window, &EarlyReadback::window);
+    if (it == early_readbacks.end()) {
+        return std::nullopt;
+    }
+    const bool same = it->tick < scheduler.CurrentTick() && it->arena_base == arena_base &&
+                      it->write_seq == memory_tracker->GpuWriteSeq(window, READBACK_WINDOW_SIZE) &&
+                      std::ranges::equal(it->copies, copies, [](const auto& a, const auto& b) {
+                          return a.srcOffset == b.srcOffset && a.size == b.size;
+                      });
+    if (!same) {
+        staging_pool.FreeDeferred(it->staging);
+        early_readbacks.erase(it);
+        return std::nullopt;
+    }
+    EarlyReadback result = std::move(*it);
+    early_readbacks.erase(it);
+#ifdef __ANDROID__
+    BbAndroidPerf::prefetched_readback_hits.fetch_add(1, std::memory_order_relaxed);
+#endif
+    return result;
+}
+
 void BufferCache::RecordEarlyReadbacks() {
     if (!early_readback || (early_pending.empty() && early_readbacks.empty())) {
         return;
@@ -1088,7 +1151,20 @@ void BufferCache::RecordEarlyReadbacks() {
         return true;
     });
     std::vector<VAddr> keep_pending;
+#ifdef __ANDROID__
+    u32 scheduled = 0;
+#endif
     for (const VAddr window : early_pending) {
+#ifdef __ANDROID__
+        const u64 slot = (window / READBACK_WINDOW_SIZE) & 4095;
+        if (hot_window[slot] != window || tick + 1 - hot_tick[slot] >= 64) {
+            continue;
+        }
+        if (scheduled == 4 || early_readbacks.size() >= 16) {
+            keep_pending.push_back(window);
+            continue;
+        }
+#endif
         if (std::ranges::find(unrecorded_windows, window) != unrecorded_windows.end()) {
             keep_pending.push_back(window); // the draw that writes it is not recorded yet: copy at a later submission
             if constexpr (BB_DIAGNOSTICS) BbStats::readback_paths[10].fetch_add(1, std::memory_order_relaxed);
@@ -1117,6 +1193,15 @@ void BufferCache::RecordEarlyReadbacks() {
             copy.dstOffset += early.staging.offset;
         }
         runtime.CopyBuffer(arena, early.staging.buffer, early.copies);
+#ifdef __ANDROID__
+        ++scheduled;
+        u64 payload_bytes = 0;
+        for (const auto& copy : early.copies) {
+            payload_bytes += copy.size;
+        }
+        BbAndroidPerf::prefetched_readback.jobs.fetch_add(1, std::memory_order_relaxed);
+        BbAndroidPerf::prefetched_readback.bytes.fetch_add(payload_bytes, std::memory_order_relaxed);
+#endif
         early.write_seq = memory_tracker->GpuWriteSeq(window, READBACK_WINDOW_SIZE);
         early.tick = tick;
         early_readbacks.push_back(std::move(early));

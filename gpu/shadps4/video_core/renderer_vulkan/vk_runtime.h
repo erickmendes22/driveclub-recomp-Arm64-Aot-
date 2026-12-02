@@ -132,6 +132,10 @@ public:
         image_access_hook = hook;
         image_access_context = context;
     }
+    void SetSparseWriteHook(void (*hook)(void*, VAddr, u64), void* context) {
+        sparse_write_hook = hook;
+        sparse_write_context = context;
+    }
     void BeforeImageAccess() {
         if (image_access_hook) {
             image_access_hook(image_access_context);
@@ -145,6 +149,8 @@ private:
 
     void (*image_access_hook)(void*) = nullptr;
     void* image_access_context = nullptr;
+    void (*sparse_write_hook)(void*, VAddr, u64) = nullptr;
+    void* sparse_write_context = nullptr;
     const Instance& instance;
     Scheduler& scheduler;
     std::unique_ptr<VideoCore::BlitHelper> blit_helper;

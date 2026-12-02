@@ -46,7 +46,10 @@ struct ReadbackVolume {
     std::atomic<std::uint64_t> bytes{};
 };
 inline ReadbackVolume sync_readback_direct, sync_readback_staging;
+inline ReadbackVolume prefetched_readback;
+inline std::atomic<std::uint64_t> prefetched_readback_hits{}, prefetched_readback_waits{};
 inline std::atomic<std::uint64_t> pm4_write_faults_avoided{};
+inline std::atomic<std::uint64_t> deferred_compute{};
 inline std::atomic<std::uint64_t> stream_spill_bytes{};
 inline std::atomic<std::uint64_t> stream_spills{};
 inline std::atomic<bool> enabled{};

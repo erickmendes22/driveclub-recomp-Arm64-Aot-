@@ -236,7 +236,7 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(PipelineSelection& se
         break;
     }
     case HwStage::Compute: {
-        const auto& cs_pgm = liverpool->GetCsRegs();
+        const auto& cs_pgm = *sel.compute_program;
         info.props.num_user_data = cs_pgm.settings.num_user_regs;
         info.props.num_allocated_vgprs = cs_pgm.settings.num_vgprs * 4;
         info.props.fp_denorm_mode32 = cs_pgm.settings.fp_denorm_mode32;
@@ -500,8 +500,9 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     return it->second.get();
 }
 
-const ComputePipeline* PipelineCache::GetComputePipeline() {
+const ComputePipeline* PipelineCache::GetComputePipeline(const AmdGpu::ComputeProgram& program) {
     [[maybe_unused]] BbAndroidPerf::Scope<BbAndroidPerf::ComputeLookup> timing;
+    sel.compute_program = &program;
     if (!RefreshComputeKey()) {
         return nullptr;
     }
@@ -852,8 +853,7 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
 
 bool PipelineCache::RefreshComputeKey() {
     Shader::Backend::Bindings binding{};
-    const auto& cs_pgm = liverpool->GetCsRegs();
-    const auto cs_params = AmdGpu::GetParams(cs_pgm);
+    const auto cs_params = AmdGpu::GetParams(*sel.compute_program);
     std::tie(sel.infos[0], sel.modules[0], compute_key.value) =
         GetProgram(sel, HwStage::Compute, SwStage::Compute, cs_params, binding);
     return true;

@@ -163,6 +163,9 @@ public:
     void WaitQueuedMemoryWrites(BbAndroidPerf::MemoryWait source =
                                     BbAndroidPerf::MemoryWait::Graphics);
     u64 last_memory_task = 0;
+    /// A deferred dispatch consumes guest tables on the recording thread.
+    /// Stage A must reach this position before it reads or replaces those tables.
+    u64 last_deferred_compute = 0;
     /// Stage A: the draw pipe position after the last handed-over packet, and whether the
     /// recording thread has run everything before a position.
     [[nodiscard]] u64 DrawPipeHead() const {

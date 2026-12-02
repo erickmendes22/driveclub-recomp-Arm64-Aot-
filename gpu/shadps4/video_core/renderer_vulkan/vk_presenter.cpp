@@ -200,6 +200,10 @@ public:
         ReadCounters(memory_previous, BbAndroidPerf::memory_waits);
         direct_reads = ReadVolume(BbAndroidPerf::sync_readback_direct);
         staged_reads = ReadVolume(BbAndroidPerf::sync_readback_staging);
+        prefetch = ReadVolume(BbAndroidPerf::prefetched_readback);
+        prefetch_hits = BbAndroidPerf::prefetched_readback_hits.load(std::memory_order_relaxed);
+        prefetch_waits = BbAndroidPerf::prefetched_readback_waits.load(std::memory_order_relaxed);
+        deferred_compute = BbAndroidPerf::deferred_compute.load(std::memory_order_relaxed);
         pm4_stores = BbAndroidPerf::pm4_write_faults_avoided.load(std::memory_order_relaxed);
         spill_bytes = BbAndroidPerf::stream_spill_bytes.load(std::memory_order_relaxed);
         spills = BbAndroidPerf::stream_spills.load(std::memory_order_relaxed);
@@ -238,17 +242,28 @@ public:
         constexpr std::array memory_labels{"graphics", "compute", "constant_dump"};
         fmt::format_to(out, "\nPERF_MEMORY_ORDER frames={} wait_wall_ms/frame", frames);
         AppendCounters(log, memory_previous, BbAndroidPerf::memory_waits, memory_labels, frames);
+        const u64 deferred = BbAndroidPerf::deferred_compute.load(std::memory_order_relaxed);
+        fmt::format_to(out, " deferred_compute_jobs={}", deferred - deferred_compute);
+        deferred_compute = deferred;
         const auto direct = ReadVolume(BbAndroidPerf::sync_readback_direct);
         const auto staged = ReadVolume(BbAndroidPerf::sync_readback_staging);
+        const auto copied = ReadVolume(BbAndroidPerf::prefetched_readback);
+        const u64 hits = BbAndroidPerf::prefetched_readback_hits.load(std::memory_order_relaxed);
+        const u64 waits = BbAndroidPerf::prefetched_readback_waits.load(std::memory_order_relaxed);
         const u64 stores = BbAndroidPerf::pm4_write_faults_avoided.load(std::memory_order_relaxed);
         fmt::format_to(out, "\nPERF_READBACK frames={} direct_jobs={} direct_bytes={} "
-                            "staged_jobs={} staged_bytes={} pm4_write_faults_avoided={}",
+                            "staged_jobs={} staged_bytes={} pm4_write_faults_avoided={} "
+                            "prefetch_jobs={} prefetch_bytes={} prefetch_hits={} prefetch_owner_waits={}",
                        frames, direct.jobs - direct_reads.jobs, direct.bytes - direct_reads.bytes,
                        staged.jobs - staged_reads.jobs, staged.bytes - staged_reads.bytes,
-                       stores - pm4_stores);
+                       stores - pm4_stores, copied.jobs - prefetch.jobs, copied.bytes - prefetch.bytes,
+                       hits - prefetch_hits, waits - prefetch_waits);
         direct_reads = direct;
         staged_reads = staged;
         pm4_stores = stores;
+        prefetch = copied;
+        prefetch_hits = hits;
+        prefetch_waits = waits;
 
         auto current = ReadThreadCpu();
         std::vector<ThreadCpu> deltas;
@@ -331,7 +346,8 @@ private:
     std::array<Value, BbAndroidPerf::timeline_waits.size()> wait_previous{};
     std::array<Value, BbAndroidPerf::PipeReasonCount> pipe_previous{};
     std::array<Value, BbAndroidPerf::memory_waits.size()> memory_previous{};
-    Volume direct_reads{}, staged_reads{};
+    Volume direct_reads{}, staged_reads{}, prefetch{};
+    u64 prefetch_hits{}, prefetch_waits{}, deferred_compute{};
     u64 pm4_stores{};
     u64 spill_bytes{};
     u64 spills{};

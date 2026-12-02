@@ -1573,6 +1573,9 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size
         memo = {range.resource, range.range_start, range.range_end, access_epoch, u32(access)};
     };
     if (src_access & WRITE_MASK) {
+        if (range.resource == 0 && sparse_write_hook) {
+            sparse_write_hook(sparse_write_context, range.range_start, size);
+        }
         insert(Access::Write);
     }
     if (src_access & READ_MASK) {

@@ -267,6 +267,8 @@ struct Runtime {
     struct AccessMemo { u64 resource, start, end; u32 epoch, access; };
     std::array<AccessMemo, 512> access_memo{};
     u32 access_epoch = 1;
+    void (*sparse_write_hook)(void*, VAddr, u64) = nullptr;
+    void* sparse_write_context = nullptr;
     explicit Runtime(Context& context) : scheduler{context.command}, staging_pool{context, {}, 0} {
         memory_barrier.dstStageMask = vk::PipelineStageFlagBits2::eAllCommands;
         memory_barrier.dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;

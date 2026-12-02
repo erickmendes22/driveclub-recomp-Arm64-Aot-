@@ -543,6 +543,18 @@ u32 VerifyInterval() {
     }();
     return interval;
 }
+
+bool DeferComputeSelection() {
+#ifdef __ANDROID__
+    static const bool enabled = [] {
+        const char* setting = std::getenv("BB_ANDROID_DEFER_COMPUTE_SELECTION");
+        return !setting || setting[0] != '0';
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
 } // namespace
 
 bool Rasterizer::DrawPipeWanted() {
@@ -899,6 +911,12 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     // bbport: copies stage A queued for work recorded before this hand-off: stage B may submit it.
     BbCopy::FlushBatch();
     draw_pipe->Commit(static_cast<u32>(out - start));
+    if (cs && !pipeline) {
+        last_deferred_compute = draw_pipe->Head();
+#ifdef __ANDROID__
+        BbAndroidPerf::deferred_compute.fetch_add(1, std::memory_order_relaxed);
+#endif
+    }
     ResolvePendingWrites();
     PrintPipeStats();
 }
@@ -943,8 +961,9 @@ bool Rasterizer::RunInOrder(OrderedTask task, const void* data, u32 size, u64 to
 void Rasterizer::WaitQueuedMemoryWrites(BbAndroidPerf::MemoryWait source) {
     // bbport: the selection reads guest memory (SRT walk, fetch V#s, sharps) a queued
     // WriteData or DmaData may still change; only that packet has to have run, not the whole ring.
-    if (draw_pipe && last_memory_task && OnStageA()) {
-        draw_pipe->WaitFor(last_memory_task, source);
+    const u64 position = std::max(last_memory_task, last_deferred_compute);
+    if (draw_pipe && position && OnStageA()) {
+        draw_pipe->WaitFor(position, source);
     }
 }
 
@@ -1063,11 +1082,15 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
         self.FilterDraw();
     } else if (cs) {
         stage_cs = cs;
-        const auto* pipeline = static_cast<const ComputePipeline*>(packet.pipeline);
-        if (indirect) {
-            self.DispatchIndirectRecord(pipeline, indirect->args, indirect->stride);
-        } else {
-            self.DispatchRecord(pipeline);
+        const auto* pipeline = packet.pipeline
+                                   ? static_cast<const ComputePipeline*>(packet.pipeline)
+                                   : self.pipeline_cache.GetComputePipeline(*cs);
+        if (pipeline) {
+            if (indirect) {
+                self.DispatchIndirectRecord(pipeline, indirect->args, indirect->stride);
+            } else {
+                self.DispatchRecord(pipeline);
+            }
         }
         stage_cs = nullptr;
     } else if (indirect) {
@@ -1256,6 +1279,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
         // windscreen, wipers): it is drawn every frame.
         bool feedback = false;
         if (BbStats::mirror_feedback_count.load(std::memory_order_relaxed) != 0) {
+            WaitQueuedMemoryWrites();
             if (const GraphicsPipeline* candidate = pipeline_cache.GetGraphicsPipeline({}, prepared)) {
                 for (const Shader::Info* info : candidate->GetStages()) {
                     feedback = feedback || (info && BbStats::IsMirrorFeedback(info->pgm_hash));
@@ -2316,8 +2340,13 @@ void Rasterizer::DispatchDirect() {
     if (!pipelined) {
         DrainDrawPipe();
     }
+    if (pipelined && DeferComputeSelection() &&
+        !DrawPipeReached(std::max(last_memory_task, last_deferred_compute))) {
+        PostDraw(nullptr, nullptr, false, 0, &CsRegs());
+        return;
+    }
     WaitQueuedMemoryWrites(BbAndroidPerf::MemoryWait::Compute);
-    const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
+    const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline(CsRegs());
     if (!pipeline) {
         return;
     }
@@ -2598,13 +2627,18 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     if (!pipelined) {
         DrainDrawPipe();
     }
+    const IndirectDraw indirect = {address + offset, 0, size, 1};
+    if (pipelined && DeferComputeSelection() &&
+        !DrawPipeReached(std::max(last_memory_task, last_deferred_compute))) {
+        PostDraw(nullptr, nullptr, false, 0, &CsRegs(), &indirect);
+        return;
+    }
     WaitQueuedMemoryWrites(BbAndroidPerf::MemoryWait::Compute);
-    const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
+    const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline(CsRegs());
     if (!pipeline) {
         return;
     }
     if (pipelined) {
-        const IndirectDraw indirect = {address + offset, 0, size, 1};
         PostDraw(pipeline, nullptr, false, 0, &CsRegs(), &indirect);
         return;
     }

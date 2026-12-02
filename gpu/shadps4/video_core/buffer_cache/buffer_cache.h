@@ -381,6 +381,10 @@ private:
     std::mutex tagged_mutex;
     std::vector<TaggedSnapshot> tagged_snapshots;
     void DropEarlyReadback(VAddr window);
+    void InvalidateEarlyReadbacks(VAddr address, u64 size);
+    void NoteReadbackDemand(VAddr window);
+    std::optional<EarlyReadback> TakeEarlyReadback(VAddr window, VAddr arena_base,
+                                                   const DownloadCopies& copies);
 
     bool readback_offload{true};
     std::mutex readback_mutex;
