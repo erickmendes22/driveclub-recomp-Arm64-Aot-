@@ -34,6 +34,21 @@ public final class TestAotBootCoverage {
         }
     }
     public static void main(String[] args) throws Exception {
+        if (args.length == 2 && args[0].equals("--fixture")) {
+            Path root = Path.of(args[1]);
+            List<Long> entries = AotBootImage.write(root.resolve("boot6.bin"),root.resolve("patches.bin"),
+                    root.resolve("boot5.bin"),root.resolve("link.json"));
+            Path mask = root.resolve("empty-mask.txt");
+            Files.writeString(mask,"");
+            AotEntryCoverage.write(root.resolve("required.txt"),entries,mask);
+            check(entries.size()==2,"fixture must contain two independent padding entries");
+            return;
+        }
+        if (args.length == 2 && args[0].equals("--verify")) {
+            Path root = Path.of(args[1]);
+            AotEntryCoverage.requireUnits(root.resolve("required.txt"),root.resolve("unit-map.txt"));
+            return;
+        }
         Path root = Files.createTempDirectory("driveclub-aot-coverage");
         try {
             Path boot=root.resolve("boot"), patch=root.resolve("patch"), out=root.resolve("out"), modules=root.resolve("modules");

@@ -11,6 +11,8 @@ on:
       - 'tests/test_guest_exit_aot.c'
       - 'tests/test_android_aot.cpp'
       - 'tests/TestAotBootCoverage.java'
+      - 'tests/test_aot_patch_trampoline.cpp'
+      - 'tests/make_aot_patch_fixture.py'
       - 'tests/test_aot_masked_memory.c'
       - 'tests/test_android_runtime_io.c'
       - 'tests/test_runtime_memory.c'
@@ -294,7 +296,14 @@ jobs:
           "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror -shared -fPIC -DDRIVECLUB_AOT_TEST_UNIT=1 tests/test_android_aot.cpp -o out/aot-test/libtest-units.so
           "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang" -std=c11 -O2 -Wall -Wextra -Werror -c src/runtime_low_memory.c -o out/aot-test/low-memory.o
           "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror tests/test_android_aot.cpp out/aot-test/low-memory.o -Lout/aot-test -lbbcpu -ldl -o out/aot-test/test-aot
+          "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror tests/test_aot_patch_trampoline.cpp out/aot-test/low-memory.o -Lout/aot-test -lbbcpu -ldl -o out/aot-test/test-patch-trampoline
           rm out/aot-test/low-memory.o
+          unzip -j android/build/outputs/apk/debug/*.apk 'lib/arm64-v8a/libbbrecomp.so' -d out/aot-test
+          mkdir -p out/aot-test/bundle
+          unzip -j android/build/outputs/apk/debug/*.apk 'assets/aot/bundle/*' -d out/aot-test/bundle
+          python3 tests/make_aot_patch_fixture.py out/aot-test/patch-fixture
+          java -cp out/aot-coverage-test org.driveclub.port.TestAotBootCoverage --fixture out/aot-test/patch-fixture
+          cp -r out/aot-coverage-test/org out/aot-test/
           "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 tests/test_android_imports.cpp -ldl -o out/aot-test/test-imports
           "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror tests/test_android_offline_services.cpp -ldl -o out/aot-test/test-offline-services
           "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror tests/test_android_performance_options.cpp -o out/aot-test/test-performance-options
@@ -455,6 +464,21 @@ jobs:
           set -o pipefail
           chmod +x aot-test/test-aot
           python3 android/tools/run-bionic-test.py --runtime out/android-bionic aot-test/test-aot "$PWD/aot-test/libtest-units.so" 2>&1 | tee aot-test/validation.txt
+      - name: Recompile and execute real patched x86-64 code using the APK compiler and runtime
+        run: |
+          set -euo pipefail
+          fixture="$PWD/aot-test/patch-fixture"
+          chmod +x aot-test/libbbrecomp.so aot-test/test-patch-trampoline
+          entries=$(paste -sd, "$fixture/required.txt")
+          python3 android/tools/run-bionic-test.py --runtime out/android-bionic aot-test/libbbrecomp.so \
+            --boot "$fixture/boot5.bin" --elf "$fixture/eboot.elf" --prx-dir "$fixture" \
+            --target aarch64 --host armv8.2 --resume-entries --no-callee-saved -O1 --no-nice --jobs 2 --shards 2 \
+            --bundle-dir "$PWD/aot-test/bundle" --so "$fixture/libfixture.so" \
+            --extra-entries "$fixture/required.txt" --check-entries "$entries" --dump-units "$fixture/unit-map.txt" \
+            --stats "$fixture/compile.txt" 2>&1 | tee aot-test/compiler-patch-validation.txt
+          java -cp aot-test org.driveclub.port.TestAotBootCoverage --verify "$fixture"
+          python3 android/tools/run-bionic-test.py --runtime out/android-bionic aot-test/test-patch-trampoline \
+            "$fixture/libfixture.so" "$fixture/runtime-image.bin" "$(cat "$fixture/entry.txt")" 2>&1 | tee aot-test/patch-execution-validation.txt
       - name: Check declared public providers against the linked APK library
         run: |
           set -o pipefail
@@ -497,3 +521,5 @@ jobs:
             aot-test/performance-options-validation.txt
             aot-test/performance-metrics-validation.txt
             aot-test/hle-thread-validation.txt
+            aot-test/compiler-patch-validation.txt
+            aot-test/patch-execution-validation.txt
