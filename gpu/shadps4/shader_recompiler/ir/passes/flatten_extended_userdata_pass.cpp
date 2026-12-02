@@ -142,6 +142,12 @@ struct SrtProgramData {
     std::vector<u32> words;
 #if defined(__ANDROID__) && defined(ARCH_ARM64)
     using Function = void (*)(const u32*, u32*);
+    struct GuestRange {
+        u32 root_offset, first, end;
+    };
+    // Straight-line walkers can validate their read ranges without
+    // interpreting each dword or chasing any guest pointers.
+    std::optional<std::vector<GuestRange>> guest_ranges;
     Function native{};
     u32 flat_dwords{};
     mutable std::atomic<bool> native_enabled{};
@@ -153,6 +159,57 @@ struct SrtProgramData {
 namespace {
 std::atomic<u64> native_calls{}, interpreted_calls{}, checks{}, fallbacks{};
 std::atomic<u64> native_check_ns{}, interpreter_check_ns{};
+
+auto StaticGuestRanges(std::span<const u32> words)
+    -> decltype(SrtProgramData::guest_ranges) {
+    std::vector<SrtProgramData::GuestRange> ranges;
+    bool in_root = false;
+    u32 root_offset = 0;
+    for (size_t pc = 1; pc < words.size();) {
+        switch (words[pc++]) {
+        case OpEnd:
+            if (!in_root) {
+                return ranges;
+            }
+            return std::nullopt;
+        case OpPushImm:
+            if (in_root || pc == words.size() || words[pc] >= 15) {
+                return std::nullopt;
+            }
+            in_root = true;
+            root_offset = words[pc++] * sizeof(u32);
+            break;
+        case OpPop:
+            if (!in_root) {
+                return std::nullopt;
+            }
+            in_root = false;
+            break;
+        case OpCopyImm: {
+            if (words.size() - pc < 2 || words[pc] >= (1u << 30) - 1) {
+                return std::nullopt;
+            }
+            const u32 offset = words[pc] * sizeof(u32);
+            pc += 2;
+            if (in_root) {
+                const auto it = std::ranges::find(
+                    ranges, root_offset, &SrtProgramData::GuestRange::root_offset);
+                if (it == ranges.end()) {
+                    ranges.push_back({root_offset, offset, offset + u32(sizeof(u32))});
+                } else {
+                    it->first = std::min(it->first, offset);
+                    it->end = std::max(it->end, offset + u32(sizeof(u32)));
+                }
+            }
+            break;
+        }
+        default:
+            // Nested and dynamic reads are checked as they execute.
+            return std::nullopt;
+        }
+    }
+    return std::nullopt;
+}
 
 SrtProgramData::Function CompileNativeWalker(const SrtProgramData& program) {
     static const bool enabled = [] {
@@ -217,6 +274,9 @@ PFN_SrtWalker RegisterWalkerCode(const u8* ptr, size_t size, [[maybe_unused]] u3
     program->flat_dwords = flat_dwords;
     program->native = CompileNativeWalker(*program);
     program->native_enabled.store(program->native != nullptr, std::memory_order_relaxed);
+    if (program->native) {
+        program->guest_ranges = StaticGuestRanges(program->words);
+    }
 #endif
     return SrtWalker{program};
 }
@@ -253,6 +313,7 @@ static void RunSrtProgram(const u32* program, const u32* user_data, u32* flat) {
             const u32 offset = ((word & ~OpZeroed) == OpPushImm ? code[pc++] : values[--count]) << 2;
             u64 next = 0;
             if (!zeroed) {
+                if (depth != 0) Common::OrderedGuestReads::Before(pointer + offset, sizeof(next));
                 faulted = at;
                 std::memcpy(&next, pointer + offset, sizeof(next));
             }
@@ -269,6 +330,7 @@ static void RunSrtProgram(const u32* program, const u32* user_data, u32* flat) {
             const u32 offset = (imm ? code[pc++] : values[--count]) << 2;
             u32 value = 0;
             if (!zeroed) {
+                if (depth != 0) Common::OrderedGuestReads::Before(pointer + offset, sizeof(value));
                 faulted = at;
                 std::memcpy(&value, pointer + offset, sizeof(value));
             }
@@ -317,6 +379,22 @@ void RunSrtWalker(const SrtProgramData* program, const u32* user_data, u32* flat
 #if defined(__ANDROID__) && defined(ARCH_ARM64)
     constexpr auto order = std::memory_order_relaxed;
     if (program->native_enabled.load(order)) {
+        if (Common::OrderedGuestReads::Active()) {
+            if (!program->guest_ranges) {
+                interpreted_calls.fetch_add(1, order);
+                RunSrtProgram(program->words.data(), user_data, flat);
+                return;
+            }
+            for (const auto& range : *program->guest_ranges) {
+                u64 address;
+                std::memcpy(&address,
+                            reinterpret_cast<const u8*>(user_data) + range.root_offset,
+                            sizeof(address));
+                const VAddr base = address & 0xFFFFFFFFFFFFULL;
+                Common::OrderedGuestReads::Before(
+                    reinterpret_cast<const void*>(base + range.first), range.end - range.first);
+            }
+        }
         static thread_local u32 sequence{};
         // Compare each walker on its first use and sample it thereafter. The check's
         // result always comes from the existing interpreter, including on a mismatch.

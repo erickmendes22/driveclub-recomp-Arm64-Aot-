@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "common/ordered_guest_reads.h"
+
 #include <span>
 #include <vector>
 #include <boost/container/static_vector.hpp>
@@ -245,6 +247,7 @@ struct Info : InfoPersistent {
         if (ptr_index != IR::NumScalarRegs) {
             std::memcpy(&base, &ud[ptr_index], sizeof(base));
             base = reinterpret_cast<const u32*>(VAddr(base) & 0xFFFFFFFFFFFFULL);
+            Common::OrderedGuestReads::Before(base + dword_offset, sizeof(T));
         }
         std::memcpy(&data, base + dword_offset, sizeof(T));
         return data;
@@ -287,6 +290,8 @@ struct Info : InfoPersistent {
         auto buf = ReadUdReg<AmdGpu::Buffer>(static_cast<u32>(tess_consts_ptr_base),
                                              static_cast<u32>(tess_consts_dword_offset));
         VAddr tess_constants_addr = buf.base_address;
+        Common::OrderedGuestReads::Before(reinterpret_cast<const void*>(tess_constants_addr),
+                                          sizeof(tess_constants));
         memcpy(&tess_constants,
                reinterpret_cast<TessellationDataConstantBuffer*>(tess_constants_addr),
                sizeof(tess_constants));

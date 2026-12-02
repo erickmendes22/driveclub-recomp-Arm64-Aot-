@@ -64,14 +64,18 @@ const FetchShaderData* ViewFetchShader(const Shader::Info& info) {
         FetchShaderData data;
     };
     thread_local std::unordered_map<const u32*, CachedParse> cache;
-    if (const auto it = cache.find(code);
-        !BbToggle::Disabled(BbToggle::FetchShaderCache) && it != cache.end() &&
-        std::memcmp(code, it->second.code.data(), it->second.code.size() * sizeof(u32)) == 0) {
-        return &it->second.data;
+    if (const auto it = cache.find(code); !BbToggle::Disabled(BbToggle::FetchShaderCache) &&
+                                          it != cache.end()) {
+        const auto bytes = it->second.code.size() * sizeof(u32);
+        Common::OrderedGuestReads::Before(code, bytes);
+        if (std::memcmp(code, it->second.code.data(), bytes) == 0) {
+            return &it->second.data;
+        }
     }
 
     FetchShaderData data{};
-    GcnCodeSlice code_slice(code, code + std::numeric_limits<u32>::max());
+    GcnCodeSlice code_slice(code, code + std::numeric_limits<u32>::max(),
+                           Common::OrderedGuestReads::Active());
     GcnDecodeContext decoder;
 
     struct VsharpLoad {

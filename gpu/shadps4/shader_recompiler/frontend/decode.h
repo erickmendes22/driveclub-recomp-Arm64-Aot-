@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "common/ordered_guest_reads.h"
+
 #include "shader_recompiler/frontend/instruction.h"
 
 namespace Shader::Gcn {
@@ -26,19 +28,23 @@ Opcode DecodeOpcode(u32 token);
 
 class GcnCodeSlice {
 public:
-    GcnCodeSlice(const u32* ptr, const u32* end) : m_ptr(ptr), m_end(end) {}
+    GcnCodeSlice(const u32* ptr, const u32* end, bool check_reads = false)
+        : m_ptr(ptr), m_end(end), check_reads(check_reads) {}
     GcnCodeSlice(const GcnCodeSlice& other) = default;
     ~GcnCodeSlice() = default;
 
     u32 at(u32 id) const {
+        if (check_reads) Common::OrderedGuestReads::Before(m_ptr + id, sizeof(u32));
         return m_ptr[id];
     }
 
     u32 readu32() {
+        if (check_reads) Common::OrderedGuestReads::Before(m_ptr, sizeof(u32));
         return *(m_ptr++);
     }
 
     u64 readu64() {
+        if (check_reads) Common::OrderedGuestReads::Before(m_ptr, sizeof(u64));
         const u64 value = *(u64*)m_ptr;
         m_ptr += 2;
         return value;
@@ -56,6 +62,7 @@ public:
 private:
     const u32* m_ptr{};
     const u32* m_end{};
+    bool check_reads{};
 };
 
 class GcnDecodeContext {

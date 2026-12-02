@@ -544,13 +544,22 @@ u32 VerifyInterval() {
     return interval;
 }
 
-bool DeferComputeSelection() {
+bool AddressOrder() {
 #ifdef __ANDROID__
     static const bool enabled = [] {
-        const char* setting = std::getenv("BB_ANDROID_DEFER_COMPUTE_SELECTION");
+        const char* setting = std::getenv("BB_ANDROID_RANGE_MEMORY_ORDER");
         return !setting || setting[0] != '0';
     }();
     return enabled;
+#else
+    return false;
+#endif
+}
+
+bool DeferComputeSelection() {
+#ifdef __ANDROID__
+    static const char* const setting = std::getenv("BB_ANDROID_DEFER_COMPUTE_SELECTION");
+    return !AddressOrder() && (!setting || setting[0] != '0');
 #else
     return false;
 #endif
@@ -934,7 +943,7 @@ void Rasterizer::RetireSubmission() {
 }
 
 bool Rasterizer::RunInOrder(OrderedTask task, const void* data, u32 size, u64 toggle,
-                            bool writes_guest_memory) {
+                            bool writes_guest_memory, std::optional<GuestWriteRange> write) {
     if (!UseDrawPipe() || BbToggle::Disabled(toggle)) {
         DrainDrawPipe(DrawPipe::ReasonRasterizer);
         task(*this, static_cast<const u8*>(data));
@@ -954,6 +963,23 @@ bool Rasterizer::RunInOrder(OrderedTask task, const void* data, u32 size, u64 to
     }();
     if (toggle == BbToggle::PipelinedMemoryWrites && (writes_guest_memory || all_tasks)) {
         last_memory_task = draw_pipe->Head();
+        if (AddressOrder()) {
+            if (all_tasks || !write || write->bytes > ~VAddr{0} - write->address) {
+                last_unknown_memory_task = last_memory_task;
+            } else if (write->bytes) {
+                std::erase_if(ordered_guest_writes, [&](const PendingWrite& pending) {
+                    return draw_pipe->Reached(pending.position);
+                });
+                ordered_guest_writes.push_back(
+                    {write->address, write->address + write->bytes, last_memory_task});
+                ordered_guest_min = write->address;
+                ordered_guest_max = write->address + write->bytes;
+                for (const auto& pending : ordered_guest_writes) {
+                    ordered_guest_min = std::min(ordered_guest_min, pending.begin);
+                    ordered_guest_max = std::max(ordered_guest_max, pending.end);
+                }
+            }
+        }
     }
     return true;
 }
@@ -964,6 +990,58 @@ void Rasterizer::WaitQueuedMemoryWrites(BbAndroidPerf::MemoryWait source) {
     const u64 position = std::max(last_memory_task, last_deferred_compute);
     if (draw_pipe && position && OnStageA()) {
         draw_pipe->WaitFor(position, source);
+    }
+}
+
+void Rasterizer::WaitGuestRange(VAddr address, u64 bytes, BbAndroidPerf::MemoryWait source) {
+    if (bytes == 0 || address >= ordered_guest_max) {
+        return;
+    }
+    // Positions are in submission order. Waiting for the last overlapping
+    // producer observes all earlier writes to the same bytes as well.
+    const VAddr end = address + std::min<u64>(bytes, ~VAddr{0} - address);
+    if (end <= ordered_guest_min || draw_pipe->Reached(last_memory_task)) {
+        return;
+    }
+    for (auto it = ordered_guest_writes.rbegin(); it != ordered_guest_writes.rend(); ++it) {
+        if (draw_pipe->Reached(it->position)) {
+            break;
+        }
+        if (it->begin < end && address < it->end) {
+            draw_pipe->WaitFor(it->position, source);
+            break;
+        }
+    }
+}
+
+Common::OrderedGuestReads Rasterizer::OrderGuestReads(BbAndroidPerf::MemoryWait source) {
+    if (!AddressOrder()) {
+        WaitQueuedMemoryWrites(source);
+        return {};
+    }
+    if (!draw_pipe || !OnStageA() || draw_pipe->Reached(last_memory_task)) {
+        return {};
+    }
+    draw_pipe->WaitFor(last_unknown_memory_task, source);
+    if (draw_pipe->Reached(last_memory_task)) {
+        return {};
+    }
+    current_guest_read_source = source;
+#ifdef __ANDROID__
+    BbAndroidPerf::range_order_scopes.fetch_add(1, std::memory_order_relaxed);
+#endif
+    return {this, [](void* context, VAddr address, u64 size) {
+                auto& self = *static_cast<Rasterizer*>(context);
+                self.WaitGuestRange(address, size, self.current_guest_read_source);
+            }};
+}
+
+void Rasterizer::OrderConstantDump(VAddr address, u64 bytes) {
+    if (!AddressOrder()) {
+        WaitQueuedMemoryWrites(BbAndroidPerf::MemoryWait::ConstDump);
+    } else if (draw_pipe && OnStageA()) {
+        draw_pipe->WaitFor(last_unknown_memory_task, BbAndroidPerf::MemoryWait::ConstDump);
+        WaitGuestRange(address, bytes, BbAndroidPerf::MemoryWait::ConstDump);
     }
 }
 
@@ -1279,7 +1357,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
         // windscreen, wipers): it is drawn every frame.
         bool feedback = false;
         if (BbStats::mirror_feedback_count.load(std::memory_order_relaxed) != 0) {
-            WaitQueuedMemoryWrites();
+            const auto order = OrderGuestReads(BbAndroidPerf::MemoryWait::Graphics);
             if (const GraphicsPipeline* candidate = pipeline_cache.GetGraphicsPipeline({}, prepared)) {
                 for (const Shader::Info* info : candidate->GetStages()) {
                     feedback = feedback || (info && BbStats::IsMirrorFeedback(info->pgm_hash));
@@ -1309,7 +1387,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
             return;
         }
     }
-    WaitQueuedMemoryWrites();
+    const auto order = OrderGuestReads(BbAndroidPerf::MemoryWait::Graphics);
     const GraphicsPipeline* pipeline;
     const PreparedDraw* used_prepared;
     {
@@ -2218,7 +2296,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
             return;
         }
     }
-    WaitQueuedMemoryWrites();
+    const auto order = OrderGuestReads(BbAndroidPerf::MemoryWait::Graphics);
 
     const DrawIndirectParams params = {
         .vertex_sgpr_offset = vertex_sgpr_offset,
@@ -2345,7 +2423,7 @@ void Rasterizer::DispatchDirect() {
         PostDraw(nullptr, nullptr, false, 0, &CsRegs());
         return;
     }
-    WaitQueuedMemoryWrites(BbAndroidPerf::MemoryWait::Compute);
+    const auto order = OrderGuestReads(BbAndroidPerf::MemoryWait::Compute);
     const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline(CsRegs());
     if (!pipeline) {
         return;
@@ -2633,7 +2711,7 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
         PostDraw(nullptr, nullptr, false, 0, &CsRegs(), &indirect);
         return;
     }
-    WaitQueuedMemoryWrites(BbAndroidPerf::MemoryWait::Compute);
+    const auto order = OrderGuestReads(BbAndroidPerf::MemoryWait::Compute);
     const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline(CsRegs());
     if (!pipeline) {
         return;
@@ -3364,6 +3442,15 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {
     return optimized;
 }
 
+static bool SameDepthCopyLayout(const VideoCore::ImageInfo& a, const VideoCore::ImageInfo& b) {
+    return a.props.is_tiled == b.props.is_tiled && a.props.is_block == b.props.is_block &&
+           a.tile_mode == b.tile_mode && a.array_mode == b.array_mode &&
+           a.bank_swizzle == b.bank_swizzle && a.alt_tile == b.alt_tile &&
+           a.micro_tiled_mips == b.micro_tiled_mips &&
+           a.mips_layout[0].pitch == b.mips_layout[0].pitch &&
+           a.mips_layout[0].height == b.mips_layout[0].height;
+}
+
 bool Rasterizer::CopyDepthToColorBuffer(VideoCore::Image& src, VideoCore::Image* dst,
                                         const AmdGpu::Buffer& src_sharp,
                                         const AmdGpu::Buffer& dst_sharp) {
@@ -3415,6 +3502,11 @@ bool Rasterizer::CopyDepthToColorBuffer(VideoCore::Image& src, VideoCore::Image*
     }
 
     auto& tiling = texture_cache.GetTileManager();
+    static const char* const reuse_setting = std::getenv("BB_ANDROID_DEPTH32_LINEAR_REUSE");
+    const bool reuse_linear = GraphicsCompat::AndroidBuild && depth32 && dst &&
+                              src_info.props.is_tiled && !src_info.props.is_block &&
+                              (!reuse_setting || reuse_setting[0] != '0') &&
+                              SameDepthCopyLayout(src_info, dst->info);
     const auto [source, source_offset] = buffer_cache.ObtainBuffer(
         src_info.guest_address, bytes, false, false,
         VideoCore::BufferCache::BufferRequest::RequireResident);
@@ -3428,17 +3520,35 @@ bool Rasterizer::CopyDepthToColorBuffer(VideoCore::Image& src, VideoCore::Image*
     const bool padded = src_mip.pitch != src_info.size.width || src_mip.height != src_info.size.height;
     // Preserve bytes outside the visible depth image in the guest layout. The
     // shader dispatch covers the entire allocation, including row/slice padding.
-    tiling.TileImage(src, std::span{&download, 1}, source, source_offset,
-                     padded ? &src_info : nullptr);
-    const auto [destination, destination_offset] =
-        buffer_cache.ObtainBuffer(dst_address, bytes, true);
+    // Resolve the sparse destination before allocating temporary linear data.
+    // A buffer upload or sparse bind may submit the current staging allocations.
+    std::pair<const VideoCore::Buffer*, u64> target{};
+    if (reuse_linear) {
+        target = buffer_cache.ObtainBuffer(dst_address, bytes, true);
+    }
+#ifdef __ANDROID__
+    const auto depth_timing = depth32 ? scheduler.BeginDepthCopyTiming() : std::nullopt;
+#endif
+    const auto linear_source = tiling.TileImage(src, std::span{&download, 1}, source, source_offset,
+                                               padded ? &src_info : nullptr);
+    if (!reuse_linear) {
+        target = buffer_cache.ObtainBuffer(dst_address, bytes, true);
+    }
+    const auto [destination, destination_offset] = target;
     const vk::BufferCopy copy{source_offset, destination_offset, bytes};
     runtime.CopyBuffer(source, destination, std::span{&copy, 1});
     buffer_cache.NoteBindingsRecorded();
     texture_cache.InvalidateMemoryFromGPU(dst_address, bytes);
     if (dst) {
         const auto& dst_info = dst->info;
-        const auto [linear, linear_offset] = tiling.DetileImage(destination, destination_offset, dst_info);
+        // The guest still sees the complete raw copy, including padding. For
+        // identical tile mappings, re-reading the tiled bytes produces the
+        // same visible texels already in the linear staging buffer.
+        const auto [linear, linear_offset] =
+            reuse_linear ? linear_source : tiling.DetileImage(destination, destination_offset, dst_info);
+        if (reuse_linear) {
+            GraphicsForensics::Note(Event::Depth32LinearReuse);
+        }
         const auto& dst_mip = dst_info.mips_layout[0];
         const vk::BufferImageCopy upload{
             .bufferOffset = linear_offset,
@@ -3454,6 +3564,11 @@ bool Rasterizer::CopyDepthToColorBuffer(VideoCore::Image& src, VideoCore::Image*
         GraphicsForensics::Note(Event::Depth32BufferOnly);
     }
     GraphicsForensics::Note(depth32 ? Event::Depth32Copy : Event::Depth16Copy);
+#ifdef __ANDROID__
+    if (depth_timing) {
+        scheduler.EndDepthCopyTiming(*depth_timing, reuse_linear);
+    }
+#endif
     CaptureDepthCopy(src, dst, dst_address, source, source_offset, destination, destination_offset);
     return true;
 }
@@ -3482,16 +3597,8 @@ void Rasterizer::CaptureDepthCopy(VideoCore::Image& src, VideoCore::Image* dst, 
     if (!depth_copy_capture_budget.Observe({0x66315c56, bits, width, height}, observation)) {
         return;
     }
-    const auto& dst_info = dst ? dst->info : src_info;
     const auto& src_mip = src_info.mips_layout[0];
-    const auto& dst_mip = dst_info.mips_layout[0];
-    const bool same_layout = dst && src_info.props.is_tiled == dst_info.props.is_tiled &&
-                             src_info.tile_mode == dst_info.tile_mode &&
-                             src_info.array_mode == dst_info.array_mode &&
-                             src_info.bank_swizzle == dst_info.bank_swizzle &&
-                             src_info.alt_tile == dst_info.alt_tile &&
-                             src_info.micro_tiled_mips == dst_info.micro_tiled_mips &&
-                             src_mip.pitch == dst_mip.pitch && src_mip.height == dst_mip.height;
+    const bool same_layout = dst && SameDepthCopyLayout(src_info, dst->info);
     constexpr u64 row_bytes = 64;
     constexpr std::size_t rows = 3;
     constexpr u64 sample_bytes = row_bytes * rows;

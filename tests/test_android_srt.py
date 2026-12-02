@@ -42,7 +42,9 @@ class SrtArm64Tests(unittest.TestCase):
 #include <csetjmp>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <sys/mman.h>
+#include "common/ordered_guest_reads.h"
 #include "shader_recompiler/ir/passes/srt_arm64.h"
 #define ARCH_ARM64 1
 #define __ANDROID__ 1
@@ -105,6 +107,43 @@ int main() {
     const auto loaded = RegisterWalkerCode(static_cast<const u8*>(SrtProgramCode(&walker)), bytes, 18);
     assert(loaded.program && loaded.program->native);
     assert(std::memcmp(SrtProgramCode(loaded.program), walker.words.data(), bytes) == 0);
+    const std::vector<u32> static_words{
+        SrtMagic, OpPushImm, 0, OpCopyImm, 2, 16, OpCopyImm, 4, 17, OpPop, OpEnd};
+    const auto ranges = StaticGuestRanges(static_words);
+    assert(ranges && ranges->size() == 1 && (*ranges)[0].root_offset == 0u &&
+           (*ranges)[0].first == 8u && (*ranges)[0].end == 20u);
+
+    // Simulate the decoder retiring queued descriptor writers during a
+    // nested walk. Both the pointer load and its resolved destination must
+    // see their own writes, in that order, without calling native code.
+    u64 pointer = 0;
+    u32 descriptor = 0;
+    const u64 pointer_address = reinterpret_cast<u64>(&pointer);
+    std::memcpy(user, &pointer_address, sizeof(pointer_address));
+    SrtProgramData nested;
+    nested.words = {SrtMagic, OpPushImm, 0, OpPushImm, 0, OpCopyImm, 0, 16, OpPop, OpPop, OpEnd};
+    nested.native = MockNative;
+    nested.native_enabled = true;
+    nested.guest_ranges = StaticGuestRanges(nested.words);
+    assert(!nested.guest_ranges);
+    struct Writes { u64* pointer; u32* descriptor; int count = 0; };
+    Writes writes{&pointer, &descriptor};
+    {
+        Common::OrderedGuestReads order(&writes, [](void* opaque, VAddr address, u64 size) {
+            auto& writes = *static_cast<Writes*>(opaque);
+            if (++writes.count == 1) {
+                assert(address == reinterpret_cast<VAddr>(writes.pointer) && size == 8);
+                *writes.pointer = reinterpret_cast<u64>(writes.descriptor);
+            } else {
+                assert(writes.count == 2 && address == reinterpret_cast<VAddr>(writes.descriptor) &&
+                       size == 4);
+                *writes.descriptor = 0x70f00;
+            }
+        });
+        RunSrtWalker(&nested, user, flat);
+    }
+    assert(writes.count == 2 && flat[16] == descriptor && calls == 2);
+    assert(!Common::OrderedGuestReads::Active());
 }
 '''.replace("ACTUAL", cpp[start:end])
         with tempfile.TemporaryDirectory() as directory:

@@ -9,6 +9,7 @@
 
 #include "bbport_mapped_ranges.h"
 #include "common/recursive_lock.h"
+#include "common/ordered_guest_reads.h"
 #include "common/shared_first_mutex.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/page_manager.h"
@@ -153,15 +154,21 @@ public:
     /// Runs `task(rasterizer, copy of data)` in order with the draws: on the draw recording
     /// thread while the draw pipeline is in use (PipelinedTasks), else here after a drain.
     using OrderedTask = void (*)(Rasterizer& rasterizer, const u8* data);
+    struct GuestWriteRange {
+        VAddr address;
+        u64 bytes;
+    };
     /// Returns true when the task was handed to the recording thread (not run yet).
     /// `writes_guest_memory`: a PipelinedMemoryWrites task that writes guest memory, so the next
     /// pipeline selection waits for it (WaitQueuedMemoryWrites); a flip signal or a DMA into GDS does not.
     bool RunInOrder(OrderedTask task, const void* data, u32 size,
-                    u64 toggle = BbToggle::PipelinedTasks, bool writes_guest_memory = true);
+                    u64 toggle = BbToggle::PipelinedTasks, bool writes_guest_memory = true,
+                    std::optional<GuestWriteRange> write = std::nullopt);
     /// bbport: stage A, before a pipeline selection: WriteData/DMA queued for stage B may write the
     /// descriptor tables the selection walks; wait until stage B has run the last one.
     void WaitQueuedMemoryWrites(BbAndroidPerf::MemoryWait source =
                                     BbAndroidPerf::MemoryWait::Graphics);
+    void OrderConstantDump(VAddr address, u64 bytes);
     u64 last_memory_task = 0;
     /// A deferred dispatch consumes guest tables on the recording thread.
     /// Stage A must reach this position before it reads or replaces those tables.
@@ -717,6 +724,12 @@ private:
         u64 position;
     };
     std::vector<PendingWrite> pending_writes;
+    std::vector<PendingWrite> ordered_guest_writes;
+    VAddr ordered_guest_min = ~VAddr{0}, ordered_guest_max = 0;
+    u64 last_unknown_memory_task = 0;
+    BbAndroidPerf::MemoryWait current_guest_read_source{};
+    Common::OrderedGuestReads OrderGuestReads(BbAndroidPerf::MemoryWait source);
+    void WaitGuestRange(VAddr address, u64 bytes, BbAndroidPerf::MemoryWait source);
     /// bbport: position of a write noted for the packet being built (resolved after its Commit).
     static constexpr u64 UnresolvedWrite = ~0ull;
     void ResolvePendingWrites();

@@ -204,6 +204,7 @@ public:
         prefetch_hits = BbAndroidPerf::prefetched_readback_hits.load(std::memory_order_relaxed);
         prefetch_waits = BbAndroidPerf::prefetched_readback_waits.load(std::memory_order_relaxed);
         deferred_compute = BbAndroidPerf::deferred_compute.load(std::memory_order_relaxed);
+        range_scopes = BbAndroidPerf::range_order_scopes.load(std::memory_order_relaxed);
         pm4_stores = BbAndroidPerf::pm4_write_faults_avoided.load(std::memory_order_relaxed);
         spill_bytes = BbAndroidPerf::stream_spill_bytes.load(std::memory_order_relaxed);
         spills = BbAndroidPerf::stream_spills.load(std::memory_order_relaxed);
@@ -243,8 +244,11 @@ public:
         fmt::format_to(out, "\nPERF_MEMORY_ORDER frames={} wait_wall_ms/frame", frames);
         AppendCounters(log, memory_previous, BbAndroidPerf::memory_waits, memory_labels, frames);
         const u64 deferred = BbAndroidPerf::deferred_compute.load(std::memory_order_relaxed);
-        fmt::format_to(out, " deferred_compute_jobs={}", deferred - deferred_compute);
+        const u64 scopes = BbAndroidPerf::range_order_scopes.load(std::memory_order_relaxed);
+        fmt::format_to(out, " deferred_compute_jobs={} range_order_scopes={}",
+                       deferred - deferred_compute, scopes - range_scopes);
         deferred_compute = deferred;
+        range_scopes = scopes;
         const auto direct = ReadVolume(BbAndroidPerf::sync_readback_direct);
         const auto staged = ReadVolume(BbAndroidPerf::sync_readback_staging);
         const auto copied = ReadVolume(BbAndroidPerf::prefetched_readback);
@@ -347,7 +351,7 @@ private:
     std::array<Value, BbAndroidPerf::PipeReasonCount> pipe_previous{};
     std::array<Value, BbAndroidPerf::memory_waits.size()> memory_previous{};
     Volume direct_reads{}, staged_reads{}, prefetch{};
-    u64 prefetch_hits{}, prefetch_waits{}, deferred_compute{};
+    u64 prefetch_hits{}, prefetch_waits{}, deferred_compute{}, range_scopes{};
     u64 pm4_stores{};
     u64 spill_bytes{};
     u64 spills{};
@@ -370,6 +374,10 @@ void ReportDrawBudget(const Scheduler::QueueTimingStats& timing, u64 submit_tick
     static auto previous_submit_tick = submit_tick;
     static auto previous_forced_flushes = forced_flushes;
     static auto previous_pass_splits = pass_splits;
+    const u64 depth_copies = GraphicsForensics::Read(Event::Depth32Copy);
+    const u64 depth_reuses = GraphicsForensics::Read(Event::Depth32LinearReuse);
+    static auto previous_depth_copies = depth_copies;
+    static auto previous_depth_reuses = depth_reuses;
     static auto previous_batch_limit = batch_limit;
     static CriticalPathBudget critical_path;
 #if defined(ARCH_ARM64)
@@ -386,6 +394,8 @@ void ReportDrawBudget(const Scheduler::QueueTimingStats& timing, u64 submit_tick
         previous_submit_tick = submit_tick;
         previous_forced_flushes = forced_flushes;
         previous_pass_splits = pass_splits;
+        previous_depth_copies = depth_copies;
+        previous_depth_reuses = depth_reuses;
         previous_batch_limit = batch_limit;
         previous_cpu_ms = cpu_ms;
         frames = 0;
@@ -431,6 +441,16 @@ void ReportDrawBudget(const Scheduler::QueueTimingStats& timing, u64 submit_tick
                 double(forced_flushes - previous_forced_flushes) / frames,
                 double(pass_splits - previous_pass_splits) / frames,
                 double(draw_calls - previous_draw_calls) / frames);
+    const u64 full_samples = timing.depth_copy_samples[0] - previous.depth_copy_samples[0];
+    const u64 reuse_samples = timing.depth_copy_samples[1] - previous.depth_copy_samples[1];
+    std::printf("PERF_DEPTH32 frames=%u copies=%llu linear_reused=%llu "
+                "gpu_ms_per_sample full=%.3f/%llu reuse=%.3f/%llu\n",
+                frames, static_cast<unsigned long long>(depth_copies - previous_depth_copies),
+                static_cast<unsigned long long>(depth_reuses - previous_depth_reuses),
+                full_samples ? (timing.depth_copy_ms[0] - previous.depth_copy_ms[0]) / full_samples : -1.0,
+                static_cast<unsigned long long>(full_samples),
+                reuse_samples ? (timing.depth_copy_ms[1] - previous.depth_copy_ms[1]) / reuse_samples : -1.0,
+                static_cast<unsigned long long>(reuse_samples));
 #if defined(ARCH_ARM64)
     const auto srt = Shader::ReadSrtWalkerStats();
     const u64 checks = srt.checks - previous_srt.checks;

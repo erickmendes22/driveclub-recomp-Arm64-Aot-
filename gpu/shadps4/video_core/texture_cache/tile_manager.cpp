@@ -296,19 +296,19 @@ std::pair<const Buffer*, u64> TileManager::DetileImage(const VideoCore::Buffer* 
     return {staging.buffer, staging.offset};
 }
 
-void TileManager::TileImage(Image& in_image, std::span<vk::BufferImageCopy> buffer_copies,
-                            const VideoCore::Buffer* out_buffer, u64 out_offset,
-                            const ImageInfo* guest_layout) {
+std::pair<const Buffer*, u64> TileManager::TileImage(
+    Image& in_image, std::span<vk::BufferImageCopy> buffer_copies, const Buffer* out_buffer,
+    u64 out_offset, const ImageInfo* guest_layout) {
     const auto& info = guest_layout ? *guest_layout : in_image.info;
     if (buffer_copies.empty()) {
-        return;
+        return {};
     }
     if (!info.props.is_tiled) {
         for (auto& copy : buffer_copies) {
             copy.bufferOffset += out_offset;
         }
         runtime.DownloadImage(&in_image, out_buffer, buffer_copies);
-        return;
+        return {out_buffer, out_offset};
     }
 
     TilingInfo params{};
@@ -384,6 +384,7 @@ void TileManager::TileImage(Image& in_image, std::span<vk::BufferImageCopy> buff
     runtime.AccessBuffer(out_buffer, out_offset, dispatch->bytes,
                          vk::PipelineStageFlagBits2::eComputeShader,
                          vk::AccessFlagBits2::eShaderWrite);
+    return {staging_buffer, staging_offset};
 }
 
 } // namespace VideoCore

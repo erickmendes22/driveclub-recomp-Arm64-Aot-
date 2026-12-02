@@ -48,9 +48,11 @@ public:
                          Vulkan::Runtime& runtime, BufferCache& buffer_cache);
     ~TileManager();
 
-    void TileImage(Image& in_image, std::span<vk::BufferImageCopy> buffer_copies,
-                   const VideoCore::Buffer* out_buffer, u64 out_offset,
-                   const ImageInfo* guest_layout = nullptr);
+    /// Returns the linear data used by the tiler, or the destination for a linear image.
+    std::pair<const Buffer*, u64> TileImage(Image& in_image,
+                                          std::span<vk::BufferImageCopy> buffer_copies,
+                                          const Buffer* out_buffer, u64 out_offset,
+                                          const ImageInfo* guest_layout = nullptr);
 
     std::pair<const Buffer*, u64> DetileImage(const VideoCore::Buffer* in_buffer, u64 in_offset,
                                               const ImageInfo& info);

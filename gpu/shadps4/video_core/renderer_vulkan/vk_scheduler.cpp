@@ -42,7 +42,8 @@ namespace Vulkan {
 class AndroidQueueTiming {
 public:
     explicit AndroidQueueTiming(const Instance& instance, u32 valid_bits)
-        : device{instance.GetDevice()}, coverage{valid_bits} {
+        : device{instance.GetDevice()}, coverage{valid_bits},
+          timestamp_mask{~u64{0} >> (64 - valid_bits)} {
         const vk::QueryPoolCreateInfo info{
             .queryType = vk::QueryType::eTimestamp,
             .queryCount = Slots * 2,
@@ -76,6 +77,37 @@ public:
         ++stats.pending;
     }
 
+    std::optional<u32> BeginDepthCopy(Scheduler& scheduler) {
+        // Sample individual operations without forcing completion of a frame.
+        if (!stats.available || (++depth_sequence % 17) != 0 || depth_pending == Slots) {
+            return std::nullopt;
+        }
+        if (!depth_pool) {
+            const vk::QueryPoolCreateInfo info{.queryType = vk::QueryType::eTimestamp,
+                                               .queryCount = Slots * 2};
+            auto [result, created] = device.createQueryPoolUnique(info);
+            if (result != vk::Result::eSuccess) {
+                return std::nullopt;
+            }
+            depth_pool = std::move(created);
+        }
+        const u32 slot = (depth_tail + depth_pending) % Slots;
+        scheduler.EndRendering();
+        scheduler.Record([pool = *depth_pool, query = slot * 2](vk::CommandBuffer commands) {
+            commands.resetQueryPool(pool, query, 2);
+            commands.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, pool, query);
+        });
+        return slot;
+    }
+
+    void EndDepthCopy(Scheduler& scheduler, u32 slot, bool reused_linear) {
+        scheduler.Record([pool = *depth_pool, query = slot * 2 + 1](vk::CommandBuffer commands) {
+            commands.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, pool, query);
+        });
+        depth_queries[slot] = {scheduler.CurrentTick(), reused_linear};
+        ++depth_pending;
+    }
+
     Scheduler::QueueTimingStats Read(const Semaphore& semaphore) {
         using Clock = std::chrono::steady_clock;
         const auto start = Clock::now();
@@ -101,6 +133,20 @@ public:
             stats.completed += ready;
         }
         stats.gpu_span_ms = double(coverage.Ticks()) * period_ns / 1e6;
+        while (depth_pending && semaphore.IsFree(depth_queries[depth_tail].tick)) {
+            const auto result = device.getQueryPoolResults(
+                *depth_pool, depth_tail * 2, 2, 2 * sizeof(u64), results.data(), sizeof(u64),
+                vk::QueryResultFlagBits::e64);
+            if (result != vk::Result::eSuccess) {
+                break;
+            }
+            const u32 mode = depth_queries[depth_tail].reused_linear;
+            stats.depth_copy_ms[mode] += double((results[1] - results[0]) & timestamp_mask) *
+                                         period_ns / 1e6;
+            ++stats.depth_copy_samples[mode];
+            depth_tail = (depth_tail + 1) % Slots;
+            --depth_pending;
+        }
         stats.waiting_ms = double(waiting_ns.load(std::memory_order_relaxed)) / 1e6;
         stats.submit_lock_ms = double(submit_lock_ns.load(std::memory_order_relaxed)) / 1e6;
         stats.query_cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
@@ -116,11 +162,19 @@ private:
     vk::UniqueQueryPool pool;
     Scheduler::QueueTimingStats stats{};
     GpuTimestampCoverage coverage;
+    const u64 timestamp_mask;
     double period_ns{};
     std::array<u64, Slots> ticks{};
     std::array<u64, Slots * 2> results{};
     u32 tail{};
     bool recording{};
+    struct DepthQuery {
+        u64 tick;
+        bool reused_linear;
+    };
+    vk::UniqueQueryPool depth_pool;
+    std::array<DepthQuery, Slots> depth_queries{};
+    u32 depth_tail{}, depth_pending{}, depth_sequence{};
 };
 
 void Scheduler::EnableQueueTiming() {
@@ -135,6 +189,14 @@ void Scheduler::EnableQueueTiming() {
 
 Scheduler::QueueTimingStats Scheduler::ReadQueueTiming() {
     return queue_timing ? queue_timing->Read(work_semaphore) : QueueTimingStats{};
+}
+
+std::optional<u32> Scheduler::BeginDepthCopyTiming() {
+    return queue_timing ? queue_timing->BeginDepthCopy(*this) : std::nullopt;
+}
+
+void Scheduler::EndDepthCopyTiming(u32 slot, bool reused_linear) {
+    queue_timing->EndDepthCopy(*this, slot, reused_linear);
 }
 #endif
 
