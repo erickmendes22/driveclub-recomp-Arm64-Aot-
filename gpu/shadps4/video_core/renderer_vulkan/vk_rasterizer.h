@@ -112,6 +112,7 @@ public:
 
     void DispatchDirect();
     void DispatchIndirect(VAddr address, u32 offset, u32 size);
+    [[nodiscard]] u32 DrawBatchLimit() const;
 
     void ScopeMarker(fmt::string_view fmt, fmt::format_args args, auto&& func) {
         if (host_markers_enabled) {
@@ -343,6 +344,10 @@ private:
     int last_scene_color_mask{-1};
 #endif
     u32 GuestTemporalOutput(const Shader::Info& cs);
+    u32 draw_batch_limit{};
+#ifdef __ANDROID__
+    bool compare_draw_batches{};
+#endif
     u32 batch_draws{};
     u64 batch_tick{};
     /// Everything of a direct draw after the pipeline selection (GPU thread or stage B).

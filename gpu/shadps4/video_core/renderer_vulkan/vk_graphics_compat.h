@@ -20,6 +20,10 @@ constexpr bool LocalTextureSets(const char* env, bool android = AndroidBuild) {
 constexpr bool AndroidMaterialTextureSets(const char* env, std::string_view model) {
     return env ? env[0] != '0' : model == "Adreno (TM) 840";
 }
+inline constexpr std::uint32_t ReferenceDrawBatch = 96;
+constexpr std::uint32_t DefaultDrawBatch(std::string_view model, bool android = AndroidBuild) {
+    return android && model == "Adreno (TM) 840" ? 256 : ReferenceDrawBatch;
+}
 constexpr int CubeLodMode(const char* env, bool android = AndroidBuild) {
     return env ? env[0] == '0' ? 0 : env[0] == '1' ? 1 : 2 : android ? 0 : 2;
 }

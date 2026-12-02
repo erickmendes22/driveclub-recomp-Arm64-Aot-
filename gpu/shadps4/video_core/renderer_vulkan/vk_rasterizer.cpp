@@ -157,7 +157,12 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
       pipeline_cache{instance, scheduler, liverpool, buffer_cache.GetSparsePageShift()},
       host_markers_enabled{EmulatorSettings.IsVkHostMarkersEnabled()},
       guest_markers_enabled{EmulatorSettings.IsVkGuestMarkersEnabled()} {
+    const char* batch_override = std::getenv("BB_FLUSH_DRAWS");
+    const long batch_limit = batch_override ? std::atol(batch_override)
+                                            : GraphicsCompat::DefaultDrawBatch(instance.GetModelName());
+    draw_batch_limit = batch_limit <= 0 ? 0u : u32(std::max<long>(batch_limit, 64));
 #ifdef __ANDROID__
+    compare_draw_batches = !batch_override && draw_batch_limit != GraphicsCompat::ReferenceDrawBatch;
     android_material_sets = GraphicsCompat::AndroidMaterialTextureSets(
         std::getenv("BB_TEXTURE_SET_LOCAL"), instance.GetModelName());
 #endif
@@ -1916,9 +1921,6 @@ void Rasterizer::CaptureSceneImage(AndroidGraphicsCapture& capture,
 }
 #endif
 
-// Submits the open command buffer once it holds BB_FLUSH_DRAWS draws (0: only at the usual points). The GPU then
-// starts on the first draws of a frame while the rest are still recorded, and a guest readback waits for the last
-// batch only, not for the whole frame recorded so far.
 namespace {
 // The UNORM format of an 8-bit display buffer (the HDR pass compares sRGB encoded values), or
 // undefined for other formats.
@@ -2131,14 +2133,20 @@ vk::ImageView Rasterizer::HdrHudless(VAddr address) const {
     return {};
 }
 
+u32 Rasterizer::DrawBatchLimit() const {
+#ifdef __ANDROID__
+    if (compare_draw_batches && AndroidGraphicsCapture::UseReferenceDrawBatch()) {
+        return GraphicsCompat::ReferenceDrawBatch;
+    }
+#endif
+    return draw_batch_limit;
+}
+
 void Rasterizer::FlushLongBatch() {
-    static const u32 interval = [] {
-        const char* env = std::getenv("BB_FLUSH_DRAWS");
-        const long v = env ? std::atol(env) : 96;
-        return v <= 0 ? 0u : u32(std::max<long>(v, 64));
-    }();
-    // bbport: on stage B too: while packets are in flight it owns the scheduler (two-stage pipe). Skipped there
-    // before, the pipe lost the 96-draw batching and the guest waited twice as long for readbacks.
+    // Submit partway through a frame so recording and GPU execution can overlap.
+    // A longer batch on Adreno reduces forced render-pass stores and reloads.
+    // Readbacks, fences, resource exhaustion and frame flips keep their own boundaries.
+    const u32 interval = DrawBatchLimit();
     if (!interval) {
         return;
     }
@@ -2149,6 +2157,12 @@ void Rasterizer::FlushLongBatch() {
     }
     if (++batch_draws >= interval) {
         batch_draws = 0;
+#ifdef __ANDROID__
+        GraphicsForensics::Note(GraphicsForensics::Event::DrawBatchFlush);
+        if (scheduler.HasOpenRendering()) {
+            GraphicsForensics::Note(GraphicsForensics::Event::DrawBatchPassSplit);
+        }
+#endif
         scheduler.Flush();
         batch_tick = scheduler.CurrentTick();
     }

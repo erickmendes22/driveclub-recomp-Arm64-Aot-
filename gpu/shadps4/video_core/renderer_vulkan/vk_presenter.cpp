@@ -81,16 +81,40 @@ double CpuClockMs() {
     return double(time.tv_sec) * 1000.0 + double(time.tv_nsec) / 1e6;
 }
 
-void ReportDrawBudget(const Scheduler::QueueTimingStats& timing, vk::Extent2D input,
-                      vk::Extent2D composed, double prepare_ms, double lease_ms, double ahead_ms) {
+void ReportDrawBudget(const Scheduler::QueueTimingStats& timing, u64 submit_tick, u32 batch_limit,
+                      vk::Extent2D input, vk::Extent2D composed,
+                      double prepare_ms, double lease_ms, double ahead_ms) {
     const auto now = FrameClock::now();
     const u64 idle_ns = BbStats::gpu_idle_ns.load(std::memory_order_relaxed);
+    using GraphicsForensics::Event;
+    const u64 forced_flushes = GraphicsForensics::Read(Event::DrawBatchFlush);
+    const u64 pass_splits = GraphicsForensics::Read(Event::DrawBatchPassSplit);
     static auto started = now;
     static auto previous = timing;
     static auto previous_idle_ns = idle_ns;
+    static auto previous_submit_tick = submit_tick;
+    static auto previous_forced_flushes = forced_flushes;
+    static auto previous_pass_splits = pass_splits;
+    static auto previous_batch_limit = batch_limit;
     static double previous_cpu_ms = CpuClockMs();
     static u32 frames = 0;
     static double prepare_total = 0.0, lease_total = 0.0, ahead_total = 0.0;
+    const auto start_window = [&](double cpu_ms) {
+        started = now;
+        previous = timing;
+        previous_idle_ns = idle_ns;
+        previous_submit_tick = submit_tick;
+        previous_forced_flushes = forced_flushes;
+        previous_pass_splits = pass_splits;
+        previous_batch_limit = batch_limit;
+        previous_cpu_ms = cpu_ms;
+        frames = 0;
+        prepare_total = lease_total = ahead_total = 0.0;
+    };
+    if (batch_limit != previous_batch_limit) {
+        start_window(CpuClockMs());
+        return;
+    }
     ++frames;
     prepare_total += prepare_ms;
     lease_total += lease_ms;
@@ -106,7 +130,9 @@ void ReportDrawBudget(const Scheduler::QueueTimingStats& timing, vk::Extent2D in
                 "draw_cpu_ms/frame=%.2f draw_idle_ms/frame=%.2f "
                 "prepare_ms/frame=%.2f frame_lease_ms/frame=%.2f frames_ahead_ms/frame=%.2f "
                 "draw_timeline_wait_ms/frame=%.2f gpu_draw_span_ms/frame=%.2f "
-                "gpu_queries=%llu gpu_pending=%u gpu_skipped=%llu query_read_ms/frame=%.3f\n",
+                "gpu_queries=%llu gpu_pending=%u gpu_skipped=%llu query_read_ms/frame=%.3f "
+                "batch_limit=%u draw_submits/frame=%.2f forced_batches/frame=%.2f "
+                "batch_pass_splits/frame=%.2f\n",
                 frames, seconds, input.width, input.height, composed.width, composed.height,
                 thread_delta >= 0 ? thread_delta / frames : -1.0,
                 double(idle_ns - previous_idle_ns) / 1e6 / frames, prepare_total / frames,
@@ -114,13 +140,11 @@ void ReportDrawBudget(const Scheduler::QueueTimingStats& timing, vk::Extent2D in
                 (timing.waiting_ms - previous.waiting_ms) / frames, gpu_ms >= 0 ? gpu_ms / frames : -1.0,
                 static_cast<unsigned long long>(timing.completed - previous.completed), timing.pending,
                 static_cast<unsigned long long>(timing.skipped - previous.skipped),
-                (timing.query_cpu_ms - previous.query_cpu_ms) / frames);
-    started = now;
-    previous = timing;
-    previous_idle_ns = idle_ns;
-    previous_cpu_ms = cpu_ms;
-    frames = 0;
-    prepare_total = lease_total = ahead_total = 0.0;
+                (timing.query_cpu_ms - previous.query_cpu_ms) / frames, batch_limit,
+                double(submit_tick - previous_submit_tick) / frames,
+                double(forced_flushes - previous_forced_flushes) / frames,
+                double(pass_splits - previous_pass_splits) / frames);
+    start_window(cpu_ms);
 }
 #endif
 } // namespace
@@ -1098,7 +1122,8 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     }
 #ifdef __ANDROID__
     const auto end = FrameClock::now();
-    ReportDrawBudget(draw_scheduler.ReadQueueTiming(), image_size, {frame->width, frame->height},
+    ReportDrawBudget(draw_scheduler.ReadQueueTiming(), draw_scheduler.CurrentTick(),
+                     rasterizer->DrawBatchLimit(), image_size, {frame->width, frame->height},
                      std::chrono::duration<double, std::milli>(end - prepare_start).count(),
                      std::chrono::duration<double, std::milli>(lease_end - lease_start).count(),
                      std::chrono::duration<double, std::milli>(end - ahead_begin).count());

@@ -60,6 +60,7 @@ public:
     static bool MaskCorruptColor(std::string_view gpu);
     static bool BypassPerformanceChanges();
     static bool RepeatSuboptimalRecreation();
+    static bool UseReferenceDrawBatch();
 
     static bool Supports(vk::Format format);
 

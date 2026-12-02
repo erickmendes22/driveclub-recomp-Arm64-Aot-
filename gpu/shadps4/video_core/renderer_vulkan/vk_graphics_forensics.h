@@ -21,7 +21,8 @@ enum class Event : std::size_t {
     ComputeCopyShapeMismatch, ShaderSharpRecovered,
     Depth16Copy, Depth16CopyRejected, Depth16SampleQueued, Depth16SampleChecked,
     Depth16SampleMismatch, Depth32Copy, Depth32BufferOnly, Depth32CopyRejected,
-    Depth32SampleQueued, Depth32SampleChecked, Depth32SampleMismatch, Depth32TextureBound, Count
+    Depth32SampleQueued, Depth32SampleChecked, Depth32SampleMismatch, Depth32TextureBound,
+    DrawBatchFlush, DrawBatchPassSplit, Count
 };
 inline constexpr std::array<const char*, static_cast<std::size_t>(Event::Count)> Names{
     "image_absent","image_unreadable","image_size_mismatch","image_ambiguous",
@@ -33,7 +34,8 @@ inline constexpr std::array<const char*, static_cast<std::size_t>(Event::Count)>
     "copy_shape_mismatch","sharp_shift_recovered",
     "depth16_copy","depth16_copy_rejected","depth16_sample_queued","depth16_sample_checked",
     "depth16_sample_mismatch","depth32_copy","depth32_buffer_only","depth32_copy_rejected",
-    "depth32_sample_queued","depth32_sample_checked","depth32_sample_mismatch","depth32_texture_bound"
+    "depth32_sample_queued","depth32_sample_checked","depth32_sample_mismatch","depth32_texture_bound",
+    "draw_batch_flush","draw_batch_pass_split"
 };
 inline std::array<std::atomic<std::uint64_t>, Names.size()> Counts{};
 inline std::uint64_t Note(Event event) noexcept {

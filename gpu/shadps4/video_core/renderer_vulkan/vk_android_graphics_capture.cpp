@@ -230,7 +230,7 @@ std::shared_ptr<AndroidGraphicsCapture> AndroidGraphicsCapture::Take(u64 frame, 
 }
 
 void AndroidGraphicsCapture::SetTrial(int mode) {
-    trial.store(std::clamp(mode, 0, 6), std::memory_order_relaxed);
+    trial.store(std::clamp(mode, 0, 7), std::memory_order_relaxed);
     std::printf("GPU_FRAME_CAPTURE trial=%d\n", trial.load(std::memory_order_relaxed));
     std::fflush(stdout);
 }
@@ -254,6 +254,10 @@ bool AndroidGraphicsCapture::BypassPerformanceChanges() {
 
 bool AndroidGraphicsCapture::RepeatSuboptimalRecreation() {
     return trial.load(std::memory_order_relaxed) == 6;
+}
+
+bool AndroidGraphicsCapture::UseReferenceDrawBatch() {
+    return trial.load(std::memory_order_relaxed) == 7;
 }
 
 bool AndroidGraphicsCapture::Reserve(Stage stage) {

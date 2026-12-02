@@ -141,8 +141,9 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         menu.getMenu().add(0, 1, 4, "Testar sem luzes locais");
         menu.getMenu().add(0, 5, 5, "Comparar sem otimizações");
         menu.getMenu().add(0, 6, 6, "Comparar apresentação da 0.29");
+        menu.getMenu().add(0, 7, 7, "Comparar lotes de 96 draws");
         String[] labels = {"Quadro", "Quadro luzes", "Quadro TAA", "Quadro original", "Quadro corrigido",
-                "Quadro de referência", "Quadro 0.29"};
+                "Quadro de referência", "Quadro 0.29", "Quadro 96 draws"};
         menu.setOnMenuItemClickListener(item -> {
             int mode = item.getItemId();
             graphicsTrialNative(mode);
