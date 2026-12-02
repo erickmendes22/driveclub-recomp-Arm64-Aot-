@@ -1378,6 +1378,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         static std::array<u32, max_bucket_ms + 1> frame_times{};
         static u32 samples = 0, gpu_source_wait_frames = 0;
         static double source_wait_total = 0.0, present_total = 0.0;
+        static PresentCpuTimes present_parts{};
         static bool status_bypass = bypass_performance;
         static u64 last_texture_hits = GraphicsForensics::Read(Event::TextureMemoHit);
         static u64 last_texture_misses = GraphicsForensics::Read(Event::TextureMemoMiss);
@@ -1392,6 +1393,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
             frame_times.fill(0);
             samples = gpu_source_wait_frames = 0;
             source_wait_total = present_total = 0.0;
+            present_parts = {};
             last_texture_hits = GraphicsForensics::Read(Event::TextureMemoHit);
             last_texture_misses = GraphicsForensics::Read(Event::TextureMemoMiss);
         }
@@ -1399,6 +1401,10 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         gpu_source_wait_frames += use_gpu_source_wait;
         present_total +=
             std::chrono::duration<double, std::milli>(last_real_shown - presented_generated).count();
+        present_parts.acquire_ms += last_present_cpu.acquire_ms;
+        present_parts.submit_ms += last_present_cpu.submit_ms;
+        present_parts.queue_lock_ms += last_present_cpu.queue_lock_ms;
+        present_parts.queue_present_ms += last_present_cpu.queue_present_ms;
 #endif
         ++status_games;
         status_images += 1 + shown;
@@ -1448,11 +1454,18 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
                         gpu_source_wait_frames, status_games,
                         static_cast<unsigned long long>(hits - last_texture_hits),
                         static_cast<unsigned long long>(misses - last_texture_misses));
+            std::printf("; present_cpu_ms/frame acquire=%.2f submit=%.2f queue_lock=%.2f "
+                        "queue_present=%.2f",
+                        present_parts.acquire_ms / status_games,
+                        present_parts.submit_ms / status_games,
+                        present_parts.queue_lock_ms / status_games,
+                        present_parts.queue_present_ms / status_games);
             last_texture_hits = hits;
             last_texture_misses = misses;
             frame_times.fill(0);
             samples = gpu_source_wait_frames = 0;
             source_wait_total = present_total = 0.0;
+            present_parts = {};
 #endif
             {
                 // Game files looked for and not found (runtime_file.c): on disk, and answered from memory.
@@ -1632,6 +1645,13 @@ void Presenter::UpdateFrameGenLimit(bool wanted, double work_ms) {
 }
 
 bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool notify_launcher) {
+#ifdef __ANDROID__
+    using Clock = std::chrono::steady_clock;
+    const auto acquire_start = notify_launcher ? Clock::now() : Clock::time_point{};
+    const auto elapsed_ms = [](Clock::time_point start, Clock::time_point end) {
+        return std::chrono::duration<double, std::milli>(end - start).count();
+    };
+#endif
     if (!swapchain.AcquireNextImage()) {
         swapchain.Recreate(window.GetWidth(), window.GetHeight());
         if (!swapchain.AcquireNextImage()) {
@@ -1640,6 +1660,11 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool noti
             return false;
         }
     }
+#ifdef __ANDROID__
+    if (notify_launcher) {
+        last_present_cpu.acquire_ms = elapsed_ms(acquire_start, Clock::now());
+    }
+#endif
 
     // Reset fence for queue submission. Do it here instead of GetRenderFrame() because we may
     // skip frame because of slow swapchain recreation. If a frame skip occurs, we skip signal
@@ -1841,7 +1866,15 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool noti
         // Also covers the generated frames' submissions before it on this queue.
         info.AddSignal(frame->present_done);
     }
+#ifdef __ANDROID__
+    const auto submit_start = notify_launcher ? Clock::now() : Clock::time_point{};
+#endif
     scheduler.Flush(info);
+#ifdef __ANDROID__
+    if (notify_launcher) {
+        last_present_cpu.submit_ms = elapsed_ms(submit_start, Clock::now());
+    }
+#endif
 
     if (last) {
         Reflex::TraceCpuPresent(frame->content_frame_id);
@@ -1849,9 +1882,19 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool noti
     Reflex::OnPresentBegin(frame->reflex_frame_id, reflex_ordinary);
     // Present to swapchain.
     {
+#ifdef __ANDROID__
+        const auto lock_start = notify_launcher ? Clock::now() : Clock::time_point{};
+#endif
         std::scoped_lock submit_lock{Scheduler::submit_mutex};
+#ifdef __ANDROID__
+        const auto present_start = notify_launcher ? Clock::now() : Clock::time_point{};
+#endif
         const auto presentation = swapchain.Present();
 #ifdef __ANDROID__
+        if (notify_launcher) {
+            last_present_cpu.queue_lock_ms = elapsed_ms(lock_start, present_start);
+            last_present_cpu.queue_present_ms = elapsed_ms(present_start, Clock::now());
+        }
         if (capture) {
             capture->Finish(presentation.CountsGameFrame(true) ? "queued" : "not queued");
         }

@@ -1784,8 +1784,9 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
     // until the registry changes. Dirty/unmodified images can become readable
     // after a render or copy without a registration or generation change.
     const u64 generation = texture_cache.RegistryGeneration();
-    auto& miss = image_miss_cache[((device_addr >> 6) ^ size * 0x9E3779B1u) % image_miss_cache.size()];
-    if (miss.address == device_addr && miss.size == size && miss.generation == generation &&
+    const u64 key = (device_addr >> 4) ^ (device_addr >> 15) ^ (device_addr >> 26);
+    auto& miss = image_miss_cache[key % image_miss_cache.size()];
+    if (miss.address == device_addr && miss.generation == generation &&
         !BbToggle::Disabled(BbToggle::TextureBindingMemo)) {
         Vulkan::GraphicsForensics::Note(Vulkan::GraphicsForensics::Event::TexelMissMemoHit);
         return false;
@@ -1803,7 +1804,8 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
             return true;
         }
         if (!has_registered_image) {
-            miss = {device_addr, size, generation};
+            // No registered image starts here, regardless of the requested span.
+            miss = {device_addr, generation};
         }
         return false;
     }

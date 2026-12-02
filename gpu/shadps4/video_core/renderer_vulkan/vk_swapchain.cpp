@@ -252,11 +252,24 @@ void Swapchain::FindPresentMode() {
 
     if (std::ranges::find(modes, present_mode) == modes.cend()) {
         // FIFO is guaranteed to be supported by the Vulkan spec.
-        constexpr auto fallback = vk::PresentModeKHR::eFifo;
+        auto fallback = vk::PresentModeKHR::eFifo;
+#ifdef __ANDROID__
+        if (present_mode == vk::PresentModeKHR::eImmediate &&
+            std::ranges::find(modes, vk::PresentModeKHR::eMailbox) != modes.cend()) {
+            fallback = vk::PresentModeKHR::eMailbox;
+        }
+#endif
         LOG_WARNING(Render, "Requested present mode {} is not supported, falling back to {}.",
                     vk::to_string(present_mode), vk::to_string(fallback));
         present_mode = fallback;
     }
+#ifdef __ANDROID__
+    std::printf("GPU: Android present modes");
+    for (const auto mode : modes) {
+        std::printf(" %s", vk::to_string(mode).c_str());
+    }
+    std::printf(" (selected %s)\n", vk::to_string(present_mode).c_str());
+#endif
 }
 
 void Swapchain::SetSurfaceProperties() {
