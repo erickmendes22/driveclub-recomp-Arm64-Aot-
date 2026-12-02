@@ -303,6 +303,14 @@ void Generations(const std::vector<PatchEntry>& catalogue) {
   for (const auto& src : kModules) if (!src.on_load)
     assert(ReadFile(update / (std::string(src.folder) + src.name)) == module);
 
+  assert(fs::remove(update / "logiWheel.prx"));
+  assert(run(root / "android-without-wheel", original).empty());
+  assert(PrepareGame(update, base, root / "desktop-without-wheel", patch, false, progress).find("logiWheel.prx") != std::string::npos);
+  assert(fs::remove(update / "libtbb.prx"));
+  assert(run(root / "android-without-tbb", original).find("libtbb.prx") != std::string::npos);
+  WriteFile(update / "libtbb.prx", module);
+  WriteFile(update / "logiWheel.prx", module);
+
   WriteFile(update / "sce_sys/param.sfo", Metadata("CUSA99999", "01.28"));
   assert(!run(root / "other-title", original).empty());
   WriteFile(update / "sce_sys/param.sfo", Metadata("CUSA00093", "01.27"));

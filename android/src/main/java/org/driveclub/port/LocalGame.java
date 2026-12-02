@@ -10,6 +10,7 @@ import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Comparator;
+import java.util.StringJoiner;
 import java.util.stream.Stream;
 
 /** Prepare selected folders or installed packages entirely on this device. */
@@ -97,14 +98,18 @@ final class LocalGame {
             copy(updateFiles, "eboot.bin", updateDir.resolve("eboot.bin"));
             copy(updateFiles, updateFiles.hasFile("sce_sys/param.sfo") ? "sce_sys/param.sfo" : "param.sfo",
                     updateDir.resolve("sce_sys/param.sfo"));
+            StringJoiner stagedModules = new StringJoiner(", ");
             for (String name : MODULES) {
                 boolean baseFirst = name.startsWith("libfmod");
                 RuntimeFiles first = baseFirst ? baseFiles : updateFiles;
                 RuntimeFiles second = baseFirst ? updateFiles : baseFiles;
                 RuntimeFiles source = first.hasFile(name) ? first : second.hasFile(name) ? second : null;
-                if (source != null) copy(source, name, updateDir.resolve(name));
-                else if (!name.equals("oskGNMm.prx")) throw new IOException("Arquivo ausente: " + name);
+                // Stage what is available. The Driveclub loader checks which modules are required.
+                if (source == null) continue;
+                copy(source, name, updateDir.resolve(name));
+                stagedModules.add(name);
             }
+            log.write("Módulos", stagedModules.setEmptyValue("Nenhum módulo encontrado nas pastas selecionadas").toString());
             try (InputStream xml = context.getAssets().open("DriveClub.xml")) {
                 Files.copy(xml, next.resolve("patches.xml"));
             }

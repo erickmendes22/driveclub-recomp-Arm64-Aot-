@@ -1012,11 +1012,12 @@ struct ModuleSource {
   const char* folder;
   const char* order;  // U = update dump first, B = base dump first
   bool on_load = false;  // started when the game loads it (kStartOnLoad); a dump without it only lacks that feature
+  bool optional_on_android = false;
 };
 const ModuleSource kModules[] = {
     {"libc.prx", "sce_module/", "UB"},      {"libSceFios2.prx", "sce_module/", "UB"}, {"libtbb.prx", "", "UB"},
     {"libfmod.prx", "", "BU"},              {"libfmodstudio.prx", "", "BU"},          {"iksemelGNMm.prx", "", "UB"},
-    {"logiWheel.prx", "", "UB"},
+    {"logiWheel.prx", "", "UB", false, true},  // Android can report a disconnected wheel through its own pad backend.
     // The on-screen keyboard (club names, searches): its module_start registers the "OnScreenKeyboard" service with
     // the service list the game passes, and the service shows the system text dialog (libSceImeDialog).
     {"oskGNMm.prx", "", "UB", true},
@@ -1173,7 +1174,7 @@ std::string PrepareGame(const fs::path& update, const fs::path& base, const fs::
         const fs::path candidate = (*o == 'U' ? update : base) / (std::string(src.folder) + src.name);
         if (fs::exists(candidate)) { found = candidate; break; }
       }
-      if (found.empty() && src.on_load) continue;
+      if (found.empty() && (src.on_load || (options && src.optional_on_android))) continue;
       if (found.empty()) return std::string(src.name) + " was not found in the game folders.";
       if (std::string(src.name) == "libc.prx") libc_path = found;
       if (src.on_load) on_load.insert(src.name);

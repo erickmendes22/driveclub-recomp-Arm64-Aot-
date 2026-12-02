@@ -27,7 +27,7 @@ Java_org_driveclub_port_PortActivity_inspect(JNIEnv* env, jclass, jbyteArray byt
     const char* result = "Metadados inválidos ou sem TITLE_ID.";
     switch (InspectUpdateMetadata(data)) {
         case UpdateMetadata::driveclub_128: result = "Driveclub identificado. Atualização 1.28 confirmada pelo SFO."; break;
-        case UpdateMetadata::other_version: result = "Driveclub identificado. O SFO não confirma a versão 1.28."; break;
+        case UpdateMetadata::other_version: result = "Driveclub identificado. O executável será conferido durante a preparação."; break;
         case UpdateMetadata::other_title: result = "O título indicado pelo SFO não é uma edição compatível de Driveclub."; break;
         case UpdateMetadata::invalid: break;
     }

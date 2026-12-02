@@ -174,6 +174,41 @@ static ABI int32_t pad_light(int32_t handle,const uint8_t *rgb) {
     pthread_mutex_lock(&pad_lock); memcpy(light,rgb,3); pthread_mutex_unlock(&pad_lock); return 0;
 }
 static ABI int32_t pad_reset_light(int32_t handle) { const uint8_t rgb[3]={0,0,255}; return pad_light(handle,rgb); }
+
+/* The Driveclub 1.28 entry calls logiWheelInit even when loading the PRX
+ * fails. Bind its wheel imports to the disconnected-device path on Android
+ * when the launcher did not have a wheel library to link. */
+#define LOGI_DISCONNECTED ((int32_t)UINT32_C(0x80000004))
+#define LOGI_INVALID_ARG ((int32_t)UINT32_C(0x80000001))
+
+static ABI int32_t logi_init(uint32_t version) {
+    printf("Runtime: logiWheelInit(0x%x): Android wheel module absent; reporting no Logitech wheel\n",version);
+    return 0;
+}
+static ABI int32_t logi_term(void) { return 0; }
+static ABI int32_t logi_read_state(void *state) { return state ? LOGI_DISCONNECTED : LOGI_INVALID_ARG; }
+static ABI int32_t logi_play_effect(int32_t *id,const void *parameters) {
+    return id && parameters ? LOGI_DISCONNECTED : LOGI_INVALID_ARG;
+}
+static ABI int32_t logi_update_effect(int32_t id,const void *parameters) {
+    (void)id;
+    return parameters ? LOGI_DISCONNECTED : LOGI_INVALID_ARG;
+}
+static ABI int32_t logi_stop_effect(int32_t id) { (void)id; return LOGI_DISCONNECTED; }
+static ABI int32_t logi_set_range(int32_t degrees,uint8_t flag) {
+    (void)degrees;
+    (void)flag;
+    return LOGI_DISCONNECTED;
+}
+static ABI int32_t logi_byte_call(uint8_t flag) { (void)flag; return LOGI_DISCONNECTED; }
+
+static const RuntimeExport logitech_exports[]={
+    {"rqu39g1mv38",logi_init}, {"MjWOyyyHMbw",logi_term}, {"pkk2E4Izy-Q",logi_read_state},
+    {"OO6XBeuXhsg",logi_play_effect}, {"mPcvqcI2O50",logi_update_effect}, {"0gsOoL2NyqQ",logi_stop_effect},
+    {"-8HzgEWqpx4",logi_byte_call}, {"rFRMV3lLSJs",logi_set_range},
+    {"xqPuCy0mIrc",logi_byte_call}, {"MubUr+Qm4M4",logi_byte_call}
+};
+
 static const RuntimeExport exports[]={
     {"scePadInit",pad_init},{"scePadOpen",pad_open},{"scePadOpenExt",pad_open_ext},{"scePadClose",pad_close},
     {"scePadReadState",pad_read_state},{"scePadRead",pad_read},{"scePadGetControllerInformation",pad_info},
@@ -185,7 +220,14 @@ static const RuntimeExport exports[]={
     {"scePadSetAngularVelocityDeadbandState",pad_ok_flag},{"scePadSetTiltCorrectionState",pad_ok_flag},
     {"scePadSetMotionSensorState",pad_ok_flag}
 };
-uintptr_t runtime_pad_resolve(const char *name) { return RUNTIME_LOOKUP(exports,name); }
+uintptr_t runtime_pad_resolve(const char *name) {
+    for (size_t i=0;i<sizeof(logitech_exports)/sizeof(*logitech_exports);++i) {
+        const RuntimeExport *entry=&logitech_exports[i];
+        if (!strncmp(name,entry->name,11) && name[11]=='#' && runtime_linked_module_handle("logiWheel.prx")<0)
+            return (uintptr_t)entry->function;
+    }
+    return RUNTIME_LOOKUP(exports,name);
+}
 void runtime_pad_report(void) { printf("Runtime: pad reads=%zu, input=Android, wheel=none\n",reads); }
 int runtime_pad_pedals(float *throttle,float *brake,float *clutch) {
     pthread_mutex_lock(&pad_lock);

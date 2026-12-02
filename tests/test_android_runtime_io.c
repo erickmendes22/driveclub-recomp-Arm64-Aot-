@@ -21,9 +21,14 @@ typedef struct { int64_t sec, usec; } TestTimeval;
 static char root[512],archive[600];
 static int last_provider_fd=-1,provider_opens,provider_resolves;
 static _Thread_local int32_t guest_errno;
+static int wheel_module_linked;
 int32_t *runtime_errno(void) { return &guest_errno; }
 int32_t runtime_guest_errno(int value) { return value; }
 int runtime_benchmark_marker(const char *path) { (void)path; return 0; }
+int32_t runtime_linked_module_handle(const char *path) {
+    assert(!strcmp(path,"logiWheel.prx"));
+    return wheel_module_linked ? 0x1006 : (int32_t)UINT32_C(0x80020002);
+}
 uintptr_t runtime_lookup(const RuntimeExport *table,size_t count,const char *name) {
     for (size_t i=0;i<count;++i) if (!strcmp(table[i].name,name)) return (uintptr_t)table[i].function;
     return 0;
@@ -156,8 +161,27 @@ static void test_pad(void) {
     assert(read_pad(handle,data)==0); memcpy(&buttons,data,4); assert(buttons==0);
     assert(close_pad(handle)==0 && read_pad(handle,data)<0);
 }
+static void test_optional_wheel(void) {
+    const char *imports[]={"rqu39g1mv38#wheel", "MjWOyyyHMbw#wheel", "pkk2E4Izy-Q#wheel", "OO6XBeuXhsg#wheel",
+                           "mPcvqcI2O50#wheel", "0gsOoL2NyqQ#wheel", "-8HzgEWqpx4#wheel", "rFRMV3lLSJs#wheel",
+                           "xqPuCy0mIrc#wheel", "MubUr+Qm4M4#wheel"};
+    for (size_t i=0;i<sizeof(imports)/sizeof(*imports);++i) assert(runtime_pad_resolve(imports[i]));
+    int32_t (ABI *init)(uint32_t)=(void *)runtime_pad_resolve(imports[0]);
+    int32_t (ABI *read_state)(void *)=(void *)runtime_pad_resolve(imports[2]);
+    unsigned char state[0x25];
+    memset(state,0xa5,sizeof(state));
+    assert(init(0x1000c)==0);
+    assert(read_state(state)==(int32_t)UINT32_C(0x80000004));
+    for (size_t i=0;i<sizeof(state);++i) assert(state[i]==0xa5);
+    assert(read_state(NULL)==(int32_t)UINT32_C(0x80000001));
+    assert(!runtime_pad_resolve("rqu39g1mv38_invalid"));
+    wheel_module_linked=1;
+    for (size_t i=0;i<sizeof(imports)/sizeof(*imports);++i) assert(!runtime_pad_resolve(imports[i]));
+    puts("PASS: optional Logitech wheel imports and disconnected input state");
+}
+
 int main(void) {
-    test_provider_io(); test_pad();
+    test_provider_io(); test_pad(); test_optional_wheel();
     puts("Android runtime IO passed: 64-bit archive reads, FD ownership, read-only trees, directories, saves, futimes and controller state.");
     return 0;
 }
