@@ -11,6 +11,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.TreeSet;
 
 /** Convert the named loader image to bb-recomp's input without changing the runtime image. */
 final class AotBootImage {
@@ -57,12 +58,15 @@ final class AotBootImage {
     }
 
     private static final class Segment {
-        final long start, size, flags;
+        final long start, size, flags, lengthPosition;
+        long compilerSize;
 
-        Segment(long start, long size, long flags) {
+        Segment(long start, long size, long flags, long lengthPosition) {
             this.start = start;
             this.size = size;
             this.flags = flags;
+            this.lengthPosition = lengthPosition;
+            this.compilerSize = size;
         }
 
         boolean contains(long offset, long length, boolean includePadding) {
@@ -81,7 +85,7 @@ final class AotBootImage {
         }
     }
 
-    static void write(Path boot, Path patches, Path output, Path moduleList) throws IOException {
+    static List<Long> write(Path boot, Path patches, Path output, Path moduleList) throws IOException {
         try (RandomAccessFile src = new RandomAccessFile(boot.toFile(), "r");
              RandomAccessFile dst = new RandomAccessFile(output.toFile(), "rw")) {
             magic(src, "BBPROBE6");
@@ -121,8 +125,8 @@ final class AotBootImage {
             List<Segment> spans = new ArrayList<>();
             for (int i = 0; i < segments; i++) {
                 long start = count(src, size), length = count(src, size - start), flags = count(src, 7);
-                spans.add(new Segment(start, length, flags));
                 put(dst, start);
+                spans.add(new Segment(start, length, flags, dst.getFilePointer()));
                 put(dst, length);
                 put(dst, flags);
             }
@@ -145,14 +149,16 @@ final class AotBootImage {
             long image = dst.getFilePointer();
             if (src.length() - src.getFilePointer() != size) throw new EOFException("Imagem AOT truncada");
             copy(src, dst, size);
-            applyPatches(patches, dst, image, size, spans, slots);
+            List<Long> entries = applyPatches(patches, dst, image, size, spans, slots);
             String json = "{\"modules\":[" + String.join(",", names) + "]}";
             Files.write(moduleList, json.getBytes(StandardCharsets.UTF_8));
+            return entries;
         }
     }
 
-    private static void applyPatches(Path path, RandomAccessFile output, long image, long imageSize,
+    private static List<Long> applyPatches(Path path, RandomAccessFile output, long image, long imageSize,
                                      List<Segment> segments, TreeMap<Long, Relocation> slots) throws IOException {
+        TreeSet<Long> entries = new TreeSet<>();
         try (RandomAccessFile patches = new RandomAccessFile(path.toFile(), "r")) {
             magic(patches, "BBPATCH2");
             if (word(patches) != PATCH_BASE) throw new IOException("Base do patch AOT inválida");
@@ -160,8 +166,21 @@ final class AotBootImage {
             for (long i = 0; i < records; i++) {
                 long offset = count(patches, imageSize);
                 int length = (int) count(patches, Math.min(4096, imageSize - offset));
-                if (length == 0 || segments.stream().noneMatch(s -> s.contains(offset, length, true))) {
-                    throw new IOException("Patch AOT fora do segmento vinculado");
+                if (length == 0) throw new IOException("Patch AOT vazio");
+                Segment owner = patchOwner(segments, offset, length);
+                // The runtime maps complete pages; the compiler sees exact segment lengths.
+                // Extend only to the last actual write, and seed every separately injected
+                // executable record in the ORIGINAL padding (including disjoint epilogues).
+                // Ordinary in-segment patches and non-executable data never become entries.
+                if (!owner.contains(offset, length, false)) {
+                    long end = offset + length;
+                    for (Segment other : segments) {
+                        if (other != owner && other.start < end && other.start + other.size > owner.start + owner.size) {
+                            throw new IOException("Patch AOT invade outro segmento vinculado");
+                        }
+                    }
+                    owner.compilerSize = Math.max(owner.compilerSize, end - owner.start);
+                    if ((owner.flags & 1) != 0 && offset >= owner.start + owner.size) entries.add(offset);
                 }
                 byte[] bytes = read(patches, length);
                 for (Map.Entry<Long, Relocation> slot :
@@ -187,5 +206,25 @@ final class AotBootImage {
             }
             if (patches.getFilePointer() != patches.length()) throw new IOException("Dados extras na tabela de patches AOT");
         }
+        // The input-only header advertises the code the loader already makes available.
+        // Do not modify BBPROBE6 or round a whole data page into executable memory.
+        for (Segment segment : segments) {
+            if (segment.compilerSize != segment.size) {
+                output.seek(segment.lengthPosition);
+                put(output, segment.compilerSize);
+            }
+        }
+        return new ArrayList<>(entries);
+    }
+
+    private static Segment patchOwner(List<Segment> segments, long offset, long length) throws IOException {
+        Segment owner = null;
+        for (Segment s : segments) {
+            if (!s.contains(offset, length, true)) continue;
+            if (owner != null) throw new IOException("Patch AOT em segmentos ambiguos");
+            owner = s;
+        }
+        if (owner == null) throw new IOException("Patch AOT fora do segmento vinculado");
+        return owner;
     }
 }

@@ -107,15 +107,22 @@ final class LocalAot {
         Files.deleteIfExists(work.resolve(LIBRARY));
         Files.deleteIfExists(work.resolve("libdriveclubaot.json"));
         Files.deleteIfExists(compileLog);
+        Path requiredEntries = work.resolve("required-entries.txt");
+        Path unitMap = work.resolve("unit-map.txt");
+        Files.deleteIfExists(requiredEntries);
+        Files.deleteIfExists(unitMap);
         try {
             progress.update(76, "Preparando a imagem ARM64 local");
-            AotBootImage.write(prep.resolve("boot-linked.bin"), prep.resolve("patches.bin"), input, modules);
+            List<Long> patchedEntries = AotBootImage.write(prep.resolve("boot-linked.bin"), prep.resolve("patches.bin"), input, modules);
+            List<String> entries = AotEntryCoverage.write(requiredEntries, patchedEntries, prep.resolve("entries-masked.txt"));
+            log.write("ARM64 AOT", "Entradas obrigatorias: " + entries.size() + " (" + patchedEntries.size() + " em codigo injetado nos segmentos)");
             List<String> command = new ArrayList<>(Arrays.asList(compiler.toString(), "--boot", input.toString(),
                     "--game-dir", game.toString(), "--prx-dir", game.toString(),
                     "--so", work.resolve(LIBRARY).toString(), "--stats", compileLog.toString(),
                     "--bundle-dir", bundle.toString(), "--variants", variants.toString()));
-            Path entries = prep.resolve("entries-masked.txt");
-            if (Files.size(entries) != 0) command.addAll(Arrays.asList("--extra-entries", entries.toString()));
+            command.addAll(Arrays.asList("--dump-units", unitMap.toString()));
+            if (!entries.isEmpty()) command.addAll(Arrays.asList("--extra-entries", requiredEntries.toString(),
+                    "--check-entries", String.join(",", entries)));
             command.addAll(FLAGS);
             log.write("ARM64 AOT", "Compilando executável, módulos e patches no aparelho. TSO desativado.");
             run(command, work, log, progress);
@@ -208,6 +215,7 @@ final class LocalAot {
             if (!traps.group(1).equals("0")) {
                 throw new IOException("AOT deixou " + traps.group(1) + " unidades sem tradução ARM64");
             }
+            AotEntryCoverage.requireUnits(work.resolve("required-entries.txt"), work.resolve("unit-map.txt"));
             return units;
         } catch (JSONException invalid) {
             throw new IOException("Metadados AOT inválidos", invalid);
@@ -244,7 +252,7 @@ final class LocalAot {
 
     private static String cacheKey(Path prep, String compilerHash) throws IOException {
         if (!compilerHash.matches(DIGEST)) throw new IOException("Identidade do compilador AOT inválida");
-        return hex(digest().digest((BuildConfig.VERSION_CODE + "\n" + FLAGS + "\n"
+        return hex(digest().digest((BuildConfig.VERSION_CODE + "\ncoverage-v2\n" + FLAGS + "\n"
                 + compilerHash + "\n" + hash(prep.resolve("boot-linked.bin")) + "\n"
                 + hash(prep.resolve("patches.bin")) + "\n" + hash(prep.resolve("hooks-masked.txt")) + "\n"
                 + hash(prep.resolve("entries-masked.txt"))).getBytes(StandardCharsets.UTF_8)));
