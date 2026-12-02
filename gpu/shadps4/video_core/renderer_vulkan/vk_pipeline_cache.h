@@ -92,11 +92,21 @@ struct PipelineSelection {
     std::array<const Shader::Info*, MaxShaderStages> infos{};
     std::array<vk::ShaderModule, MaxShaderStages> modules{};
     PipelineImageBindingCounts image_binding_counts{};
-    std::optional<Shader::Gcn::FetchShaderData> fetch_shader{};
+    // The render thread keeps a program and permutation index. Adding a
+    // permutation can move the module list, so don't retain a pointer into it.
+    const Program* fetch_program{};
+    size_t fetch_permutation{};
+    // Workers and disk preload own their snapshots.
+    std::optional<Shader::Gcn::FetchShaderData> owned_fetch_shader{};
     GraphicsPipelineKey graphics_key{};
     bool motion = false;
     DrawIndirectParams draw_indirect_params{};
     struct PrepWorker* worker{}; ///< set: read-only selection for a draw-preparation worker
+
+    const std::optional<Shader::Gcn::FetchShaderData>& FetchShader() const {
+        return fetch_program ? fetch_program->modules[fetch_permutation].spec.fetch_shader_data
+                             : owned_fetch_shader;
+    }
 };
 
 /// bbport: a draw-preparation worker's own program state (see vk_draw_prep.h).
@@ -147,8 +157,7 @@ public:
 
     const ComputePipeline* GetComputePipeline();
 
-    using Result = std::tuple<const Shader::Info*, vk::ShaderModule,
-                              std::optional<Shader::Gcn::FetchShaderData>, u64>;
+    using Result = std::tuple<const Shader::Info*, vk::ShaderModule, u64>;
     Result GetProgram(PipelineSelection& sel, Shader::HwStage stage, Shader::SwStage l_stage,
                       const Shader::ShaderParams& params, Shader::Backend::Bindings& binding);
 

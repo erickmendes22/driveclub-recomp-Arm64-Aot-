@@ -317,8 +317,8 @@ struct StageSpecializationKey {
             put(sharp);
             put(valid);
         };
-        const auto fetch = Gcn::ParseFetchShader(info);
-        put(u8(fetch.has_value()));
+        const auto* fetch = Gcn::ViewFetchShader(info);
+        put(u8(fetch != nullptr));
         if (fetch) {
             put(fetch->size);
             put(fetch->vertex_offset_sgpr);

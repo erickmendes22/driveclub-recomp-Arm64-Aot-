@@ -477,7 +477,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         GraphicsPipeline::SerializationSupport sdata{};
         it.value() = std::make_unique<GraphicsPipeline>(
             instance, scheduler, desc_heap, profile, sel.graphics_key, *pipeline_cache, sel.infos,
-            sel.runtime_infos, sel.fetch_shader, sel.modules, sdata, false);
+            sel.runtime_infos, sel.FetchShader(), sel.modules, sdata, false);
 
         RegisterPipelineData(sel.graphics_key, pipeline_hash, sdata);
         ++num_new_pipelines;
@@ -490,7 +490,6 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
                 }
             }
         }
-        sel.fetch_shader.reset();
     }
     // A pipeline the driver refused to build has a null handle: binding it crashes the driver, so skip the draw.
     if (!it->second->Handle()) {
@@ -733,7 +732,8 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
 bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
     const auto& regs = (*sel.regs);
     auto& key = sel.graphics_key;
-    sel.fetch_shader = std::nullopt;
+    sel.fetch_program = nullptr;
+    sel.owned_fetch_shader.reset();
 
     Shader::Backend::Bindings binding{};
     const auto bind_stage = [&](HwStage stage_in, SwStage stage_out) -> bool {
@@ -753,13 +753,9 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
         }
 
         const auto params = AmdGpu::GetParams(*pgm);
-        std::optional<Shader::Gcn::FetchShaderData> fetch_shader_;
-        std::tie(sel.infos[stage_out_idx], sel.modules[stage_out_idx], fetch_shader_,
+        std::tie(sel.infos[stage_out_idx], sel.modules[stage_out_idx],
                  key.stage_hashes[stage_out_idx]) =
             GetProgram(sel, stage_in, stage_out, params, binding);
-        if (fetch_shader_) {
-            sel.fetch_shader = std::move(fetch_shader_); // bbport: no vector copy per draw
-        }
         return true;
     };
 
@@ -837,11 +833,11 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
     }
 
     const auto* vs_info = sel.infos[static_cast<u32>(SwStage::Vertex)];
-    if (vs_info && sel.fetch_shader && !instance.IsVertexInputDynamicState()) {
+    if (vs_info && !instance.IsVertexInputDynamicState() && sel.FetchShader()) {
         // Without vertex input dynamic state, the pipeline needs to specialize on format.
         // Stride will still be handled outside the pipeline using dynamic state.
         u32 vertex_binding = 0;
-        for (const auto& attrib : sel.fetch_shader->attributes) {
+        for (const auto& attrib : sel.FetchShader()->attributes) {
             const auto& buffer = attrib.GetSharp(*vs_info);
             ASSERT_MSG(vertex_binding < MaxVertexBufferCount,
                        "Vertex attribute binding count exceeded limit: {} >= {}", vertex_binding,
@@ -858,7 +854,7 @@ bool PipelineCache::RefreshComputeKey() {
     Shader::Backend::Bindings binding{};
     const auto& cs_pgm = liverpool->GetCsRegs();
     const auto cs_params = AmdGpu::GetParams(cs_pgm);
-    std::tie(sel.infos[0], sel.modules[0], sel.fetch_shader, compute_key.value) =
+    std::tie(sel.infos[0], sel.modules[0], compute_key.value) =
         GetProgram(sel, HwStage::Compute, SwStage::Compute, cs_params, binding);
     return true;
 }
@@ -904,7 +900,21 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
                                                 SwStage sw_stage,
                                                 const Shader::ShaderParams& params,
                                                 Shader::Backend::Bindings& binding) {
-    auto runtime_info = BuildRuntimeInfo(sel, hw_stage, sw_stage);
+    const auto& runtime_info = BuildRuntimeInfo(sel, hw_stage, sw_stage);
+    const auto select = [&](const Program& program, size_t permutation,
+                            const Shader::Info& info) -> Result {
+        const auto& variant = program.modules[permutation];
+        if (sw_stage != SwStage::Compute && variant.spec.fetch_shader_data) {
+            if (sel.worker) {
+                // Called with programs_mutex held. The worker consumes its own snapshot.
+                sel.owned_fetch_shader = variant.spec.fetch_shader_data;
+            } else {
+                sel.fetch_program = &program;
+                sel.fetch_permutation = permutation;
+            }
+        }
+        return {&info, variant.module, variant.cache_hash};
+    };
     if (sel.worker) {
         // bbport: draw-preparation worker: look up only, with the worker's own Info copy.
         auto& worker = *sel.worker;
@@ -940,8 +950,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         info.AddBindings(binding);
         worker.stages.push_back(
             {program, params.hash, hw_stage, info.pgm_base, &info.flattened_ud_buf});
-        return std::make_tuple(&info, it->module, it->spec.fetch_shader_data,
-                               it->cache_hash);
+        return select(*program, it - program->modules.begin(), info);
     }
 
     auto it_pgm = program_cache.find(params.hash); // this thread is the only writer
@@ -960,8 +969,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
             std::unique_lock lk{programs_mutex};
             program_cache.emplace(params.hash, std::move(new_program));
         }
-        return std::make_tuple(&program->info, module, program->modules[0].spec.fetch_shader_data,
-                               perm_hash);
+        return select(*program, 0, program->info);
     }
 
     auto& program = it_pgm.value();
@@ -1029,9 +1037,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
             } else if (probe != Shader::SpecializationMemoProbe::Disabled) {
                 ++memo_hits;
                 info.AddBindings(binding);
-                return std::make_tuple(&program->info, program->modules[idx].module,
-                                       program->modules[idx].spec.fetch_shader_data,
-                                       program->modules[idx].cache_hash);
+                return select(*program, idx, info);
             }
         }
     }
@@ -1039,9 +1045,6 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
                              : Shader::StageSpecialization(info, runtime_info, profile, binding);
 
     size_t perm_idx = program->modules.size();
-    u64 perm_hash{};
-
-    vk::ShaderModule module{};
 
     // bbport: consecutive draws of a program almost always use the same permutation.
     auto it = program->last_used < program->modules.size() &&
@@ -1053,26 +1056,22 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     }
     if (it == program->modules.end()) {
         auto new_info = Shader::Info(hw_stage, sw_stage, params);
-        u64 binary_hash{};
-        std::tie(module, binary_hash) =
+        const auto [module, binary_hash] =
             CompileModule(new_info, runtime_info, params.code, perm_idx, binding);
 
-        perm_hash = RegisterShaderMeta(info, spec.fetch_shader_data, spec, binary_hash);
+        const u64 perm_hash = RegisterShaderMeta(info, spec.fetch_shader_data, spec, binary_hash);
         std::unique_lock lk{programs_mutex};
         program->AddPermut(module, std::move(spec), perm_hash);
     } else {
         info.AddBindings(binding);
-        module = it->module;
         perm_idx = std::distance(program->modules.begin(), it);
-        perm_hash = it->cache_hash;
     }
     if (keyed && !program->memo_validation.disabled) {
         program->memo_key = key;
         program->memo_valid = true;
         program->last_used = perm_idx;
     }
-    return std::make_tuple(&program->info, module,
-                           program->modules[perm_idx].spec.fetch_shader_data, perm_hash);
+    return select(*program, perm_idx, info);
 }
 
 std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule module,

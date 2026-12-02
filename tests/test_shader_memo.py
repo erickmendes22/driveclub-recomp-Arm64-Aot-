@@ -70,6 +70,13 @@ u64 RegisterShaderMeta(const Shader::Info&, const std::optional<int>&,
                       const Shader::StageSpecialization& spec, u64) { return 300 + spec.value; }
 struct Harness {
     std::shared_mutex programs_mutex;
+    enum SwStage { Vertex, Compute };
+    struct Selection {
+        bool worker{};
+        const Program* fetch_program{};
+        size_t fetch_permutation{};
+        std::optional<int> owned_fetch_shader;
+    } sel;
     std::pair<vk::ShaderModule, u64> CompileModule(Shader::Info& info, int, unsigned, size_t, unsigned& binding) {
         ++compiled_modules;
         ++binding;
@@ -79,7 +86,8 @@ struct Harness {
     using Result = std::tuple<const Shader::Info*, vk::ShaderModule, std::optional<int>, u64>;
     Result Lookup(std::unique_ptr<Program>& program) {
         auto& info = program->info;
-        const int runtime_info = 0, profile = 0, hw_stage = 0, sw_stage = 0;
+        const int runtime_info = 0, profile = 0, hw_stage = 0;
+        const SwStage sw_stage = SwStage::Vertex;
         const Shader::Params params{info.value};
         unsigned binding{};
 '''
@@ -97,11 +105,16 @@ int main() {
     for (const unsigned value : {0u, 1u, 2u}) {
         Shader::StageSpecialization spec;
         spec.value = value;
+        spec.fetch_shader_data = 20 + value;
         program->AddPermut((value + 1) * 11, spec, value + 1);
     }
     program->info.value = 1; // memo still points to incompatible permutation 0
     const auto first = harness.Lookup(program);
     Check(std::get<1>(first) == 22, "mismatching memo selects correct existing module immediately");
+#ifdef TEST_FETCH_SELECTION
+    Check(harness.sel.fetch_program == program.get() && harness.sel.fetch_permutation == 1,
+          "selected fetch data belongs to the repaired permutation");
+#endif
     Check(program->memo_validation.disabled && !program->memo_valid,
           "only the mismatching program stops trusting memo entries");
     Check(built_specs == 1 && compiled_modules == 0 && bindings_added == 1,
@@ -138,7 +151,13 @@ def main():
             else (ROOT / SOURCE).read_text())
     start = text.index("    // bbport: BB_SPEC_MEMO")
     end = text.index("\nstd::optional<vk::ShaderModule> PipelineCache::ReplaceShader", start)
-    generated = STUBS + text[start:end] + TEST
+    stubs, selection = STUBS, ""
+    helper = text.find("    const auto select = [&](const Program& program", 0, start)
+    if helper != -1:
+        selection = text[helper:text.index("\n    if (sel.worker)", helper)]
+        stubs = "#define TEST_FETCH_SELECTION\n" + stubs.replace(
+            "vk::ShaderModule, std::optional<int>, u64>", "vk::ShaderModule, u64>")
+    generated = stubs + selection + text[start:end] + TEST
     with tempfile.TemporaryDirectory(prefix="driveclub-memo-") as directory:
         source, executable = Path(directory) / "probe.cpp", Path(directory) / "probe"
         source.write_text(generated)

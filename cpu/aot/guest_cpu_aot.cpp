@@ -74,8 +74,17 @@ constexpr unsigned HostStackSlots = 10;          // guest stack slots copied for
 }
 
 // ------------------------------------------------------------------------------------------------ state ----
+struct Thread;
+
+// Generated units see only GuestState. The owner stays in the runtime's allocation,
+// outside the ABI, so dispatch and host calls can use it without a TLS resolver.
+struct OwnedGuestState : GuestState {
+    explicit OwnedGuestState(Thread* thread) : owner(thread) {}
+    Thread* const owner;
+};
+
 struct Thread {
-    GuestState* s = nullptr;
+    OwnedGuestState* s = nullptr;
     uintptr_t stack_top = 0;        // given by guest_cpu_thread_stack, or our own allocation
     uintptr_t own_stack = 0;
     size_t own_stack_size = 0;
@@ -130,7 +139,6 @@ struct Engine {
     // Host-function stubs (cpu/guest_cpu_native.cpp): addresses the guest calls to reach a host function; nothing ever executes them.
     uintptr_t stub_base = 0;
     size_t stub_bytes = 0;
-    size_t stub_stride = 16;
     void* const* stub_fns = nullptr;
     // Code the guest may run besides the image (guest_cpu_code ranges).
     std::vector<std::pair<uintptr_t, size_t>> ranges;
@@ -345,18 +353,13 @@ void CallHostFn(GuestState* s, void* fn) {
 #else
 [[noreturn]] void CallHostFn(GuestState*, void*) { Fatal("host function calls need an AArch64 host (this x86-64 build is for the unit tests)"); }
 #endif
-thread_local uint64_t guest_rsp_at_host_call;
-inline void NoteGuestRsp(uint64_t rsp) { guest_rsp_at_host_call = rsp; }
-inline uint64_t GuestRspAtHostCall() { return guest_rsp_at_host_call; }
 inline uint64_t Sentinel() { return bbnative::Sentinel(); }
 
 // ---------------------------------------------------------------------------------------------- threads ----
 Thread* Current() {
     if (self) return self;
     auto* t = new Thread;
-    t->s = static_cast<GuestState*>(std::aligned_alloc(64, (sizeof(GuestState) + 63) & ~size_t(63)));
-    if (!t->s) Fatal("cannot allocate a guest state");
-    new (t->s) GuestState();
+    t->s = new OwnedGuestState(t);
     ResetGuestState(*t->s);
     t->tid = pid_t(syscall(SYS_gettid));
     if (E.stats) RegisterThread(t);
@@ -433,7 +436,7 @@ void RestoreLibunwindContext(GuestState& state) {
     state.gregs[RSP] = rsp;
 }
 
-inline void HostCall(GuestState* s, void* fn, Thread* t) {
+[[gnu::noinline]] void HostCall(GuestState* s, void* fn, Thread* t) {
     if (fn == reinterpret_cast<void*>(guest_cpu_libunwind_setcontext)) {
         RestoreLibunwindContext(*s);
         return;
@@ -442,22 +445,20 @@ inline void HostCall(GuestState* s, void* fn, Thread* t) {
     const uint64_t sp = s->gregs[RSP];
     const uint64_t ret = *reinterpret_cast<const uint64_t*>(sp);
     Trace(t, EvHost, reinterpret_cast<uint64_t>(fn), sp, ret);
-    const uint64_t saved = GuestRspAtHostCall();
-    NoteGuestRsp(sp);
     const uint64_t h0 = E.stats && !t->host_depth ? Ticks() : 0;
     ++t->host_depth;
     CallHostFn(s, fn);
     --t->host_depth;
     if (h0) AddThreadStat(t->host_ticks, Ticks() - h0);
-    NoteGuestRsp(saved);
     s->gregs[RSP] = sp + 8;
     s->rip = ret;
 }
 
 
 void* StubFunction(uint64_t target) {
+    constexpr uint64_t stride = 16;
     const uint64_t offset = target - E.stub_base;
-    if (offset < E.stub_bytes && offset % E.stub_stride == 0 && E.stub_fns) return E.stub_fns[offset / E.stub_stride];
+    if (offset < E.stub_bytes && offset % stride == 0 && E.stub_fns) return E.stub_fns[offset / stride];
     return nullptr;
 }
 
@@ -645,7 +646,7 @@ bool IsUnitEntry(uint64_t offset) {
 }
 
 [[gnu::noinline]] void Slow(GuestState* s, uint64_t target, bool tail) {
-    Thread* t = Current();
+    Thread* t = static_cast<OwnedGuestState*>(s)->owner;
     for (unsigned hops = 0;; ++hops) {
         if (void* fn = StubFunction(target)) {
             HostCall(s, fn, t);
@@ -872,19 +873,27 @@ void OpenImage(uintptr_t base, size_t size) {
     E.size = std::min<size_t>(size, 0xFFFFFFF0u);
     *static_cast<uint64_t*>(dlsym(E.so, "bbr_image_base")) = base;
 }
+
+inline void Dispatch(GuestState* s, uint64_t target, bool tail) {
+    Thread* t = static_cast<OwnedGuestState*>(s)->owner;
+    const uint64_t offset = target - E.base;
+    if (__builtin_expect(offset < E.size, 1)) {
+        if (UnitFn fn = Lookup(offset, t)) {
+            if (E.stats) AddThreadStat(t->unit_dispatch);
+            fn(s);
+            return;
+        }
+    } else if (void* fn = StubFunction(target)) {
+        HostCall(s, fn, t);
+        return;
+    }
+    Slow(s, target, tail);
+}
 }  // namespace
 
 // ============================================================================================ bbr_* helpers ====
 BBR_EXPORT void bbr_dispatch(GuestState* s, uint64_t target) {
-    const uint64_t offset = target - E.base;
-    if (__builtin_expect(offset < E.size, 1)) {
-        if (UnitFn fn = Lookup(offset, self)) {
-            if (E.stats) AddThreadStat(Current()->unit_dispatch);
-            fn(s);
-            return;
-        }
-    }
-    Slow(s, target, false);
+    Dispatch(s, target, false);
 }
 // A unit's callee came back with rip other than its return address (longjmp, an exception's landing pad, a context switch).
 // The unit's state is all stored. When rip starts a unit, it runs from this host frame: the code stays on units, and when it
@@ -893,7 +902,7 @@ BBR_EXPORT void bbr_dispatch(GuestState* s, uint64_t target) {
 BBR_EXPORT void bbr_unwound(GuestState* s) {
     const uint64_t offset = s->rip - E.base;
     if (offset >= E.size) return;
-    Thread* t = Current();
+    Thread* t = static_cast<OwnedGuestState*>(s)->owner;
     if (t->unwound_depth >= 16) return;
     const UnitFn fn = Lookup(offset, t);
     if (!fn) {
@@ -911,16 +920,7 @@ BBR_EXPORT void bbr_unwound(GuestState* s) {
     --t->unwound_depth;
 }
 BBR_EXPORT void bbr_dispatch_tail(GuestState* s) {
-    const uint64_t target = s->rip;
-    const uint64_t offset = target - E.base;
-    if (__builtin_expect(offset < E.size, 1)) {
-        if (UnitFn fn = Lookup(offset, self)) {
-            if (E.stats) AddThreadStat(Current()->unit_dispatch);
-            fn(s);
-            return;
-        }
-    }
-    Slow(s, target, true);
+    Dispatch(s, s->rip, true);
 }
 // A dirty unit's entry check (bbr_dirty[i] set): the patch variant of the function when the library has one, else the game stops.
 BBR_EXPORT void bbr_dirty_entry(GuestState* s, uint64_t vaddr) {
@@ -1049,7 +1049,6 @@ void guest_cpu_init(void* (*map)(size_t size, int prot)) {
         std::printf("AOT xgetbv(0): %#llx\n", (unsigned long long)bbnative::Xgetbv(0));
     }
     E.stub_fns = bbnative::Stubs(&E.stub_base, &E.stub_bytes);
-    E.stub_stride = 16;
     if (E.stats) {
         std::atexit([] { Report("exit"); });
         std::thread(StatsThread).detach();
@@ -1086,7 +1085,6 @@ uint64_t guest_cpu_call_xmm(uintptr_t fn, unsigned count, const uint64_t* args,
     uint64_t saved[16];
     std::memcpy(saved, s.gregs, sizeof(saved));
     const uint64_t saved_rip = s.rip;
-    const uint64_t saved_host_rsp = GuestRspAtHostCall();
     uintptr_t sp;
     if (t->depth) {
         sp = s.gregs[RSP] - 128;  // below the red zone of the guest code that called the host
@@ -1129,7 +1127,6 @@ uint64_t guest_cpu_call_xmm(uintptr_t fn, unsigned count, const uint64_t* args,
         else NoteMiss(&s, rip, t, MissKind::Unwind);
     }
     --t->depth;
-    NoteGuestRsp(saved_host_rsp);
     const uint64_t result = s.gregs[RAX];
     std::memcpy(s.gregs, saved, sizeof(saved));
     s.rip = saved_rip;
@@ -1156,7 +1153,7 @@ void guest_cpu_thread_end(void) {
     Thread* t = self;
     if (E.on && t) {
         self = nullptr;
-        std::free(t->s);
+        delete t->s;
         if (t->own_stack) munmap(reinterpret_cast<void*>(t->own_stack - t->own_stack_size), t->own_stack_size);
         t->s = nullptr;
         if (!E.stats) delete t;  // with statistics the thread stays on the list

@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <sys/mman.h>
+#include <thread>
 #include <unistd.h>
 
 namespace {
@@ -29,6 +30,10 @@ struct UnitEntry { uint64_t vaddr; void (*fn)(GuestState*); };
 #else
 extern "C" void* runtime_low_map(size_t, int);
 uint64_t host_add(uint64_t a, uint64_t b) { return a + b + 1; }
+uint64_t host_reentry(uint64_t entry) {
+    const uint64_t args[] = {17, 25};
+    return guest_cpu_call(entry, 2, args) + 1;
+}
 #endif
 }
 #ifdef DRIVECLUB_AOT_TEST_UNIT
@@ -59,9 +64,19 @@ int main(int argc, char** argv) {
     if (guest_cpu_call(base, 2, args) != 42) return 3;
     const auto thunk = guest_cpu_host_function(reinterpret_cast<void*>(host_add));
     if (guest_cpu_call(thunk, 2, args) != 43) return 4;
+    const auto nested = guest_cpu_host_function(reinterpret_cast<void*>(host_reentry));
+    const uint64_t entry = base;
+    if (guest_cpu_call(nested, 1, &entry) != 43) return 5;
+    uint64_t worker_result = 0;
+    std::thread worker([&] {
+        worker_result = guest_cpu_call(nested, 1, &entry);
+        guest_cpu_thread_end();
+    });
+    worker.join();
+    if (worker_result != 43 || guest_cpu_call(base, 2, args) != 42) return 6;
     guest_cpu_thread_end();
     munmap(image, page);
-    std::puts("PASS: packaged AOT unit dispatch, x86-64 guest registers, ARM64 host bridge and thread cleanup");
+    std::puts("PASS: AOT dispatch, ARM64 host bridge, nested guest calls and thread isolation");
     return 0;
 }
 #endif

@@ -138,7 +138,7 @@ struct PipelineCache {
         std::array<Shader::RuntimeInfo, 3> runtime_infos;
         std::array<const Shader::Info*, 3> infos{};
         std::array<vk::ShaderModule, 3> modules{};
-        std::optional<Shader::Gcn::FetchShaderData> fetch_shader;
+        std::optional<Shader::Gcn::FetchShaderData> owned_fetch_shader;
     } sel;
     struct { u64 value{}; } compute_key;
     struct { unsigned GetDevice() const { return 0; } } instance;

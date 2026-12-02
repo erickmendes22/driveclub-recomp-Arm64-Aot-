@@ -75,6 +75,8 @@ struct FetchShaderData {
 
 const u32* GetFetchShaderCode(const Info& info, u32 sgpr_base);
 
+// The view belongs to this thread's parse cache. Use it before the next parse.
+const FetchShaderData* ViewFetchShader(const Shader::Info& info);
 std::optional<FetchShaderData> ParseFetchShader(const Shader::Info& info);
 
 } // namespace Shader::Gcn

@@ -19,6 +19,10 @@ std::optional<FetchShaderData> ParseFetchShader(const Shader::Info& info) {
     assert(!info.has_fetch_shader);
     return std::nullopt;
 }
+const FetchShaderData* ViewFetchShader(const Shader::Info& info) {
+    assert(!info.has_fetch_shader);
+    return nullptr;
+}
 }
 
 static unsigned failures = 0, checks = 0;

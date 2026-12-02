@@ -275,7 +275,7 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
 
     it.value() = std::make_unique<GraphicsPipeline>(
         instance, scheduler, desc_heap, profile, sel.graphics_key, *pipeline_cache, sel.infos,
-        sel.runtime_infos, sel.fetch_shader, sel.modules, sdata, true, &sel.image_binding_counts);
+        sel.runtime_infos, sel.FetchShader(), sel.modules, sdata, true, &sel.image_binding_counts);
 
     return true;
 }
@@ -339,7 +339,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
             sel.infos[stage] = &it_pgm.value()->info;
             sel.modules[stage] = it->module;
             if (fetch_shader) {
-                sel.fetch_shader = std::move(fetch_shader);
+                sel.owned_fetch_shader = std::move(fetch_shader);
             }
             return true;
         }
@@ -352,7 +352,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
     sel.infos[stage] = &it_pgm.value()->info;
     sel.modules[stage] = module;
     if (fetch_shader) {
-        sel.fetch_shader = std::move(fetch_shader);
+        sel.owned_fetch_shader = std::move(fetch_shader);
     }
 
     return true;
