@@ -23,6 +23,10 @@ def main():
     start = text.index("    const u64 generation = texture_cache.RegistryGeneration();", function)
     end = text.index("    // bbport: the lookups above", start)
     path = text[start:end]
+    cache_header = args.source.with_suffix(".h").read_text()
+    cache_start = cache_header.index("    struct ImageMiss {")
+    cache_end = cache_header.index("image_miss_cache{};", cache_start) + len("image_miss_cache{};")
+    cache_declaration = cache_header[cache_start:cache_end]
     harness = r"""
 #include <array>
 #include <cassert>
@@ -60,12 +64,7 @@ struct TextureCache {
 struct BufferCache {
     struct Buffer { u64 Offset(VAddr) const { return 0; } } backing;
     const Buffer* arena = &backing;
-    struct ImageMiss {
-        VAddr address = 0;
-        u32 size = 0;
-        u64 generation = ~0ULL;
-    };
-    std::array<ImageMiss, 256> image_miss_cache{};
+PRODUCTION_CACHE_DECLARATION
     TextureCache texture_cache;
     bool NeedsReadback(VAddr device_addr, u32 size) {
 PRODUCTION_PATH
@@ -84,7 +83,8 @@ int main() {
         Vulkan::GraphicsForensics::Event::TexelMissMemoHit) == 1);
     // A newly registered image is not ready yet (dirty/CPU upload only).
     cache.texture_cache.registered = true;
-    ++cache.texture_cache.generation;
+    // Exercise the full-width registry generation, not a truncated 32-bit key.
+    cache.texture_cache.generation += 1ULL << 32;
     assert(!cache.NeedsReadback(address, bytes));
     // Rendering/copying into that image changes availability, not membership.
     cache.texture_cache.safe_to_download = true;
@@ -115,7 +115,7 @@ int main() {
     assert(cache.texture_cache.lookups == previous);
     std::puts("PASS: production readback cache observes dirty-to-GPU-ready transitions without registration changes");
 }
-""".replace("PRODUCTION_PATH", path)
+""".replace("PRODUCTION_PATH", path).replace("PRODUCTION_CACHE_DECLARATION", cache_declaration)
     with tempfile.TemporaryDirectory(prefix="driveclub-readback-memo-") as temporary:
         source = Path(temporary) / "readback.cpp"
         binary = Path(temporary) / "readback"
