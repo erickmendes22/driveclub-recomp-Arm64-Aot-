@@ -11,7 +11,7 @@
 
 namespace {
 constexpr unsigned char guest_code[] = {0x48, 0x89, 0xf8, 0x48, 0x01, 0xf0, 0xc3};
-constexpr uint64_t hash_code() {
+[[maybe_unused]] constexpr uint64_t hash_code() {
     uint64_t h = 1469598103934665603ull;
     for (auto b : guest_code) {
         h ^= b == 0x65 ? 0x64 : b;
