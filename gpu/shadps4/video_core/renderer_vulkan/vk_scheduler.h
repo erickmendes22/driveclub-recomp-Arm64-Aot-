@@ -69,6 +69,19 @@ struct RenderState {
         return Common::BytesEqual<sizeof(RenderState)>(this, &other);
     }
 
+    bool MatchesAttachmentSlots(u32 color_count, u32 active_colors, bool depth_stencil) const {
+        if (num_color_attachments != color_count ||
+            bool(depth_stencil_attachment.image_view) != depth_stencil) {
+            return false;
+        }
+        for (u32 slot = 0; slot < color_count; ++slot) {
+            if (bool(color_attachments[slot].image_view) != bool(active_colors & (1u << slot))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     bool CanContinueAfterClear(const RenderState& next) const {
         if (width != next.width || height != next.height || num_layers != next.num_layers ||
             num_color_attachments != next.num_color_attachments) {
@@ -917,6 +930,10 @@ public:
 
     [[nodiscard]] bool HasOpenRendering() const {
         return is_rendering;
+    }
+
+    [[nodiscard]] const RenderState* OpenRenderState() const {
+        return is_rendering ? &render_state : nullptr;
     }
 
     /// Whether BeginRendering(state) would start a new render pass.

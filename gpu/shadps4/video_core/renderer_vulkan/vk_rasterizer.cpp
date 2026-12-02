@@ -164,6 +164,9 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     draw_batch_limit = batch_limit <= 0 ? 0u : u32(std::max<long>(batch_limit, 64));
 #ifdef __ANDROID__
     compare_draw_batches = !batch_override && draw_batch_limit != GraphicsCompat::ReferenceDrawBatch;
+    const char* batch_boundaries = std::getenv("BB_ANDROID_BATCH_BOUNDARIES");
+    batch_at_render_boundary =
+        compare_draw_batches && (!batch_boundaries || batch_boundaries[0] != '0');
     android_material_sets = GraphicsCompat::AndroidMaterialTextureSets(
         std::getenv("BB_TEXTURE_SET_LOCAL"), instance.GetModelName());
 #endif
@@ -357,6 +360,17 @@ VideoCore::ImageId Rasterizer::FindTargetMemoized(VideoCore::TextureCache::Image
     return image_id;
 }
 
+static bool ColorTargetEnabled(const AmdGpu::Regs& regs, u32 mrt_mask, u32 slot) {
+    return regs.color_control.mode != AmdGpu::ColorControl::OperationMode::Disable &&
+           (mrt_mask & (1u << slot)) && regs.color_buffers[slot] &&
+           regs.color_target_mask.GetMask(slot);
+}
+
+static bool DepthTargetEnabled(const AmdGpu::Regs& regs) {
+    return (regs.depth_control.depth_enable && regs.depth_buffer.DepthValid()) ||
+           (regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid());
+}
+
 void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
     [[maybe_unused]] BbAndroidPerf::Scope<BbAndroidPerf::Targets, 32> timing;
     // Prefetch render targets to handle overlaps with bound textures (e.g. mipgen)
@@ -366,13 +380,10 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
         LOG_WARNING(Render_Vulkan, "Color buffers require gamma correction");
     }
 
-    const bool skip_cb_binding =
-        regs.color_control.mode == AmdGpu::ColorControl::OperationMode::Disable;
     for (s32 cb = 0; cb < std::bit_width(key.mrt_mask); ++cb) {
         auto& [image_id, desc] = cb_descs[cb];
         const auto& col_buf = regs.color_buffers[cb];
-        const u32 target_mask = regs.color_target_mask.GetMask(cb);
-        if (skip_cb_binding || !col_buf || !target_mask || (key.mrt_mask & (1 << cb)) == 0) {
+        if (!ColorTargetEnabled(regs, key.mrt_mask, cb)) {
             image_id = {};
             continue;
         }
@@ -385,8 +396,7 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
         image.binding.is_target = 1u;
     }
 
-    if ((regs.depth_control.depth_enable && regs.depth_buffer.DepthValid()) ||
-        (regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid())) {
+    if (DepthTargetEnabled(regs)) {
         const auto htile_address = regs.depth_htile_data_base.GetAddress();
         const auto& hint = DbExtent();
         auto& [image_id, desc] = db_desc;
@@ -1444,6 +1454,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         FrameCapture::Poll();
         scheduler.PopPendingOperations();
     }
+#ifdef __ANDROID__
+    FlushBatchAtRenderBoundary(pipeline);
+#endif
     const auto& regs = Regs();
     // bbport: the pass copying a finished frame to a display buffer; the previous draw's
     // target is that frame.
@@ -2279,6 +2292,38 @@ u32 Rasterizer::DrawBatchLimit() const {
     return draw_batch_limit;
 }
 
+#ifdef __ANDROID__
+void Rasterizer::FlushBatchAtRenderBoundary(const GraphicsPipeline* pipeline) {
+    if (!batch_at_render_boundary || batch_draws == 0 ||
+        batch_draws < draw_batch_limit - draw_batch_limit / 8 ||
+        batch_tick != scheduler.CurrentTick() || DrawBatchLimit() != draw_batch_limit) {
+        return;
+    }
+
+    // Look for a pass boundary in the last eighth of the existing budget.
+    // Submit before reserving stream space or recording any state for the next draw.
+    if (const auto* pass = scheduler.OpenRenderState()) {
+        const u32 mrt_mask = pipeline->GetGraphicsKey().mrt_mask;
+        const u32 color_count = std::bit_width(mrt_mask);
+        const auto& regs = Regs();
+        u32 active_colors = 0;
+        for (u32 slot = 0; slot < color_count; ++slot) {
+            if (ColorTargetEnabled(regs, mrt_mask, slot)) {
+                active_colors |= 1u << slot;
+            }
+        }
+        if (pass->MatchesAttachmentSlots(color_count, active_colors, DepthTargetEnabled(regs))) {
+            return;
+        }
+    }
+
+    GraphicsForensics::Note(GraphicsForensics::Event::DrawBatchBoundaryFlush);
+    scheduler.Flush();
+    batch_tick = scheduler.CurrentTick();
+    batch_draws = 0;
+}
+#endif
+
 void Rasterizer::FlushLongBatch() {
     // Submit partway through a frame so recording and GPU execution can overlap.
     // A longer batch on Adreno reduces forced render-pass stores and reloads.
@@ -2352,6 +2397,9 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         FrameCapture::Poll();
         scheduler.PopPendingOperations();
     }
+#ifdef __ANDROID__
+    FlushBatchAtRenderBoundary(pipeline);
+#endif
     const VAddr count_address = indirect.count;
     const u32 stride = indirect.stride;
     const u32 max_count = indirect.max_count;

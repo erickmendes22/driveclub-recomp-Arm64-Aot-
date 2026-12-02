@@ -328,6 +328,9 @@ private:
 
     bool FilterDraw();
     bool FilterDrawPasses() const;
+#ifdef __ANDROID__
+    void FlushBatchAtRenderBoundary(const GraphicsPipeline* pipeline);
+#endif
     void FlushLongBatch();
     void CaptureHdrHudless(VideoCore::ImageId display, VAddr address);
     void InvalidateHdrHudless(VAddr address);
@@ -361,6 +364,7 @@ private:
     u32 draw_batch_limit{};
 #ifdef __ANDROID__
     bool compare_draw_batches{};
+    bool batch_at_render_boundary{};
 #endif
     u32 batch_draws{};
     u64 batch_tick{};

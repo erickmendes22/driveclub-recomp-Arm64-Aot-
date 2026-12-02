@@ -240,6 +240,19 @@ void ClearContinuationCases() {
     ++load.height;
     Check(!cleared.CanContinueAfterClear(load), "another render extent needs a new pass");
 }
+void AttachmentSlotCases() {
+    RenderState state{};
+    state.num_color_attachments = 3;
+    state.color_attachments[0].image_view = View(1);
+    state.color_attachments[2].image_view = View(2);
+    state.depth_stencil_attachment.image_view = View(3);
+    Check(state.MatchesAttachmentSlots(3, 0b101, true), "matching attachment slots keep the pass");
+    Check(!state.MatchesAttachmentSlots(3, 0b111, true), "enabling a color slot changes the pass");
+    Check(!state.MatchesAttachmentSlots(3, 0b001, true), "disabling a color slot changes the pass");
+    Check(!state.MatchesAttachmentSlots(2, 0b101, true), "another slot count changes the pass");
+    Check(!state.MatchesAttachmentSlots(3, 0b101, false), "detaching depth/stencil changes the pass");
+    Check(RenderState{}.MatchesAttachmentSlots(0, 0, false), "attachmentless draws can continue");
+}
 }
 int main(){
     const Case cases[]={
@@ -264,6 +277,7 @@ int main(){
     HelperScopes();
     AttachmentHistoryCases();
     ClearContinuationCases();
+    AttachmentSlotCases();
     std::printf("Rendering boundaries: %u scheduler scenarios, %u helper cases, %u/%u checks passed\n",
                 scenarios,helper_cases,checks-failures,checks);
     return failures?1:0;

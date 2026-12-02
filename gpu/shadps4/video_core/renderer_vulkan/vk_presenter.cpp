@@ -406,6 +406,7 @@ void ReportDrawBudget(Scheduler& scheduler, u32 batch_limit,
     using GraphicsForensics::Event;
     const u64 forced_flushes = GraphicsForensics::Read(Event::DrawBatchFlush);
     const u64 pass_splits = GraphicsForensics::Read(Event::DrawBatchPassSplit);
+    const u64 boundary_flushes = GraphicsForensics::Read(Event::DrawBatchBoundaryFlush);
     static auto started = now;
     static auto previous = timing;
     static auto previous_idle_ns = idle_ns;
@@ -413,6 +414,7 @@ void ReportDrawBudget(Scheduler& scheduler, u32 batch_limit,
     static auto previous_submit_tick = submit_tick;
     static auto previous_forced_flushes = forced_flushes;
     static auto previous_pass_splits = pass_splits;
+    static auto previous_boundary_flushes = boundary_flushes;
     const u64 depth_copies = GraphicsForensics::Read(Event::Depth32Copy);
     const u64 depth_reuses = GraphicsForensics::Read(Event::Depth32LinearReuse);
     const u64 depth_visible = GraphicsForensics::Read(Event::Depth32VisibleTiling);
@@ -440,6 +442,7 @@ void ReportDrawBudget(Scheduler& scheduler, u32 batch_limit,
         previous_submit_tick = submit_tick;
         previous_forced_flushes = forced_flushes;
         previous_pass_splits = pass_splits;
+        previous_boundary_flushes = boundary_flushes;
         previous_depth_copies = depth_copies;
         previous_depth_reuses = depth_reuses;
         previous_depth_visible = depth_visible;
@@ -476,7 +479,7 @@ void ReportDrawBudget(Scheduler& scheduler, u32 batch_limit,
                 "draw_timeline_wait_ms/frame=%.2f draw_submit_lock_ms/frame=%.2f gpu_draw_span_ms/frame=%.2f "
                 "gpu_queries=%llu gpu_pending=%u gpu_skipped=%llu query_read_ms/frame=%.3f "
                 "batch_limit=%u draw_submits/frame=%.2f forced_batches/frame=%.2f "
-                "batch_pass_splits/frame=%.2f guest_draw_calls/frame=%.2f\n",
+                "batch_pass_splits/frame=%.2f boundary_batches/frame=%.2f guest_draw_calls/frame=%.2f\n",
                 frames, seconds, input.width, input.height, composed.width, composed.height,
                 thread_delta >= 0 ? thread_delta / frames : -1.0,
                 double(idle_ns - previous_idle_ns) / 1e6 / frames, prepare_total / frames,
@@ -490,6 +493,7 @@ void ReportDrawBudget(Scheduler& scheduler, u32 batch_limit,
                 double(submit_tick - previous_submit_tick) / frames,
                 double(forced_flushes - previous_forced_flushes) / frames,
                 double(pass_splits - previous_pass_splits) / frames,
+                double(boundary_flushes - previous_boundary_flushes) / frames,
                 double(draw_calls - previous_draw_calls) / frames);
     using Work = Scheduler::SampledWork;
     const auto samples = [&](Work work) {
