@@ -8,6 +8,7 @@ on:
       - 'gpu/**'
       - 'src/**'
       - 'tests/test_guest_exit_native.cpp'
+      - 'tests/test_guest_exit_aot.c'
       - 'tests/test_android_aot.cpp'
       - 'tests/test_aot_masked_memory.c'
       - 'tests/test_android_runtime_io.c'
@@ -167,6 +168,10 @@ jobs:
           done
           c++ -std=c++20 -O2 -ffunction-sections -fdata-sections tests/test_guest_exit_native.cpp out/exit-regression/*.o -Wl,--gc-sections -Wl,--wrap=guest_cpu_call -pthread -o out/exit-regression/test-exit
           out/exit-regression/test-exit
+      - name: Test AOT shutdown hooks without guest code mutation
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -pthread -I. tests/test_guest_exit_aot.c -Wl,--gc-sections -o /tmp/test-guest-exit-aot
+          /tmp/test-guest-exit-aot
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -281,7 +286,9 @@ jobs:
           mkdir -p out/aot-test
           unzip -j android/build/outputs/apk/debug/*.apk 'lib/arm64-v8a/libbbcpu.so' 'lib/arm64-v8a/libc++_shared.so' 'lib/arm64-v8a/libdriveclub_game.so' 'lib/arm64-v8a/libdriveclub_vulkan.so' -d out/aot-test
           "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror -shared -fPIC -DDRIVECLUB_AOT_TEST_UNIT=1 tests/test_android_aot.cpp -o out/aot-test/libtest-units.so
-          "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror tests/test_android_aot.cpp -Lout/aot-test -lbbcpu -ldl -o out/aot-test/test-aot
+          "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang" -std=c11 -O2 -Wall -Wextra -Werror -c src/runtime_low_memory.c -o out/aot-test/low-memory.o
+          "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror tests/test_android_aot.cpp out/aot-test/low-memory.o -Lout/aot-test -lbbcpu -ldl -o out/aot-test/test-aot
+          rm out/aot-test/low-memory.o
           "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 tests/test_android_imports.cpp -ldl -o out/aot-test/test-imports
           "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror tests/test_android_offline_services.cpp -ldl -o out/aot-test/test-offline-services
           "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror tests/test_android_performance_options.cpp -o out/aot-test/test-performance-options
@@ -441,7 +448,7 @@ jobs:
         run: |
           set -o pipefail
           chmod +x aot-test/test-aot
-          python3 android/tools/run-bionic-test.py --runtime out/android-bionic aot-test/test-aot "$PWD/aot-test/libtest-units.so" | tee aot-test/validation.txt
+          python3 android/tools/run-bionic-test.py --runtime out/android-bionic aot-test/test-aot "$PWD/aot-test/libtest-units.so" 2>&1 | tee aot-test/validation.txt
       - name: Check declared public providers against the linked APK library
         run: |
           set -o pipefail

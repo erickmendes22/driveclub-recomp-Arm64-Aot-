@@ -27,17 +27,7 @@ void add(GuestState* s) {
 }
 struct UnitEntry { uint64_t vaddr; void (*fn)(GuestState*); };
 #else
-void* low_map(size_t size, int prot) {
-    void* p = mmap(reinterpret_cast<void*>(0x3000000000ull), size, prot,
-                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (p == MAP_FAILED) return nullptr;
-    if (reinterpret_cast<uintptr_t>(p) >= (1ull << 39) ||
-        size > (1ull << 39) - reinterpret_cast<uintptr_t>(p)) {
-        munmap(p, size);
-        return nullptr;
-    }
-    return p;
-}
+extern "C" void* runtime_low_map(size_t, int);
 uint64_t host_add(uint64_t a, uint64_t b) { return a + b + 1; }
 #endif
 }
@@ -58,11 +48,11 @@ int main(int argc, char** argv) {
     if (argc != 2 || setenv("BB_AOT", argv[1], 1) != 0) return 1;
     unsetenv("BB_AOT_ELF");
     const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
-    void* image = low_map(page, PROT_READ | PROT_WRITE);
+    void* image = runtime_low_map(page, PROT_READ | PROT_WRITE);
     if (!image) return 2;
     std::memcpy(image, guest_code, sizeof(guest_code));
     // No executable guest mapping is necessary: only native units can execute.
-    guest_cpu_init(low_map);
+    guest_cpu_init(runtime_low_map);
     const uintptr_t base = reinterpret_cast<uintptr_t>(image);
     guest_cpu_code(base, page);
     const uint64_t args[] = {17, 25};
