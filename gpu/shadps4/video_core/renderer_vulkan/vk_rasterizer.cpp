@@ -627,28 +627,32 @@ bool Rasterizer::IsGpuSideThreadId(u32 tid) const {
 }
 
 void Rasterizer::NotePendingGpuWrite(VAddr address, u64 size) {
-    if (!draw_pipe || !size) {
+    if (draw_pipe) {
+        TrackPendingGpuWrite(address, size, draw_pipe->Head());
+    }
+}
+
+void Rasterizer::TrackPendingGpuWrite(VAddr address, u64 size, u64 position) {
+    if (!size || size > ~VAddr{0} - address) {
         return;
     }
-    // Draws write the same buffers over and over: an entry for the range only moves on.
-    // bbport: noted while the writing packet is built (before Begin/Commit): Head() is still the end of the
-    // previous packet, already reached after any drain, so the next draw could copy the stale CPU bytes into
-    // the constant ring. Unreachable until the packet is committed (ResolvePendingWrites).
-    const u64 position = UnresolvedWrite;
     const VAddr end = address + size;
+    pending_min = std::min(pending_min, address);
+    pending_max = std::max(pending_max, end);
     for (auto& write : pending_writes) {
-        if (address <= write.end && write.begin <= end) {
+        if (address == write.begin && end == write.end) {
+            write.position = position;
+            return;
+        }
+        // A later writer can advance only the bytes it covers. Merging different
+        // positions can make a PM4 label wait for an unrelated packet.
+        if (position == write.position && address <= write.end && write.begin <= end) {
             write.begin = std::min(write.begin, address);
             write.end = std::max(write.end, end);
-            write.position = position;
-            pending_min = std::min(pending_min, address);
-            pending_max = std::max(pending_max, end);
             return;
         }
     }
     pending_writes.push_back({address, end, position});
-    pending_min = std::min(pending_min, address);
-    pending_max = std::max(pending_max, end);
 }
 
 void Rasterizer::ResolvePendingWrites() {
@@ -770,7 +774,7 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
         }
         const u64 size = memory->ClampRangeSize(address, vsharp.GetSize());
         if (desc.is_written) {
-            NotePendingGpuWrite(address, size);
+            TrackPendingGpuWrite(address, size, UnresolvedWrite);
             continue;
         }
         // Match BufferCache's ordinary-buffer stream path. A formatted buffer
@@ -838,8 +842,10 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                 }
                 const auto vsharp = desc.GetSharp(*stage);
                 if (vsharp.base_address != 0 && vsharp.GetSize() != 0) {
-                    NotePendingGpuWrite(vsharp.base_address,
-                                        memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize()));
+                    TrackPendingGpuWrite(
+                        vsharp.base_address,
+                        memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize()),
+                        UnresolvedWrite);
                 }
             }
         }
@@ -979,7 +985,6 @@ bool Rasterizer::RunInOrder(OrderedTask task, const void* data, u32 size, u64 to
     std::memcpy(out + sizeof(TaskPacket), data, size);
     BbCopy::FlushBatch();
     draw_pipe->Commit(total);
-    ResolvePendingWrites();
     // bbport: BB_MEMWAIT_ALL=1: every PipelinedMemoryWrites task holds back the next selection, as before.
     static const bool all_tasks = [] {
         const char* env = std::getenv("BB_MEMWAIT_ALL");

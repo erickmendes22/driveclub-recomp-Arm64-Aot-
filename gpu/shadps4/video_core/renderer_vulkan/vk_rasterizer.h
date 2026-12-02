@@ -190,6 +190,7 @@ public:
     void RetireSubmission();
     /// Stage A: guest memory the recording thread will write for work handed to it (storage
     /// buffers, DMA, WriteData, fences); constants overlapping it are bound there, not copied here.
+    /// Associate a PM4 write range with the ordered packet just committed.
     void NotePendingGpuWrite(VAddr address, u64 size);
     u64 LatestDrawWrite(VAddr address, u64 size) const;
     bool WaitForLabelProducer(u64 position);
@@ -734,6 +735,7 @@ private:
     void WaitGuestRange(VAddr address, u64 bytes, BbAndroidPerf::MemoryWait source);
     /// bbport: position of a write noted for the packet being built (resolved after its Commit).
     static constexpr u64 UnresolvedWrite = ~0ull;
+    void TrackPendingGpuWrite(VAddr address, u64 size, u64 position);
     void ResolvePendingWrites();
     VAddr pending_min = ~VAddr{0}, pending_max = 0; ///< bounds of pending_writes
     u32 pending_checks = 0;

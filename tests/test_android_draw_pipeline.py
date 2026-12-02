@@ -225,22 +225,85 @@ int main() {
 }
 '''
 
+WRITES = r'''
+using VAddr = uintptr_t;
+struct DrawPipe {
+    u64 head = 0;
+    u64 tail = 0;
+    u64 Head() const { return head; }
+    bool Reached(u64 position) const { return position <= tail; }
+};
+struct Rasterizer {
+    struct PendingWrite { VAddr begin, end; u64 position; };
+    static constexpr u64 UnresolvedWrite = ~u64{0};
+    DrawPipe* draw_pipe;
+    std::vector<PendingWrite> pending_writes{};
+    VAddr pending_min = ~VAddr{0}, pending_max = 0;
+    u32 pending_checks = 0;
+    void NotePendingGpuWrite(VAddr, u64);
+    void TrackPendingGpuWrite(VAddr, u64, u64);
+    void ResolvePendingWrites();
+    bool PendingWriteOverlaps(VAddr, u64);
+    u64 LatestDrawWrite(VAddr, u64) const;
+};
+PRODUCTION_WRITES
+int main() {
+    DrawPipe pipe{.head = 64};
+    Rasterizer rasterizer{&pipe};
+    rasterizer.NotePendingGpuWrite(0x1000, 8);
+    assert(rasterizer.LatestDrawWrite(0x1000, 4) == 64);
+
+    // An unrelated packet must neither resolve the label a second time nor
+    // advance its position through an adjacent or partly overlapping write.
+    pipe.head = 128;
+    rasterizer.NotePendingGpuWrite(0x1008, 4);
+    pipe.head = 192;
+    rasterizer.ResolvePendingWrites();
+    assert(rasterizer.LatestDrawWrite(0x1000, 4) == 64);
+    assert(rasterizer.LatestDrawWrite(0x1008, 4) == 128);
+
+    rasterizer.TrackPendingGpuWrite(0x1004, 8, Rasterizer::UnresolvedWrite);
+    assert(rasterizer.PendingWriteOverlaps(0x1004, 4));
+    rasterizer.ResolvePendingWrites();
+    assert(rasterizer.LatestDrawWrite(0x1000, 4) == 64);
+    assert(rasterizer.LatestDrawWrite(0x1004, 4) == 192);
+
+    pipe.tail = 64;
+    assert(!rasterizer.PendingWriteOverlaps(0x1000, 4));
+    assert(rasterizer.PendingWriteOverlaps(0x1004, 4));
+    pipe.head = 256;
+    rasterizer.NotePendingGpuWrite(0x1000, 8);
+    assert(rasterizer.LatestDrawWrite(0x1000, 8) == 256);
+    assert(rasterizer.LatestDrawWrite(0x1008, 4) == 192);
+    std::puts("Ordered PM4 writes and overlapping draw ranges retain their producer positions");
+}
+'''
+
 
 def main():
     header = (VIDEO / "renderer_vulkan/vk_draw_pipe.h").read_text()
     cache = (VIDEO / "buffer_cache/buffer_cache.cpp").read_text()
     stream = (VIDEO / "buffer_cache/buffer.cpp").read_text()
+    rasterizer = (VIDEO / "renderer_vulkan/vk_rasterizer.cpp").read_text()
     parts = [
         function(stream, "bool StreamBuffer::WaitPendingOperations("),
         function(cache, "BufferCache::StreamMapping BufferCache::MapStream("),
         function(cache, "std::pair<const Buffer*, u64> BufferCache::CopyToStream("),
         function(cache, "bool BufferCache::IsHostWrittenBuffer("),
     ]
+    writes = [
+        function(rasterizer, "void Rasterizer::NotePendingGpuWrite("),
+        function(rasterizer, "void Rasterizer::TrackPendingGpuWrite("),
+        function(rasterizer, "void Rasterizer::ResolvePendingWrites("),
+        function(rasterizer, "bool Rasterizer::PendingWriteOverlaps("),
+        function(rasterizer, "u64 Rasterizer::LatestDrawWrite("),
+    ]
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
         sources = [
             ("pipe", PIPE.replace("PRODUCTION_PIPE", header[header.index("namespace Vulkan {"):])),
             ("stream", STREAM.replace("PRODUCTION_STREAM", "\n".join(parts))),
+            ("writes", WRITES.replace("PRODUCTION_WRITES", "\n".join(writes))),
         ]
         for name, source in sources:
             cpp, executable = tmp / f"{name}.cpp", tmp / name
