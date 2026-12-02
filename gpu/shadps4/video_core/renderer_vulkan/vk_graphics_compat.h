@@ -24,6 +24,12 @@ inline constexpr std::uint32_t ReferenceDrawBatch = 96;
 constexpr std::uint32_t DefaultDrawBatch(std::string_view model, bool android = AndroidBuild) {
     return android && model == "Adreno (TM) 840" ? 256 : ReferenceDrawBatch;
 }
+constexpr bool CanComposeAtSourceSize(bool enabled, bool requires_display_size,
+                                      std::uint32_t source_width, std::uint32_t source_height,
+                                      std::uint32_t fitted_width, std::uint32_t fitted_height) {
+    return enabled && !requires_display_size && source_width && source_height &&
+           source_width <= fitted_width && source_height <= fitted_height;
+}
 constexpr int CubeLodMode(const char* env, bool android = AndroidBuild) {
     return env ? env[0] == '0' ? 0 : env[0] == '1' ? 1 : 2 : android ? 0 : 2;
 }

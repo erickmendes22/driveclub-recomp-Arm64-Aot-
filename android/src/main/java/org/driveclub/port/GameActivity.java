@@ -27,7 +27,7 @@ import java.nio.file.StandardCopyOption;
 /** Owns the game's native process. Guest exit/crash never takes down the garage. */
 public final class GameActivity extends Activity implements SurfaceHolder.Callback {
     private native int runNative(String preparedDir, String userDir, String logPath,
-                                        RuntimeFiles files, Surface surface);
+                                        RuntimeFiles files, Surface surface, boolean reduceDrawWork);
     private static native void inputNative(int buttons, float lx, float ly, float rx, float ry, float l2, float r2);
     private static native double[] performanceNative();
     private static native int graphicsCaptureNative(String archive);
@@ -209,7 +209,9 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                         update == null ? null : Uri.parse(update));
                 DriverManager.configure(this, log);
                 log.write("Runtime", "Entrando no carregador Bionic/FEX; conteúdo aberto diretamente das pastas escolhidas");
-                int result = runNative(prepared.toString(), user.toString(), current.toString(), files, holder.getSurface());
+                boolean reduceDrawWork = getIntent().getBooleanExtra("reduceDrawWork", false);
+                int result = runNative(prepared.toString(), user.toString(), current.toString(),
+                        files, holder.getSurface(), reduceDrawWork);
                 runOnUiThread(() -> {
                     Toast.makeText(this, "O jogo encerrou (" + result + "). Consulte os logs.", Toast.LENGTH_LONG).show();
                     endRuntime("Carregador retornou " + result);

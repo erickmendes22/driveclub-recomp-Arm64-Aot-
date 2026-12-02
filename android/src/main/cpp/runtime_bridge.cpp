@@ -33,7 +33,7 @@ std::mutex screenshot_mutex;
 jobject screenshot_activity;
 jmethodID apply_screenshot_policy;
 
-int configure_performance(const std::string& prepared) {
+int configure_performance(const std::string& prepared, bool reduce_draw_work) {
     const std::string path = prepared + "/work/prep/android-options.txt";
     FILE* file = std::fopen(path.c_str(), "rb");
     if (!file) return errno;
@@ -58,6 +58,9 @@ int configure_performance(const std::string& prepared) {
         if (setenv("BB_RENDER_RES", options.RenderResolution().c_str(), 1) ||
             setenv("BB_OUTPUT_RES", options.OutputResolution().c_str(), 1)) return errno;
     } else if (unsetenv("BB_RENDER_RES") || unsetenv("BB_OUTPUT_RES")) return errno;
+    if (setenv("BB_ANDROID_REDUCE_DRAW_WORK", reduce_draw_work ? "1" : "0", 1)) return errno;
+    if (reduce_draw_work &&
+        (setenv("BB_CULL_SCALE", "1", 1) || setenv("BB_CULL_SCALE_SHADOW", "1", 1))) return errno;
     configured_frame_cap.store(options.FrameLimit(), std::memory_order_relaxed);
     std::printf("Android: applied performance profile: %s; cap=%d FPS; render=%s; output=%s; "
                 "motion blur/DOF=%s; photomode processing=%s; photomode camera=%s; requested present=%s\n",
@@ -66,6 +69,9 @@ int configure_performance(const std::string& prepared) {
                 options.FrameLimit(), options.RenderResolution().c_str(), options.OutputResolution().c_str(),
                 options.disable_motion_blur ? "off" : "original", options.disable_photomode_processing ? "off" : "original",
                 options.free_photomode_camera ? "unrestricted" : "original", options.PresentMode());
+    std::printf("Android: scene workload profile: %s\n",
+                reduce_draw_work ? "stock scenery and shadow culling; source-size SDR composition"
+                                 : "default");
     if (options.frame_mode == 2 || (options.frame_mode == 3 && options.variable_fps_limit >= 90))
         std::puts("Android: experimental high-FPS timing; camera and replay behavior requires device validation");
     return 0;
@@ -373,7 +379,7 @@ extern "C" int driveclub_android_resolve(const char *path, char *out, size_t siz
 
 extern "C" JNIEXPORT jint JNICALL Java_org_driveclub_port_GameActivity_runNative(
         JNIEnv *env, jobject activity, jstring prepared_dir, jstring user_dir, jstring log_path,
-        jobject provider, jobject surface) {
+        jobject provider, jobject surface, jboolean reduce_draw_work) {
     if (started.exchange(true)) return EALREADY;
     const std::string prepared = utf(env, prepared_dir), user = utf(env, user_dir), log = utf(env, log_path);
     if (env->ExceptionCheck()) return ENOMEM;
@@ -384,7 +390,7 @@ extern "C" JNIEXPORT jint JNICALL Java_org_driveclub_port_GameActivity_runNative
     if (fd > STDERR_FILENO) close(fd);
     setvbuf(stdout, nullptr, _IONBF, 0);
     setvbuf(stderr, nullptr, _IONBF, 0);
-    if (int error = configure_performance(prepared)) {
+    if (int error = configure_performance(prepared, reduce_draw_work == JNI_TRUE)) {
         std::fprintf(stderr, "Android: configuração de desempenho ausente ou inválida (%d); "
                              "volte à garagem e prepare o jogo novamente.\n", error);
         return error;

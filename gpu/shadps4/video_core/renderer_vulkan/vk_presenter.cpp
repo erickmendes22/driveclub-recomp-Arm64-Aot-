@@ -86,12 +86,14 @@ void ReportDrawBudget(const Scheduler::QueueTimingStats& timing, u64 submit_tick
                       double prepare_ms, double lease_ms, double ahead_ms) {
     const auto now = FrameClock::now();
     const u64 idle_ns = BbStats::gpu_idle_ns.load(std::memory_order_relaxed);
+    const u64 draw_calls = BbStats::draws.load(std::memory_order_relaxed);
     using GraphicsForensics::Event;
     const u64 forced_flushes = GraphicsForensics::Read(Event::DrawBatchFlush);
     const u64 pass_splits = GraphicsForensics::Read(Event::DrawBatchPassSplit);
     static auto started = now;
     static auto previous = timing;
     static auto previous_idle_ns = idle_ns;
+    static auto previous_draw_calls = draw_calls;
     static auto previous_submit_tick = submit_tick;
     static auto previous_forced_flushes = forced_flushes;
     static auto previous_pass_splits = pass_splits;
@@ -103,6 +105,7 @@ void ReportDrawBudget(const Scheduler::QueueTimingStats& timing, u64 submit_tick
         started = now;
         previous = timing;
         previous_idle_ns = idle_ns;
+        previous_draw_calls = draw_calls;
         previous_submit_tick = submit_tick;
         previous_forced_flushes = forced_flushes;
         previous_pass_splits = pass_splits;
@@ -132,7 +135,7 @@ void ReportDrawBudget(const Scheduler::QueueTimingStats& timing, u64 submit_tick
                 "draw_timeline_wait_ms/frame=%.2f gpu_draw_span_ms/frame=%.2f "
                 "gpu_queries=%llu gpu_pending=%u gpu_skipped=%llu query_read_ms/frame=%.3f "
                 "batch_limit=%u draw_submits/frame=%.2f forced_batches/frame=%.2f "
-                "batch_pass_splits/frame=%.2f\n",
+                "batch_pass_splits/frame=%.2f guest_draw_calls/frame=%.2f\n",
                 frames, seconds, input.width, input.height, composed.width, composed.height,
                 thread_delta >= 0 ? thread_delta / frames : -1.0,
                 double(idle_ns - previous_idle_ns) / 1e6 / frames, prepare_total / frames,
@@ -143,7 +146,8 @@ void ReportDrawBudget(const Scheduler::QueueTimingStats& timing, u64 submit_tick
                 (timing.query_cpu_ms - previous.query_cpu_ms) / frames, batch_limit,
                 double(submit_tick - previous_submit_tick) / frames,
                 double(forced_flushes - previous_forced_flushes) / frames,
-                double(pass_splits - previous_pass_splits) / frames);
+                double(pass_splits - previous_pass_splits) / frames,
+                double(draw_calls - previous_draw_calls) / frames);
     start_window(cpu_ms);
 }
 #endif
@@ -773,11 +777,22 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     }
 
 #ifdef __ANDROID__
+    static const bool reduce_draw_work = [] {
+        const char* env = std::getenv("BB_ANDROID_REDUCE_DRAW_WORK");
+        return env && env[0] == '1';
+    }();
+    static const bool neural_enabled = BbNeural::Snapshot().enabled;
+    const bool requires_display_size = hdr_output || GameHdr() || fsr_settings.enable ||
+                                       frame_generator->Wanted() || upscaled ||
+                                       BbSettings::Get().aa_mode != BbSettings::AaOff || neural_enabled;
+    const vk::Extent2D composition = GraphicsCompat::CanComposeAtSourceSize(
+        reduce_draw_work, requires_display_size, src_w, src_h,
+        expected_frame_width, expected_frame_height) ? vk::Extent2D{src_w, src_h} : vk::Extent2D{};
     const auto lease_start = FrameClock::now();
-#endif
-    Frame* frame = GetRenderFrame();
-#ifdef __ANDROID__
+    Frame* frame = GetRenderFrame(composition);
     const auto lease_end = FrameClock::now();
+#else
+    Frame* frame = GetRenderFrame();
 #endif
     // bbport: the accepted flip identity is authoritative (zero at startup is intentional);
     // the live counter is what a frame with no accepted flip falls back to.
@@ -2103,7 +2118,7 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool noti
     return true;
 }
 
-Frame* Presenter::GetRenderFrame() {
+Frame* Presenter::GetRenderFrame(vk::Extent2D size) {
     // Wait for free presentation frames
     Frame* frame;
     {
@@ -2137,9 +2152,12 @@ Frame* Presenter::GetRenderFrame() {
         }
     }
 
-    if (frame->width != expected_frame_width || frame->height != expected_frame_height ||
+    if (!size.width || !size.height) {
+        size = vk::Extent2D{expected_frame_width, expected_frame_height};
+    }
+    if (frame->width != size.width || frame->height != size.height ||
         frame->is_hdr != GameHdr() || (hdr_output && !frame->hdr_image)) {
-        RecreateFrame(frame, expected_frame_width, expected_frame_height);
+        RecreateFrame(frame, size.width, size.height);
     }
 
     return frame;

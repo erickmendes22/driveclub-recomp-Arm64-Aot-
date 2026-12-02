@@ -84,6 +84,12 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
         assertEquals("The HUD file is re-read by another context/process", PerformanceSettings.HUD_HIDDEN,
                 PerformanceSettings.readHudMode(freshReader));
         assertTrue("Changing only the HUD does not require recompiling game patches", LocalGame.complete(generation, selected));
+        PerformanceSettings reduced = new PerformanceSettings(PerformanceSettings.FIXED_60, 720, 720,
+                true, 60, false, false, true);
+        reduced.save(context);
+        assertTrue(PerformanceSettings.read(context).reduceDrawWork);
+        assertTrue("The runtime drawing option reuses the prepared 720p generation",
+                LocalGame.complete(generation, reduced));
     }
 
     public void testLegacyPreferencesAndV1MarkersMigrateWithoutChangingSelectedPatches() throws Exception {
@@ -182,6 +188,17 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
             dialog.setOnDismissListener(ignored -> applyDismissed.countDown());
             dialog.show();
             View root = dialog.getWindow().getDecorView();
+            TextView preset = find(root, TextView.class, "Preencher perfil Meta 60 FPS");
+            assertNotNull(preset); preset.performClick();
+            Spinner presetLimit = findDescription(root, "Selecionar limite do modo variável");
+            Spinner presetInternal = findDescription(root, "Selecionar resolução interna");
+            Spinner presetOutput = findDescription(root, "Selecionar resolução de saída do jogo");
+            assertEquals("60 FPS", presetLimit.getSelectedItem().toString());
+            assertEquals("960 × 540", presetInternal.getSelectedItem().toString());
+            assertEquals("1280 × 720", presetOutput.getSelectedItem().toString());
+            CheckBox workload = find(root, CheckBox.class, "Reduzir carga de desenho");
+            assertNotNull(workload); assertTrue(workload.isChecked());
+            workload.setChecked(false);
             RadioButton fixed = find(root, RadioButton.class, "60 FPS · cadência fixa");
             assertNotNull(fixed); fixed.performClick();
             Spinner limit = findDescription(root, "Selecionar limite do modo variável");
