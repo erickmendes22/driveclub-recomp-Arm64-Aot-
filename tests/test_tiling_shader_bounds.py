@@ -30,6 +30,7 @@ def main():
             depth -= 1
         end += 1
     function = text[start:end].replace("inout uint texel", "uint& texel")
+    visible = text[text.index("void main()"):].replace("void main()", "void DispatchLane()", 1)
     harness = r"""
 #include <array>
 #include <cassert>
@@ -38,7 +39,7 @@ def main():
 #include <stdexcept>
 using uint = std::uint32_t;
 constexpr uint BYTES_PER_PIXEL = 4;
-struct Mip { uint size; };
+struct Mip { uint size, pitch, height, offset; };
 struct CheckedMips {
     std::array<Mip, 16> data{};
     uint count = 0;
@@ -47,8 +48,21 @@ struct CheckedMips {
         return data.at(i);
     }
 };
-struct { uint num_mips = 0; CheckedMips mips; } info;
+struct { uint num_mips = 0; CheckedMips mips; uint visible_width, visible_height; } info;
 FUNCTION
+#define VISIBLE_D32 1
+#define IS_MACRO_TILED 0
+constexpr uint MICRO_TILE_THICKNESS = 1;
+struct { uint x; } gl_GlobalInvocationID;
+std::array<uint, 128> tiled_data{}, linear_data{};
+// Keep a bijective, nonidentity surface layout so skipped padding is
+// verified in tiled addresses, not just at the end of a linear buffer.
+uint ComputeSurfaceAddrFromCoordMicroTiled(uint x, uint y, uint z, uint pitch, uint height,
+                                          uint thickness, uint sample) {
+    assert(z == 0 && height == 8 && thickness == 1 && sample == 0);
+    return ((y * pitch + x) * 13 % tiled_data.size()) * BYTES_PER_PIXEL;
+}
+VISIBLE_SHADER
 int main() {
     try {
         for (uint count : {1u, 3u, 16u, 0u}) {
@@ -76,8 +90,27 @@ int main() {
         return 1;
     }
     std::puts("PASS: production tiling shader stays inside mip descriptors (0/1/3/16 levels, tail lanes)");
+    info.num_mips = info.mips.count = 1;
+    info.mips.data[0] = {4 * 128, 16, 8, 0};
+    info.visible_width = 13;
+    info.visible_height = 5;
+    tiled_data.fill(0xd00d);
+    linear_data.fill(0xdead);
+    for (uint y = 0; y < info.visible_height; ++y)
+        for (uint x = 0; x < info.visible_width; ++x)
+            linear_data[y * 16 + x] = 0x80000000u | (y * 16 + x);
+    for (uint lane = 0; lane < 128; ++lane) {
+        gl_GlobalInvocationID.x = lane;
+        DispatchLane();
+    }
+    for (uint y = 0; y < 8; ++y)
+        for (uint x = 0; x < 16; ++x) {
+            const uint tiled = (y * 16 + x) * 13 % tiled_data.size();
+            assert(tiled_data[tiled] == (x < 13 && y < 5 ? linear_data[y * 16 + x] : 0xd00d));
+        }
+    std::puts("PASS: visible D32 shader preserves tiled padding, exact pixel words and tail lanes");
 }
-""".replace("FUNCTION", function)
+""".replace("FUNCTION", function).replace("VISIBLE_SHADER", visible)
     with tempfile.TemporaryDirectory(prefix="driveclub-tiling-bounds-") as temporary:
         source = Path(temporary) / "bounds.cpp"
         binary = Path(temporary) / "bounds"

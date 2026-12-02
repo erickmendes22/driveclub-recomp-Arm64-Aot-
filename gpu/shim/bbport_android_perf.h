@@ -40,6 +40,7 @@ inline std::array<Counter, 10> timeline_waits;
 enum PipeReason { PipeConstRam, PipeCommands, PipeCompute, PipeSubmit, PipeDraw,
                   PipeRasterizer, PipePm4, PipeMemory, PipeSpace, PipeReasonCount };
 inline std::array<Counter, PipeReasonCount> pipe_waits;
+inline std::array<Counter, 256> pm4_drains;
 inline std::array<Counter, static_cast<unsigned>(MemoryWait::Count)> memory_waits;
 struct ReadbackVolume {
     std::atomic<std::uint64_t> jobs{};
@@ -51,6 +52,7 @@ inline std::atomic<std::uint64_t> prefetched_readback_hits{}, prefetched_readbac
 inline std::atomic<std::uint64_t> pm4_write_faults_avoided{};
 inline std::atomic<std::uint64_t> deferred_compute{};
 inline std::atomic<std::uint64_t> range_order_scopes{};
+inline std::atomic<std::uint64_t> compute_fence_waits_avoided{};
 inline std::atomic<std::uint64_t> stream_spill_bytes{};
 inline std::atomic<std::uint64_t> stream_spills{};
 inline std::atomic<bool> enabled{};

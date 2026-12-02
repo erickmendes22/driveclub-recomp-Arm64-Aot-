@@ -28,6 +28,7 @@ class TileManager {
         u32 num_bits;
         u32 num_samples;
         bool is_tiler;
+        bool visible_d32;
 
         bool operator==(const TilingKey&) const = default;
 
@@ -38,6 +39,7 @@ class TileManager {
                 boost::hash_combine(hash, key.num_bits);
                 boost::hash_combine(hash, key.num_samples);
                 boost::hash_combine(hash, key.is_tiler);
+                boost::hash_combine(hash, key.visible_d32);
                 return hash;
             }
         };
@@ -52,7 +54,8 @@ public:
     std::pair<const Buffer*, u64> TileImage(Image& in_image,
                                           std::span<vk::BufferImageCopy> buffer_copies,
                                           const Buffer* out_buffer, u64 out_offset,
-                                          const ImageInfo* guest_layout = nullptr);
+                                          const ImageInfo* guest_layout = nullptr,
+                                          bool visible_d32 = false);
 
     std::pair<const Buffer*, u64> DetileImage(const VideoCore::Buffer* in_buffer, u64 in_offset,
                                               const ImageInfo& info);
@@ -62,7 +65,7 @@ private:
                               const vk::DescriptorBufferInfo& linear,
                               const vk::DescriptorBufferInfo& params, u32 dim_x);
 
-    vk::Pipeline GetTilingPipeline(const ImageInfo& info, bool is_tiler);
+    vk::Pipeline GetTilingPipeline(const ImageInfo& info, bool is_tiler, bool visible_d32 = false);
 
 private:
     const Vulkan::Instance& instance;

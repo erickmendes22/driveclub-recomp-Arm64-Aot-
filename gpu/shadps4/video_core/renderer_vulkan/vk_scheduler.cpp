@@ -77,35 +77,36 @@ public:
         ++stats.pending;
     }
 
-    std::optional<u32> BeginDepthCopy(Scheduler& scheduler) {
+    std::optional<u32> BeginSample(Scheduler& scheduler, Scheduler::SampledWork work, u32 interval) {
         // Sample individual operations without forcing completion of a frame.
-        if (!stats.available || (++depth_sequence % 17) != 0 || depth_pending == Slots) {
+        if (!stats.available || (++sample_sequence[u32(work)] % interval) != 0 ||
+            samples_pending == Slots) {
             return std::nullopt;
         }
-        if (!depth_pool) {
+        if (!sample_pool) {
             const vk::QueryPoolCreateInfo info{.queryType = vk::QueryType::eTimestamp,
                                                .queryCount = Slots * 2};
             auto [result, created] = device.createQueryPoolUnique(info);
             if (result != vk::Result::eSuccess) {
                 return std::nullopt;
             }
-            depth_pool = std::move(created);
+            sample_pool = std::move(created);
         }
-        const u32 slot = (depth_tail + depth_pending) % Slots;
-        scheduler.EndRendering();
-        scheduler.Record([pool = *depth_pool, query = slot * 2](vk::CommandBuffer commands) {
+        const u32 slot = (sample_tail + samples_pending) % Slots;
+        samples[slot] = {~u64{0}, work};
+        ++samples_pending;
+        scheduler.Record([pool = *sample_pool, query = slot * 2](vk::CommandBuffer commands) {
             commands.resetQueryPool(pool, query, 2);
             commands.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, pool, query);
         });
         return slot;
     }
 
-    void EndDepthCopy(Scheduler& scheduler, u32 slot, bool reused_linear) {
-        scheduler.Record([pool = *depth_pool, query = slot * 2 + 1](vk::CommandBuffer commands) {
+    void EndSample(Scheduler& scheduler, u32 slot) {
+        scheduler.Record([pool = *sample_pool, query = slot * 2 + 1](vk::CommandBuffer commands) {
             commands.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, pool, query);
         });
-        depth_queries[slot] = {scheduler.CurrentTick(), reused_linear};
-        ++depth_pending;
+        samples[slot].tick = scheduler.CurrentTick();
     }
 
     Scheduler::QueueTimingStats Read(const Semaphore& semaphore) {
@@ -133,19 +134,19 @@ public:
             stats.completed += ready;
         }
         stats.gpu_span_ms = double(coverage.Ticks()) * period_ns / 1e6;
-        while (depth_pending && semaphore.IsFree(depth_queries[depth_tail].tick)) {
+        while (samples_pending && semaphore.IsFree(samples[sample_tail].tick)) {
             const auto result = device.getQueryPoolResults(
-                *depth_pool, depth_tail * 2, 2, 2 * sizeof(u64), results.data(), sizeof(u64),
+                *sample_pool, sample_tail * 2, 2, 2 * sizeof(u64), results.data(), sizeof(u64),
                 vk::QueryResultFlagBits::e64);
             if (result != vk::Result::eSuccess) {
                 break;
             }
-            const u32 mode = depth_queries[depth_tail].reused_linear;
-            stats.depth_copy_ms[mode] += double((results[1] - results[0]) & timestamp_mask) *
-                                         period_ns / 1e6;
-            ++stats.depth_copy_samples[mode];
-            depth_tail = (depth_tail + 1) % Slots;
-            --depth_pending;
+            const u32 mode = u32(samples[sample_tail].work);
+            stats.work_ms[mode] += double((results[1] - results[0]) & timestamp_mask) *
+                                   period_ns / 1e6;
+            ++stats.work_samples[mode];
+            sample_tail = (sample_tail + 1) % Slots;
+            --samples_pending;
         }
         stats.waiting_ms = double(waiting_ns.load(std::memory_order_relaxed)) / 1e6;
         stats.submit_lock_ms = double(submit_lock_ns.load(std::memory_order_relaxed)) / 1e6;
@@ -168,13 +169,14 @@ private:
     std::array<u64, Slots * 2> results{};
     u32 tail{};
     bool recording{};
-    struct DepthQuery {
+    struct Sample {
         u64 tick;
-        bool reused_linear;
+        Scheduler::SampledWork work;
     };
-    vk::UniqueQueryPool depth_pool;
-    std::array<DepthQuery, Slots> depth_queries{};
-    u32 depth_tail{}, depth_pending{}, depth_sequence{};
+    vk::UniqueQueryPool sample_pool;
+    std::array<Sample, Slots> samples{};
+    std::array<u32, Scheduler::SampledWorkCount> sample_sequence{};
+    u32 sample_tail{}, samples_pending{};
 };
 
 void Scheduler::EnableQueueTiming() {
@@ -191,12 +193,17 @@ Scheduler::QueueTimingStats Scheduler::ReadQueueTiming() {
     return queue_timing ? queue_timing->Read(work_semaphore) : QueueTimingStats{};
 }
 
-std::optional<u32> Scheduler::BeginDepthCopyTiming() {
-    return queue_timing ? queue_timing->BeginDepthCopy(*this) : std::nullopt;
+std::optional<u32> Scheduler::BeginDepthCopyTiming(bool reused_linear, bool visible_coverage) {
+    // Depth copies need an out-of-rendering transfer. Only start a sample
+    // after any natural render-pass sample has closed.
+    EndRendering();
+    const auto kind = visible_coverage ? SampledWork::VisibleDepthCopy :
+                      reused_linear ? SampledWork::ReusedDepthCopy : SampledWork::DepthCopy;
+    return queue_timing ? queue_timing->BeginSample(*this, kind, 17) : std::nullopt;
 }
 
-void Scheduler::EndDepthCopyTiming(u32 slot, bool reused_linear) {
-    queue_timing->EndDepthCopy(*this, slot, reused_linear);
+void Scheduler::EndDepthCopyTiming(u32 slot) {
+    queue_timing->EndSample(*this, slot);
 }
 #endif
 
@@ -336,6 +343,14 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
         .pStencilAttachment = db.has_stencil ? &stencil_attachment : nullptr,
     };
 
+#ifdef __ANDROID__
+    if (queue_timing && !is_out_of_band) {
+        const u32 colors = render_state.num_color_attachments;
+        const auto kind = colors == 0 ? SampledWork::NoColorPass :
+                          colors == 1 ? SampledWork::ColorPass : SampledWork::MultiColorPass;
+        render_timing_slot = queue_timing->BeginSample(*this, kind, 97);
+    }
+#endif
     if (!recording_threaded) {
         current_cmdbuf.beginRendering(rendering_info);
         return;
@@ -361,6 +376,12 @@ void Scheduler::EndRendering() {
     }
     is_rendering = false;
     Record([](vk::CommandBuffer cmdbuf) { cmdbuf.endRendering(); });
+#ifdef __ANDROID__
+    if (render_timing_slot) {
+        queue_timing->EndSample(*this, *render_timing_slot);
+        render_timing_slot.reset();
+    }
+#endif
 }
 
 void Scheduler::TraceDirectRecording(void* caller) {

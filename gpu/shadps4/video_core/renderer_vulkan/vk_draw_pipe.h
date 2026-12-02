@@ -148,7 +148,11 @@ public:
 #ifdef __ANDROID__
         const u32 bucket = reason >= ReasonConstRam && reason < NumReasons
                                ? reason - ReasonConstRam : u32(BbAndroidPerf::PipePm4);
-        BbAndroidPerf::Add(BbAndroidPerf::pipe_waits[bucket], BbAndroidPerf::Clock::now() - wall);
+        const auto elapsed = BbAndroidPerf::Clock::now() - wall;
+        BbAndroidPerf::Add(BbAndroidPerf::pipe_waits[bucket], elapsed);
+        if (reason < BbAndroidPerf::pm4_drains.size()) {
+            BbAndroidPerf::Add(BbAndroidPerf::pm4_drains[reason], elapsed);
+        }
 #endif
         const u64 waited = BbCpu::Cycles() - start;
         drain_cycles += waited;

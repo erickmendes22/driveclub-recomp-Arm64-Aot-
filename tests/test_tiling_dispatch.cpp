@@ -11,6 +11,7 @@ struct Mip {
 
 int main() {
     using VideoCore::TilingDispatch::Plan;
+    using VideoCore::TilingDispatch::VisibleD32Groups;
     // A 720p RGBA target has padded rows. Keep all padding needed by the tiler;
     // clipping to visible 1280*720 would cut off part of the last macro tile.
     constexpr std::array<Mip, 3> image{{
@@ -22,6 +23,11 @@ int main() {
     assert(full && full->bytes == 0x4ec000 && full->groups == 20160);
     const auto prefix = Plan(std::span<const Mip>{image.data(), 1}, 32, 0x500000);
     assert(prefix && prefix->bytes == 0x3c0000 && prefix->groups == 15360);
+    assert(VisibleD32Groups(1280, 720, 1280, 768, 0x3c0000) == 14400);
+    assert(VisibleD32Groups(65, 1, 128, 8, 4096) == 2);
+    assert(!VisibleD32Groups(65, 1, 64, 8, 2048));
+    assert(!VisibleD32Groups(64, 9, 64, 8, 2048));
+    assert(!VisibleD32Groups(64, 8, 64, 8, 2047));
     // Prefix fits in a smaller arena; the complete image must not be dispatched.
     assert(Plan(std::span<const Mip>{image.data(), 1}, 32, 0x3c0000));
     assert(!Plan(std::span<const Mip>{image}, 32, 0x3c0000));

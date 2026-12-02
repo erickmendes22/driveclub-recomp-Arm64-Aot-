@@ -918,13 +918,17 @@ public:
     }
 
 #ifdef __ANDROID__
+    enum class SampledWork : u32 {
+        DepthCopy, ReusedDepthCopy, VisibleDepthCopy, NoColorPass, ColorPass, MultiColorPass, Count
+    };
+    static constexpr u32 SampledWorkCount = u32(SampledWork::Count);
     struct QueueTimingStats {
         double gpu_span_ms{};
         double waiting_ms{};
         double submit_lock_ms{};
         double query_cpu_ms{};
-        std::array<double, 2> depth_copy_ms{};
-        std::array<u64, 2> depth_copy_samples{};
+        std::array<double, SampledWorkCount> work_ms{};
+        std::array<u64, SampledWorkCount> work_samples{};
         u64 completed{};
         u64 skipped{};
         u32 pending{};
@@ -932,8 +936,8 @@ public:
     };
     void EnableQueueTiming();
     QueueTimingStats ReadQueueTiming();
-    std::optional<u32> BeginDepthCopyTiming();
-    void EndDepthCopyTiming(u32 slot, bool reused_linear);
+    std::optional<u32> BeginDepthCopyTiming(bool reused_linear, bool visible_coverage);
+    void EndDepthCopyTiming(u32 slot);
 #endif
 
     /// Defers an operation until the gpu has reached the current cpu tick.
@@ -992,6 +996,7 @@ private:
     Semaphore work_semaphore;
 #ifdef __ANDROID__
     std::unique_ptr<AndroidQueueTiming> queue_timing;
+    std::optional<u32> render_timing_slot;
 #endif
     CommandPool command_pool;
     DynamicState dynamic_state;

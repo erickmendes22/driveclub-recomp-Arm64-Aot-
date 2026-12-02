@@ -24,6 +24,8 @@
 #include "video_core/host_shaders/tiling_micro_64_comp.h"
 #include "video_core/host_shaders/tiling_micro_8_comp.h"
 #include "video_core/host_shaders/tiling_micro_96_comp.h"
+#include "video_core/host_shaders/tiling_visible_macro_32_comp.h"
+#include "video_core/host_shaders/tiling_visible_micro_32_comp.h"
 
 #include <magic_enum/magic_enum.hpp>
 #include <tuple>
@@ -36,6 +38,8 @@ struct TilingInfo {
     u32 micro_tiled_mips;
     u32 num_mips;
     std::array<ImageInfo::MipInfo, 16> mips;
+    u32 visible_width;
+    u32 visible_height;
 };
 
 TileManager::TileManager(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
@@ -89,12 +93,13 @@ TileManager::TileManager(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
 
 TileManager::~TileManager() = default;
 
-vk::Pipeline TileManager::GetTilingPipeline(const ImageInfo& info, bool is_tiler) {
+vk::Pipeline TileManager::GetTilingPipeline(const ImageInfo& info, bool is_tiler, bool visible_d32) {
     const TilingKey key{
         .tile_mode = info.tile_mode,
         .num_bits = info.num_bits,
         .num_samples = info.num_samples,
         .is_tiler = is_tiler,
+        .visible_d32 = visible_d32,
     };
     if (const auto it = tiling_pipelines.find(key); it != tiling_pipelines.end()) {
         return *it->second;
@@ -134,8 +139,13 @@ vk::Pipeline TileManager::GetTilingPipeline(const ImageInfo& info, bool is_tiler
                         : std::span<const u32>{TILING_MICRO_16_COMP};
         break;
     case 32:
-        code = is_macro ? std::span<const u32>{TILING_MACRO_32_COMP}
-                        : std::span<const u32>{TILING_MICRO_32_COMP};
+        if (visible_d32) {
+            code = is_macro ? std::span<const u32>{TILING_VISIBLE_MACRO_32_COMP}
+                            : std::span<const u32>{TILING_VISIBLE_MICRO_32_COMP};
+        } else {
+            code = is_macro ? std::span<const u32>{TILING_MACRO_32_COMP}
+                            : std::span<const u32>{TILING_MICRO_32_COMP};
+        }
         break;
     case 64:
         code = is_macro ? std::span<const u32>{TILING_MACRO_64_COMP}
@@ -171,7 +181,8 @@ vk::Pipeline TileManager::GetTilingPipeline(const ImageInfo& info, bool is_tiler
     };
 
     const auto module_name = fmt::format("{}_{} {}", magic_enum::enum_name(info.tile_mode),
-                                         info.num_bits, is_tiler ? "tiler" : "detiler");
+                                         info.num_bits, visible_d32 ? "visible tiler" :
+                                                        is_tiler ? "tiler" : "detiler");
     LOG_INFO(Render_Vulkan, "Creating tiling pipeline {}", module_name);
     Vulkan::SetObjectName(device, module, module_name);
 
@@ -298,7 +309,7 @@ std::pair<const Buffer*, u64> TileManager::DetileImage(const VideoCore::Buffer* 
 
 std::pair<const Buffer*, u64> TileManager::TileImage(
     Image& in_image, std::span<vk::BufferImageCopy> buffer_copies, const Buffer* out_buffer,
-    u64 out_offset, const ImageInfo* guest_layout) {
+    u64 out_offset, const ImageInfo* guest_layout, bool visible_d32) {
     const auto& info = guest_layout ? *guest_layout : in_image.info;
     if (buffer_copies.empty()) {
         return {};
@@ -334,6 +345,26 @@ std::pair<const Buffer*, u64> TileManager::TileImage(
                    dispatch->bytes <= out_buffer->size_bytes - out_offset,
                "Invalid tiling mip range");
 
+    const u32 groups = [&] {
+        if (!visible_d32) {
+            return dispatch->groups;
+        }
+        const auto& copy = buffer_copies.front();
+        const auto& mip = params.mips[0];
+        const auto visible_groups = TilingDispatch::VisibleD32Groups(
+            copy.imageExtent.width, copy.imageExtent.height, mip.pitch, mip.height, mip.size);
+        ASSERT_MSG(visible_groups && params.num_mips == 1 && info.num_bits == 32 &&
+                       info.num_samples == 1 && !info.props.is_block && !mip.offset &&
+                       !copy.bufferOffset && copy.bufferRowLength == mip.pitch &&
+                       copy.bufferImageHeight == mip.height && copy.imageExtent.depth == 1 &&
+                       copy.imageSubresource.layerCount == 1 &&
+                       (copy.imageOffset == vk::Offset3D{0, 0, 0}),
+                   "Visible D32 tiling requires a complete single-layer image download");
+        params.visible_width = copy.imageExtent.width;
+        params.visible_height = copy.imageExtent.height;
+        return *visible_groups;
+    }();
+
     const auto [params_buffer, params_offset] =
         buffer_cache.CopyToStream(&params, sizeof(params), instance.UniformMinAlignment());
     const vk::DescriptorBufferInfo params_buffer_info{
@@ -344,7 +375,7 @@ std::pair<const Buffer*, u64> TileManager::TileImage(
 
     const Buffer* staging_buffer;
     u64 staging_offset;
-    if (guest_layout) {
+    if (guest_layout && !visible_d32) {
         // A single-aspect download overwrites only visible texels. Seed the
         // linear staging with the guest plane so row/slice padding survives the
         // retiling dispatch rather than copying uninitialized staging bytes.
@@ -372,8 +403,8 @@ std::pair<const Buffer*, u64> TileManager::TileImage(
         .range = dispatch->bytes,
     };
     // bbport: recorded with copies of the descriptor infos (threaded recording).
-    RecordTilingDispatch(GetTilingPipeline(info, true), tiled_buffer_info, linear_buffer_info,
-                         params_buffer_info, dispatch->groups);
+    RecordTilingDispatch(GetTilingPipeline(info, true, visible_d32), tiled_buffer_info,
+                         linear_buffer_info, params_buffer_info, groups);
 
     runtime.AccessBuffer(staging_buffer, staging_offset, dispatch->bytes,
                          vk::PipelineStageFlagBits2::eComputeShader,

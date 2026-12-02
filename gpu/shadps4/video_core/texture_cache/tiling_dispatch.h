@@ -12,6 +12,18 @@ struct Range {
     std::uint32_t groups;
 };
 
+constexpr std::optional<std::uint32_t> VisibleD32Groups(std::uint32_t width, std::uint32_t height,
+                                                       std::uint32_t pitch, std::uint32_t rows,
+                                                       std::uint32_t bytes) {
+    // The linear download and the tiled image describe the same padded
+    // single-layer allocation. The kernel dispatches only visible coordinates.
+    if (width == 0 || height == 0 || width > pitch || height > rows ||
+        bytes % 4 != 0 || std::uint64_t{pitch} * rows != bytes / 4) {
+        return std::nullopt;
+    }
+    return static_cast<std::uint32_t>((std::uint64_t{width} * height + 63) / 64);
+}
+
 // The shader walks a contiguous prefix of mip levels. A download can stop at an
 // arena boundary, so its dispatch/descriptor range must end at the last copied
 // mip, not at the end of the complete image allocation.

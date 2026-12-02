@@ -684,6 +684,18 @@ bool Rasterizer::PendingWriteOverlaps(VAddr address, u64 size) {
     return false;
 }
 
+bool Rasterizer::HasQueuedWriteAfter(VAddr address, u64 size, u64 position) const {
+    const VAddr end = address + size;
+    return address < pending_max && pending_min < end &&
+           std::ranges::any_of(pending_writes, [&](const PendingWrite& write) {
+               // Writes annotated after an ordered packet commits may still
+               // carry the unresolved marker. The label queue covers those
+               // tasks exactly. Draw/dispatch writes have a committed position.
+               return write.position != UnresolvedWrite && write.position > position &&
+                      write.begin < end && address < write.end;
+           });
+}
+
 void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDraw* prepared,
                            boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>& out) {
     const PreparedStage* prepared_stage = nullptr;
@@ -3518,6 +3530,9 @@ bool Rasterizer::CopyDepthToColorBuffer(VideoCore::Image& src, VideoCore::Image*
         .imageExtent = {src_info.size.width, src_info.size.height, 1},
     };
     const bool padded = src_mip.pitch != src_info.size.width || src_mip.height != src_info.size.height;
+    static const char* const visible_setting = std::getenv("BB_ANDROID_DEPTH32_VISIBLE_TILING");
+    const bool visible_d32 = reuse_linear && padded &&
+                             (!visible_setting || visible_setting[0] != '0');
     // Preserve bytes outside the visible depth image in the guest layout. The
     // shader dispatch covers the entire allocation, including row/slice padding.
     // Resolve the sparse destination before allocating temporary linear data.
@@ -3527,10 +3542,11 @@ bool Rasterizer::CopyDepthToColorBuffer(VideoCore::Image& src, VideoCore::Image*
         target = buffer_cache.ObtainBuffer(dst_address, bytes, true);
     }
 #ifdef __ANDROID__
-    const auto depth_timing = depth32 ? scheduler.BeginDepthCopyTiming() : std::nullopt;
+    const auto depth_timing = depth32 ? scheduler.BeginDepthCopyTiming(reuse_linear, visible_d32) :
+                                        std::nullopt;
 #endif
     const auto linear_source = tiling.TileImage(src, std::span{&download, 1}, source, source_offset,
-                                               padded ? &src_info : nullptr);
+                                               padded ? &src_info : nullptr, visible_d32);
     if (!reuse_linear) {
         target = buffer_cache.ObtainBuffer(dst_address, bytes, true);
     }
@@ -3564,9 +3580,12 @@ bool Rasterizer::CopyDepthToColorBuffer(VideoCore::Image& src, VideoCore::Image*
         GraphicsForensics::Note(Event::Depth32BufferOnly);
     }
     GraphicsForensics::Note(depth32 ? Event::Depth32Copy : Event::Depth16Copy);
+    if (visible_d32) {
+        GraphicsForensics::Note(Event::Depth32VisibleTiling);
+    }
 #ifdef __ANDROID__
     if (depth_timing) {
-        scheduler.EndDepthCopyTiming(*depth_timing, reuse_linear);
+        scheduler.EndDepthCopyTiming(*depth_timing);
     }
 #endif
     CaptureDepthCopy(src, dst, dst_address, source, source_offset, destination, destination_offset);

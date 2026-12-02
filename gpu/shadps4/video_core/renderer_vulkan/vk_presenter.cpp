@@ -197,6 +197,8 @@ public:
         ReadCounters(phase_previous, BbAndroidPerf::phases);
         ReadCounters(wait_previous, BbAndroidPerf::timeline_waits);
         ReadCounters(pipe_previous, BbAndroidPerf::pipe_waits);
+        ReadCounters(pm4_previous, BbAndroidPerf::pm4_drains);
+        compute_fence_skips = BbAndroidPerf::compute_fence_waits_avoided.load(std::memory_order_relaxed);
         ReadCounters(memory_previous, BbAndroidPerf::memory_waits);
         direct_reads = ReadVolume(BbAndroidPerf::sync_readback_direct);
         staged_reads = ReadVolume(BbAndroidPerf::sync_readback_staging);
@@ -239,6 +241,7 @@ public:
                        current_spills - spills, current_bytes - spill_bytes);
         spills = current_spills;
         spill_bytes = current_bytes;
+        ReportPm4(log, frames);
 
         constexpr std::array memory_labels{"graphics", "compute", "constant_dump"};
         fmt::format_to(out, "\nPERF_MEMORY_ORDER frames={} wait_wall_ms/frame", frames);
@@ -325,6 +328,32 @@ private:
         return double(ns) / (frames * 1e6);
     }
 
+    void ReportPm4(fmt::memory_buffer& log, u32 frames) {
+        struct OpcodeWait {
+            u32 opcode;
+            Value delta;
+        };
+        std::vector<OpcodeWait> waits;
+        for (u32 i = 0; i < pm4_previous.size(); ++i) {
+            const auto now = Read(BbAndroidPerf::pm4_drains[i]);
+            if (now.samples != pm4_previous[i].samples) {
+                waits.push_back({i, {now.ns - pm4_previous[i].ns,
+                                     now.samples - pm4_previous[i].samples}});
+            }
+            pm4_previous[i] = now;
+        }
+        std::ranges::sort(waits, [](const auto& a, const auto& b) { return a.delta.ns > b.delta.ns; });
+        const u64 skipped = BbAndroidPerf::compute_fence_waits_avoided.load(std::memory_order_relaxed);
+        auto out = std::back_inserter(log);
+        fmt::format_to(out, "\nPERF_PM4_DRAIN frames={} compute_pending_fence_hits={} wait_wall_ms/frame",
+                       frames, skipped - compute_fence_skips);
+        compute_fence_skips = skipped;
+        for (const auto& op : waits | std::views::take(8)) {
+            fmt::format_to(out, " op_{:02x}={:.3f}/{}", op.opcode, PerFrame(op.delta.ns, frames),
+                           op.delta.samples);
+        }
+    }
+
     template<size_t Size>
     static void ReadCounters(std::array<Value, Size>& previous,
                              const std::array<BbAndroidPerf::Counter, Size>& counters) {
@@ -349,10 +378,11 @@ private:
     std::array<Value, BbAndroidPerf::PhaseCount> phase_previous{};
     std::array<Value, BbAndroidPerf::timeline_waits.size()> wait_previous{};
     std::array<Value, BbAndroidPerf::PipeReasonCount> pipe_previous{};
+    std::array<Value, BbAndroidPerf::pm4_drains.size()> pm4_previous{};
     std::array<Value, BbAndroidPerf::memory_waits.size()> memory_previous{};
     Volume direct_reads{}, staged_reads{}, prefetch{};
     u64 prefetch_hits{}, prefetch_waits{}, deferred_compute{}, range_scopes{};
-    u64 pm4_stores{};
+    u64 pm4_stores{}, compute_fence_skips{};
     u64 spill_bytes{};
     u64 spills{};
     ThreadSnapshot threads;
@@ -376,8 +406,10 @@ void ReportDrawBudget(const Scheduler::QueueTimingStats& timing, u64 submit_tick
     static auto previous_pass_splits = pass_splits;
     const u64 depth_copies = GraphicsForensics::Read(Event::Depth32Copy);
     const u64 depth_reuses = GraphicsForensics::Read(Event::Depth32LinearReuse);
+    const u64 depth_visible = GraphicsForensics::Read(Event::Depth32VisibleTiling);
     static auto previous_depth_copies = depth_copies;
     static auto previous_depth_reuses = depth_reuses;
+    static auto previous_depth_visible = depth_visible;
     static auto previous_batch_limit = batch_limit;
     static CriticalPathBudget critical_path;
 #if defined(ARCH_ARM64)
@@ -396,6 +428,7 @@ void ReportDrawBudget(const Scheduler::QueueTimingStats& timing, u64 submit_tick
         previous_pass_splits = pass_splits;
         previous_depth_copies = depth_copies;
         previous_depth_reuses = depth_reuses;
+        previous_depth_visible = depth_visible;
         previous_batch_limit = batch_limit;
         previous_cpu_ms = cpu_ms;
         frames = 0;
@@ -441,16 +474,31 @@ void ReportDrawBudget(const Scheduler::QueueTimingStats& timing, u64 submit_tick
                 double(forced_flushes - previous_forced_flushes) / frames,
                 double(pass_splits - previous_pass_splits) / frames,
                 double(draw_calls - previous_draw_calls) / frames);
-    const u64 full_samples = timing.depth_copy_samples[0] - previous.depth_copy_samples[0];
-    const u64 reuse_samples = timing.depth_copy_samples[1] - previous.depth_copy_samples[1];
-    std::printf("PERF_DEPTH32 frames=%u copies=%llu linear_reused=%llu "
-                "gpu_ms_per_sample full=%.3f/%llu reuse=%.3f/%llu\n",
+    using Work = Scheduler::SampledWork;
+    const auto samples = [&](Work work) {
+        return timing.work_samples[u32(work)] - previous.work_samples[u32(work)];
+    };
+    const auto sample_ms = [&](Work work) {
+        const u64 count = samples(work);
+        return count ? (timing.work_ms[u32(work)] - previous.work_ms[u32(work)]) / count : -1.0;
+    };
+    std::printf("PERF_DEPTH32 frames=%u copies=%llu linear_reused=%llu visible_tiled=%llu "
+                "gpu_ms_per_sample full=%.3f/%llu reuse=%.3f/%llu visible=%.3f/%llu\n",
                 frames, static_cast<unsigned long long>(depth_copies - previous_depth_copies),
                 static_cast<unsigned long long>(depth_reuses - previous_depth_reuses),
-                full_samples ? (timing.depth_copy_ms[0] - previous.depth_copy_ms[0]) / full_samples : -1.0,
-                static_cast<unsigned long long>(full_samples),
-                reuse_samples ? (timing.depth_copy_ms[1] - previous.depth_copy_ms[1]) / reuse_samples : -1.0,
-                static_cast<unsigned long long>(reuse_samples));
+                static_cast<unsigned long long>(depth_visible - previous_depth_visible),
+                sample_ms(Work::DepthCopy), static_cast<unsigned long long>(samples(Work::DepthCopy)),
+                sample_ms(Work::ReusedDepthCopy),
+                static_cast<unsigned long long>(samples(Work::ReusedDepthCopy)),
+                sample_ms(Work::VisibleDepthCopy),
+                static_cast<unsigned long long>(samples(Work::VisibleDepthCopy)));
+    std::printf("PERF_GPU_PASS frames=%u sampling=1/97 gpu_ms_per_sample "
+                "no_color=%.3f/%llu color=%.3f/%llu multi_color=%.3f/%llu\n", frames,
+                sample_ms(Work::NoColorPass),
+                static_cast<unsigned long long>(samples(Work::NoColorPass)),
+                sample_ms(Work::ColorPass), static_cast<unsigned long long>(samples(Work::ColorPass)),
+                sample_ms(Work::MultiColorPass),
+                static_cast<unsigned long long>(samples(Work::MultiColorPass)));
 #if defined(ARCH_ARM64)
     const auto srt = Shader::ReadSrtWalkerStats();
     const u64 checks = srt.checks - previous_srt.checks;
