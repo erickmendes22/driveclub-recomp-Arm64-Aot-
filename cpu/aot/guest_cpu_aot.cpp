@@ -86,9 +86,12 @@ struct Thread {
     Event trace[TraceSize];
     unsigned trace_n = 0;
     // Statistics (only with BB_AOT_STATS).
-    uint64_t unit_dispatch = 0, host_calls = 0;
-    uint64_t host_ticks = 0;        // time in host functions called from units (Ticks(): CNTVCT)
-    uint64_t prev_host = 0, prev_units = 0;  // the previous report's values
+    std::atomic<uint64_t> unit_dispatch{}, host_calls{}, host_ticks{};
+    std::atomic<uint64_t> vector_hooks{}, other_hooks{};
+    uint64_t prev_host = 0, prev_units = 0;  // accessed only by the reporter
+    struct DispatchEntry { uint32_t key{}, index{}; };
+    static constexpr size_t DispatchCacheSize = 128;
+    DispatchEntry dispatch_cache[DispatchCacheSize]{};
     unsigned host_depth = 0;
     unsigned unwound_depth = 0;     // bbr_unwound runs nested on this thread
     pid_t tid = 0;
@@ -181,11 +184,23 @@ void RegisterThread(Thread* t) {
     do { t->next_registered = head; } while (!E.threads.compare_exchange_weak(head, t));
 }
 
+// Each counter has one writer. The reporter only loads it.
+void AddThreadStat(std::atomic<uint64_t>& counter, uint64_t value = 1) {
+    counter.store(counter.load(std::memory_order_relaxed) + value, std::memory_order_relaxed);
+}
+
 // BB_AOT_STATS=1: every BB_AOT_STATS_SEC seconds (default 20) and at exit, the engine's counters and, per thread over the window since the last
 // report, the share of time spent in host functions called by units (the rest is units, or waiting inside host functions, counted as host).
 void Report(const char* why) {
-    uint64_t unit = 0, host = 0;
-    for (Thread* t = E.threads.load(); t; t = t->next_registered) { unit += t->unit_dispatch; host += t->host_calls; }
+    static std::mutex report_mutex;
+    const std::lock_guard lock{report_mutex};
+    uint64_t unit = 0, host = 0, vector = 0, hooks = 0;
+    for (Thread* t = E.threads.load(); t; t = t->next_registered) {
+        unit += t->unit_dispatch.load(std::memory_order_relaxed);
+        host += t->host_calls.load(std::memory_order_relaxed);
+        vector += t->vector_hooks.load(std::memory_order_relaxed);
+        hooks += t->other_hooks.load(std::memory_order_relaxed);
+    }
     std::fprintf(stderr, "AOT stats (%s): %llu units, %llu dirty (%llu without an entry check: direct calls still run them)\n"
                  "  via the dispatcher (indirect calls, tail jumps; direct unit-to-unit calls are not counted): %llu unit entries, %llu host function calls\n"
                  "  %llu PLT thunks followed, %llu unaligned atomics emulated, %llu unwound returns resumed on units\n", why,
@@ -193,14 +208,22 @@ void Report(const char* why) {
                  (unsigned long long)unit, (unsigned long long)host, (unsigned long long)plt_hops.load(),
                  (unsigned long long)unaligned_atomics.load(), (unsigned long long)unwound_runs.load());
     static uint64_t last = 0;
+    static uint64_t last_unit = 0, last_host = 0, last_vector = 0, last_hooks = 0;
     const uint64_t now = Ticks();
     const double window = last ? double(now - last) : 0;
     last = now;
     if (window > 0) {
+        std::fprintf(stderr, "PERF_AOT interval=%.2f s indirect=%llu host_calls=%llu vector_hooks=%llu other_hooks=%llu\n",
+                     window / TicksPerSecond(), (unsigned long long)(unit - last_unit),
+                     (unsigned long long)(host - last_host), (unsigned long long)(vector - last_vector),
+                     (unsigned long long)(hooks - last_hooks));
         std::fprintf(stderr, "  per thread over %.1f s (host = host functions called by units):\n", window / TicksPerSecond());
         for (Thread* t = E.threads.load(); t; t = t->next_registered) {
-            const uint64_t dhost = t->host_ticks - t->prev_host, dunits = t->unit_dispatch - t->prev_units;
-            t->prev_host = t->host_ticks; t->prev_units = t->unit_dispatch;
+            const uint64_t host_ticks = t->host_ticks.load(std::memory_order_relaxed);
+            const uint64_t dispatch = t->unit_dispatch.load(std::memory_order_relaxed);
+            const uint64_t dhost = host_ticks - t->prev_host, dunits = dispatch - t->prev_units;
+            t->prev_host = host_ticks;
+            t->prev_units = dispatch;
             if (!dhost && !dunits) continue;
             char name[32] = "?", path[64];
             std::snprintf(path, sizeof(path), "/proc/self/task/%d/comm", int(t->tid));
@@ -211,6 +234,10 @@ void Report(const char* why) {
             std::fprintf(stderr, "    %-15s host %5.1f%%, %llu unit entries\n", name, 100.0 * double(dhost) / window, (unsigned long long)dunits);
         }
     }
+    last_unit = unit;
+    last_host = host;
+    last_vector = vector;
+    last_hooks = hooks;
     std::fflush(stderr);
 }
 
@@ -225,12 +252,26 @@ void StatsThread() {
 }
 
 // ---------------------------------------------------------------------------------------------- table ----
-inline UnitFn Lookup(uint64_t offset) {
+inline UnitFn Lookup(uint64_t offset, Thread* thread = nullptr) {
     const uint32_t key = uint32_t(offset) + 1;
-    uint32_t h = (key * 0x9E3779B1u) >> E.shift;
+    const uint32_t hash = key * 0x9E3779B1u;
+    Thread::DispatchEntry* cached = nullptr;
+    // The entry checks in current unit libraries keep key-to-index immutable. Older
+    // libraries remove dirty entries from the table and must look them up every time.
+    if (thread && E.dirty_flags) {
+        cached = &thread->dispatch_cache[hash >> 25];
+        if (cached->key == key) {
+            return __atomic_load_n(&E.fns[cached->index], __ATOMIC_ACQUIRE);
+        }
+    }
+    uint32_t h = hash >> E.shift;
     for (;;) {
         const uint32_t k = E.table[h].key.load(std::memory_order_relaxed);
-        if (k == key) return E.fns[E.table[h].index];
+        if (k == key) {
+            const uint32_t index = E.table[h].index;
+            if (cached) *cached = {key, index};
+            return __atomic_load_n(&E.fns[index], __ATOMIC_ACQUIRE);
+        }
         if (k == 0) return nullptr;
         h = (h + 1) & E.mask;
     }
@@ -397,7 +438,7 @@ inline void HostCall(GuestState* s, void* fn, Thread* t) {
         RestoreLibunwindContext(*s);
         return;
     }
-    if (E.stats) ++t->host_calls;
+    if (E.stats) AddThreadStat(t->host_calls);
     const uint64_t sp = s->gregs[RSP];
     const uint64_t ret = *reinterpret_cast<const uint64_t*>(sp);
     Trace(t, EvHost, reinterpret_cast<uint64_t>(fn), sp, ret);
@@ -407,7 +448,7 @@ inline void HostCall(GuestState* s, void* fn, Thread* t) {
     ++t->host_depth;
     CallHostFn(s, fn);
     --t->host_depth;
-    if (h0) t->host_ticks += Ticks() - h0;
+    if (h0) AddThreadStat(t->host_ticks, Ticks() - h0);
     NoteGuestRsp(saved);
     s->gregs[RSP] = sp + 8;
     s->rip = ret;
@@ -448,7 +489,7 @@ bool GranularEntry(GuestState* s, uint64_t target, Thread* t) {
         s->_pad1 = 1;
         fn(s);
         if (s->_pad1 == 0) {                      // the unit took it and ran the code from there
-            if (E.stats) { ++t->unit_dispatch; G.entries.fetch_add(1, std::memory_order_relaxed); }
+            if (E.stats) { AddThreadStat(t->unit_dispatch); G.entries.fetch_add(1, std::memory_order_relaxed); }
             return true;
         }
     }
@@ -613,7 +654,8 @@ bool IsUnitEntry(uint64_t offset) {
         const uint64_t offset = target - E.base;
         if (offset < E.size) {
             if (hops) {
-                if (UnitFn unit = Lookup(offset)) {
+                if (UnitFn unit = Lookup(offset, t)) {
+                    if (E.stats) AddThreadStat(t->unit_dispatch);
                     s->rip = target;
                     unit(s);
                     return;
@@ -810,7 +852,8 @@ void Load(const char* path) {
         }
     }
     if (G.resume) std::printf("Driveclub AOT: guest CALL return sites enabled\n");
-    E.stats = std::getenv("BB_AOT_STATS") != nullptr;
+    const char* stats = std::getenv("BB_AOT_STATS");
+    E.stats = stats && stats[0] != '0';
     E.trace = std::getenv("BB_AOT_TRACE") != nullptr;
     if (!BuildTable()) { std::fprintf(stderr, "AOT: cannot build the dispatch table\n"); return; }
     if (E.dirty_flags)  // units the tool could not lower completely start dirty
@@ -835,8 +878,8 @@ void OpenImage(uintptr_t base, size_t size) {
 BBR_EXPORT void bbr_dispatch(GuestState* s, uint64_t target) {
     const uint64_t offset = target - E.base;
     if (__builtin_expect(offset < E.size, 1)) {
-        if (UnitFn fn = Lookup(offset)) {
-            if (E.stats) ++Current()->unit_dispatch;
+        if (UnitFn fn = Lookup(offset, self)) {
+            if (E.stats) AddThreadStat(Current()->unit_dispatch);
             fn(s);
             return;
         }
@@ -852,7 +895,7 @@ BBR_EXPORT void bbr_unwound(GuestState* s) {
     if (offset >= E.size) return;
     Thread* t = Current();
     if (t->unwound_depth >= 16) return;
-    const UnitFn fn = Lookup(offset);
+    const UnitFn fn = Lookup(offset, t);
     if (!fn) {
         // (a granular function's instruction boundary: run from here, nested like the unit case)
         ++t->unwound_depth;
@@ -862,6 +905,7 @@ BBR_EXPORT void bbr_unwound(GuestState* s) {
         return;
     }
     unwound_runs.fetch_add(1, std::memory_order_relaxed);
+    if (E.stats) AddThreadStat(t->unit_dispatch);
     ++t->unwound_depth;
     fn(s);
     --t->unwound_depth;
@@ -870,8 +914,8 @@ BBR_EXPORT void bbr_dispatch_tail(GuestState* s) {
     const uint64_t target = s->rip;
     const uint64_t offset = target - E.base;
     if (__builtin_expect(offset < E.size, 1)) {
-        if (UnitFn fn = Lookup(offset)) {
-            if (E.stats) ++Current()->unit_dispatch;
+        if (UnitFn fn = Lookup(offset, self)) {
+            if (E.stats) AddThreadStat(Current()->unit_dispatch);
             fn(s);
             return;
         }
@@ -1075,8 +1119,11 @@ uint64_t guest_cpu_call_xmm(uintptr_t fn, unsigned count, const uint64_t* args,
         const uint64_t rip = s.rip;
         const uint64_t offset = rip - E.base;
         Trace(t, EvUnwind, rip, s.gregs[RSP]);
-        UnitFn unit = offset < E.size ? Lookup(offset) : nullptr;
-        if (unit) unit(&s);
+        UnitFn unit = offset < E.size ? Lookup(offset, t) : nullptr;
+        if (unit) {
+            if (E.stats) AddThreadStat(t->unit_dispatch);
+            unit(&s);
+        }
         else if (void* host = StubFunction(rip)) HostCall(&s, host, t);
         else if (GranularEntry(&s, rip, t)) {}
         else NoteMiss(&s, rip, t, MissKind::Unwind);
@@ -1205,6 +1252,12 @@ int guest_cpu_hook_slot(uintptr_t address, size_t size, GuestHookEx hook, void* 
     (void)size;
     if (!hook) return 0;
     if (InstallSlot(address, nullptr, hook, context)) return 1;
+    RefuseHook(address);
+    return 0;
+}
+int guest_cpu_hook_slot_vector(uintptr_t address, GuestVectorHook hook, void* context) {
+    if (!hook) return 0;
+    if (InstallSlot(address, nullptr, nullptr, context, hook)) return 1;
     RefuseHook(address);
     return 0;
 }

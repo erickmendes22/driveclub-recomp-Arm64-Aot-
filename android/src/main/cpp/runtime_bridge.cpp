@@ -400,7 +400,8 @@ extern "C" JNIEXPORT jint JNICALL Java_org_driveclub_port_GameActivity_runNative
     const std::string misses = log + ".aot-misses";
     if (aot.empty() || env->ExceptionCheck()) return EINVAL;
     if (setenv("BB_AOT", aot.c_str(), 1) != 0 ||
-        setenv("BB_AOT_MISS_LOG", misses.c_str(), 1) != 0) {
+        setenv("BB_AOT_MISS_LOG", misses.c_str(), 1) != 0 ||
+        setenv("BB_AOT_STATS", "1", 0) != 0 || setenv("BB_AOT_STATS_SEC", "5", 0) != 0) {
         return errno;
     }
     std::printf("Driveclub Android runtime: Bionic + ARM64 AOT local; TSO off; pid=%d page-size=%ld\n",

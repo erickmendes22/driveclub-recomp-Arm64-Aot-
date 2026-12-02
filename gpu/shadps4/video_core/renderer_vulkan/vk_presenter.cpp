@@ -60,6 +60,7 @@
 #include <vector>
 #include <vk_mem_alloc.h>
 #ifdef __ANDROID__
+#include <android/thermal.h>
 #include <dirent.h>
 #include <ranges>
 #include <unordered_map>
@@ -94,6 +95,49 @@ struct ThreadCpu {
     unsigned long long runnable_ns{};
 };
 using ThreadSnapshot = std::unordered_map<std::string, ThreadCpu>;
+
+void AppendDeviceSample(fmt::memory_buffer& log) {
+    static constexpr char cpu_root[] = "/sys/devices/system/cpu/cpufreq";
+    static const auto policies = [] {
+        std::vector<std::string> result;
+        if (DIR* directory = opendir(cpu_root)) {
+            while (const auto* entry = readdir(directory)) {
+                if (std::string_view name{entry->d_name}; name.starts_with("policy")) {
+                    result.emplace_back(name);
+                }
+            }
+            closedir(directory);
+        }
+        std::ranges::sort(result);
+        return result;
+    }();
+    auto out = std::back_inserter(log);
+    fmt::format_to(out, "\nPERF_DEVICE cpu_current_khz");
+    bool cpu_available = false;
+    for (const auto& name : policies) {
+        u64 khz{};
+        if (std::ifstream(std::string{cpu_root} + "/" + name + "/scaling_cur_freq") >> khz) {
+            fmt::format_to(out, " {}={}", name, khz);
+            cpu_available = true;
+        }
+    }
+    if (!cpu_available) {
+        fmt::format_to(out, "=unavailable");
+    }
+    u64 gpu_hz{};
+    if (!(std::ifstream("/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq") >> gpu_hz)) {
+        std::ifstream("/sys/class/kgsl/kgsl-3d0/gpuclk") >> gpu_hz;
+    }
+    if (gpu_hz) {
+        fmt::format_to(out, " gpu_current_hz={}", gpu_hz);
+    } else {
+        fmt::format_to(out, " gpu_current_hz=unavailable");
+    }
+    static const std::unique_ptr<AThermalManager, decltype(&AThermal_releaseManager)> thermal{
+        AThermal_acquireManager(), &AThermal_releaseManager};
+    fmt::format_to(out, " thermal_status={}",
+                   thermal ? int(AThermal_getCurrentThermalStatus(thermal.get())) : -1);
+}
 
 ThreadSnapshot ReadThreadCpu() {
     ThreadSnapshot result;
@@ -213,6 +257,7 @@ public:
             fmt::format_to(out, " {}={:.2f}+{:.2f}", task.name,
                            PerFrame(task.running_ns, frames), PerFrame(task.runnable_ns, frames));
         }
+        AppendDeviceSample(log);
         fmt::format_to(out, "\n");
         std::fwrite(log.data(), 1, log.size(), stdout);
     }
@@ -320,7 +365,7 @@ void ReportDrawBudget(const Scheduler::QueueTimingStats& timing, u64 submit_tick
     std::printf("PERF_DRAW frames=%u interval=%.2f s source=%ux%u composed=%ux%u "
                 "pm4_cpu_ms/frame=%.2f pm4_submit_idle_ms/frame=%.2f "
                 "prepare_ms/frame=%.2f frame_lease_ms/frame=%.2f frames_ahead_ms/frame=%.2f "
-                "draw_timeline_wait_ms/frame=%.2f gpu_draw_span_ms/frame=%.2f "
+                "draw_timeline_wait_ms/frame=%.2f draw_submit_lock_ms/frame=%.2f gpu_draw_span_ms/frame=%.2f "
                 "gpu_queries=%llu gpu_pending=%u gpu_skipped=%llu query_read_ms/frame=%.3f "
                 "batch_limit=%u draw_submits/frame=%.2f forced_batches/frame=%.2f "
                 "batch_pass_splits/frame=%.2f guest_draw_calls/frame=%.2f\n",
@@ -328,7 +373,9 @@ void ReportDrawBudget(const Scheduler::QueueTimingStats& timing, u64 submit_tick
                 thread_delta >= 0 ? thread_delta / frames : -1.0,
                 double(idle_ns - previous_idle_ns) / 1e6 / frames, prepare_total / frames,
                 lease_total / frames, ahead_total / frames,
-                (timing.waiting_ms - previous.waiting_ms) / frames, gpu_ms >= 0 ? gpu_ms / frames : -1.0,
+                (timing.waiting_ms - previous.waiting_ms) / frames,
+                (timing.submit_lock_ms - previous.submit_lock_ms) / frames,
+                gpu_ms >= 0 ? gpu_ms / frames : -1.0,
                 static_cast<unsigned long long>(timing.completed - previous.completed), timing.pending,
                 static_cast<unsigned long long>(timing.skipped - previous.skipped),
                 (timing.query_cpu_ms - previous.query_cpu_ms) / frames, batch_limit,
@@ -1724,6 +1771,9 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
             std::chrono::duration<double, std::milli>(last_real_shown - presented_generated).count();
         present_parts.acquire_ms += last_present_cpu.acquire_ms;
         present_parts.submit_ms += last_present_cpu.submit_ms;
+        present_parts.ready_wait_ms += last_present_cpu.ready_wait_ms;
+        present_parts.ready_waits += last_present_cpu.ready_waits;
+        present_parts.ready_timeouts += last_present_cpu.ready_timeouts;
         present_parts.queue_lock_ms += last_present_cpu.queue_lock_ms;
         present_parts.queue_present_ms += last_present_cpu.queue_present_ms;
 #endif
@@ -1775,12 +1825,14 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
                         gpu_source_wait_frames, status_games,
                         static_cast<unsigned long long>(hits - last_texture_hits),
                         static_cast<unsigned long long>(misses - last_texture_misses));
-            std::printf("; present_cpu_ms/frame acquire=%.2f submit=%.2f queue_lock=%.2f "
-                        "queue_present=%.2f",
+            std::printf("; present_cpu_ms/frame acquire=%.2f submit=%.2f ready_wait=%.2f "
+                        "queue_lock=%.2f queue_present=%.2f ready_wait_frames=%u ready_timeouts=%u",
                         present_parts.acquire_ms / status_games,
                         present_parts.submit_ms / status_games,
+                        present_parts.ready_wait_ms / status_games,
                         present_parts.queue_lock_ms / status_games,
-                        present_parts.queue_present_ms / status_games);
+                        present_parts.queue_present_ms / status_games,
+                        present_parts.ready_waits, present_parts.ready_timeouts);
             const auto wsi = swapchain.GetWsiStats();
             std::printf("; wsi=%s suboptimal_acquire=%llu suboptimal_present=%llu "
                         "swapchain_recreates=%llu swapchain_recreate=%.2f ms/frame",
@@ -1985,6 +2037,9 @@ void Presenter::UpdateFrameGenLimit(bool wanted, double work_ms) {
 bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool notify_launcher) {
 #ifdef __ANDROID__
     using Clock = std::chrono::steady_clock;
+    if (notify_launcher) {
+        last_present_cpu = {};
+    }
     const auto acquire_start = notify_launcher ? Clock::now() : Clock::time_point{};
     const auto elapsed_ms = [](Clock::time_point start, Clock::time_point end) {
         return std::chrono::duration<double, std::milli>(end - start).count();
@@ -2213,6 +2268,29 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool noti
     if (notify_launcher) {
         last_present_cpu.submit_ms = elapsed_ms(submit_start, Clock::now());
     }
+    static const auto ready_wait_enabled = [] {
+        const char* setting = std::getenv("BB_ANDROID_PRESENT_READY_WAIT");
+        return !setting || setting[0] != '0';
+    }();
+    const bool watch_present = ready_wait_enabled && notify_launcher && !capture &&
+                               !frame_generator->Wanted() && swapchain.UsesMailbox() &&
+                               instance.GetModelName() == "Adreno (TM) 840";
+    const bool wait_ready = watch_present && mailbox_present_wait.UseTimelineWait();
+    if (wait_ready) {
+        const auto start = Clock::now();
+        const auto timeline = scheduler.GetWorkSemaphore()->Handle();
+        const vk::SemaphoreWaitInfo wait{
+            .semaphoreCount = 1,
+            .pSemaphores = &timeline,
+            .pValues = &submission_tick,
+        };
+        // Let graphics submissions proceed while waiting for the copy's timeline. Keep
+        // the binary WSI semaphore in the present call, including on timeout.
+        const auto result = instance.GetDevice().waitSemaphores(wait, 4'000'000);
+        last_present_cpu.ready_wait_ms = elapsed_ms(start, Clock::now());
+        last_present_cpu.ready_waits = 1;
+        last_present_cpu.ready_timeouts = result == vk::Result::eTimeout;
+    }
 #endif
 
     if (last) {
@@ -2233,6 +2311,9 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool noti
         if (notify_launcher) {
             last_present_cpu.queue_lock_ms = elapsed_ms(lock_start, present_start);
             last_present_cpu.queue_present_ms = elapsed_ms(present_start, Clock::now());
+        }
+        if (watch_present && !wait_ready) {
+            mailbox_present_wait.ObserveDriver(last_present_cpu.queue_present_ms);
         }
         if (capture) {
             capture->Finish(presentation.CountsGameFrame(true) ? "queued" : "not queued");

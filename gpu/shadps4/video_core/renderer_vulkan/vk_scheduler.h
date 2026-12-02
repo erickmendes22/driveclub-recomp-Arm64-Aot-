@@ -921,6 +921,7 @@ public:
     struct QueueTimingStats {
         double gpu_span_ms{};
         double waiting_ms{};
+        double submit_lock_ms{};
         double query_cpu_ms{};
         u64 completed{};
         u64 skipped{};

@@ -122,6 +122,11 @@ private:
 #endif
 
 public:
+#ifdef __ANDROID__
+    bool UsesMailbox() const {
+        return present_mode == vk::PresentModeKHR::eMailbox;
+    }
+#endif
     /// bbport: FIFO (V-Sync) waits for the display: frame generation caps the game for it.
     bool WaitsForDisplay() const {
         return present_mode == vk::PresentModeKHR::eFifo ||

@@ -102,11 +102,13 @@ public:
         }
         stats.gpu_span_ms = double(coverage.Ticks()) * period_ns / 1e6;
         stats.waiting_ms = double(waiting_ns.load(std::memory_order_relaxed)) / 1e6;
+        stats.submit_lock_ms = double(submit_lock_ns.load(std::memory_order_relaxed)) / 1e6;
         stats.query_cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
         return stats;
     }
 
     std::atomic<u64> waiting_ns{};
+    std::atomic<u64> submit_lock_ns{};
 
 private:
     static constexpr u32 Slots = 128;
@@ -621,7 +623,21 @@ void Scheduler::AllocateWorkerCommandBuffers() {
 }
 
 void Scheduler::SubmitExecution(SubmitInfo& info) {
+#ifdef __ANDROID__
+    std::unique_lock lk{submit_mutex, std::defer_lock};
+    if (!queue_timing) {
+        lk.lock();
+    } else if (!lk.try_lock()) {
+        const auto start = std::chrono::steady_clock::now();
+        lk.lock();
+        queue_timing->submit_lock_ns.fetch_add(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - start).count(),
+            std::memory_order_relaxed);
+    }
+#else
     std::scoped_lock lk{submit_mutex};
+#endif
     const u64 signal_value = work_semaphore.NextTick();
 
 #if TRACY_GPU_ENABLED

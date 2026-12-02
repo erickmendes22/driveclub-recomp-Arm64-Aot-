@@ -23,4 +23,31 @@ struct SwapchainPresentResult {
     }
 };
 
+// Only unmodified presents inform the policy. Recheck the driver periodically
+// after enabling the timeline wait, since the workload can change between scenes.
+class MailboxPresentWait {
+public:
+    bool UseTimelineWait() {
+        if (frames_until_probe == 0) {
+            return false;
+        }
+        --frames_until_probe;
+        return true;
+    }
+
+    void ObserveDriver(double milliseconds) {
+        if (milliseconds >= 2.0) {
+            if (slow_score < ScoreLimit) ++slow_score;
+        } else if (slow_score != 0) {
+            --slow_score;
+        }
+        frames_until_probe = slow_score == ScoreLimit ? 120 : 0;
+    }
+
+private:
+    static constexpr unsigned ScoreLimit = 8;
+    unsigned slow_score{};
+    unsigned frames_until_probe{};
+};
+
 } // namespace Vulkan

@@ -173,10 +173,14 @@ private:
     struct PresentCpuTimes {
         double acquire_ms{};
         double submit_ms{};
+        double ready_wait_ms{};
         double queue_lock_ms{};
         double queue_present_ms{};
+        unsigned ready_waits{};
+        unsigned ready_timeouts{};
     };
     PresentCpuTimes last_present_cpu;
+    MailboxPresentWait mailbox_present_wait;
 #endif
     float expected_ratio{1920.0 / 1080.0f};
     u32 expected_frame_width{1920};

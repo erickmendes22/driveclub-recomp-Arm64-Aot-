@@ -27,19 +27,18 @@ import org.json.JSONObject;
 /** Local, no-TSO ARM64 preparation. Compiled units and working shards remain app-private. */
 final class LocalAot {
     private static final String DIGEST = "[a-f0-9]{64}";
-    private static final String READY = "aot-ready";
+    private static final String READY = "aot-ready-v44";
     private static final String LIBRARY = "libdriveclubaot.so";
     private static final String COMPILER_VERSION = "3-tlou-string";
-    // Compiler input/flags and static hooks are unchanged from 0.42.
-    // Bump this revision for codegen-affecting changes, not launcher-only fixes.
-    private static final int AOT_CACHE_REVISION = 42;
+    // The ARM64 optimization level is part of the prepared library's identity.
+    private static final int AOT_CACHE_REVISION = 44;
     private static final String[] BUNDLE = {
         "helpers-aarch64.o", "libbbcpu-stub.so", "libm.so", "libclang_rt.builtins-aarch64-android.a"
     };
     // The GoW III local profile uses two workers to bound RAM and resumes finished shards.
     private static final List<String> FLAGS = Arrays.asList(
             "--target", "aarch64", "--host", "armv8.2", "--resume-entries",
-            "--no-callee-saved", "-O1", "--no-nice", "--progress", "--resume",
+            "--no-callee-saved", "-O2", "--no-nice", "--progress", "--resume",
             "--jobs", "2", "--shards", "64");
     private static final Pattern TRAPS = Pattern.compile("units with bbr_trap \\(unsupported ops\\):\\s*(\\d+)");
 

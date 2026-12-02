@@ -41,5 +41,18 @@ int main() {
     assert(SwapchainPresentResult::From(VK_SUBOPTIMAL_KHR, true, false).recreate);
     const auto invalidated = SwapchainPresentResult::From(VK_ERROR_OUT_OF_DATE_KHR, false, false);
     assert(!invalidated.CountsGameFrame(true) && invalidated.recreate);
+    Vulkan::MailboxPresentWait wait;
+    for (int frame = 0; frame < 240; ++frame) {
+        assert(!wait.UseTimelineWait());
+        wait.ObserveDriver(0.12);
+    }
+    for (int frame = 0; frame < 8; ++frame) {
+        assert(!wait.UseTimelineWait());
+        wait.ObserveDriver(12.01);
+    }
+    for (int frame = 0; frame < 120; ++frame) assert(wait.UseTimelineWait());
+    assert(!wait.UseTimelineWait());
+    wait.ObserveDriver(0.12);
+    assert(!wait.UseTimelineWait());
     std::puts("PASS: accepted/suboptimal game frames count; failed and repeated frames do not");
 }

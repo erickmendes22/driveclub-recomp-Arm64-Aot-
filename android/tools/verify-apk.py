@@ -283,7 +283,7 @@ def audit(apk: Path) -> dict:
             require(bundle == AOT_BUNDLE and "assets/aot/licenses/NOTICES.txt" in names
                     and "assets/aot/hooks-driveclub.txt" in names,
                     "Incomplete AOT linker bundle or licenses")
-            require({"bbr_dispatch", "bbr_dispatch_tail", "guest_cpu_hook_slot"}
+            require({"bbr_dispatch", "bbr_dispatch_tail", "guest_cpu_hook_slot", "guest_cpu_hook_slot_vector"}
                     <= results["libbbcpu.so"]["exports"], "Packaged CPU lacks the native AOT ABI")
         else:
             require(not any(name.startswith("assets/aot/") for name in names),

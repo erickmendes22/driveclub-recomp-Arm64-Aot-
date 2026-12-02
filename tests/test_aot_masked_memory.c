@@ -17,9 +17,9 @@ static unsigned char *image;
 static unsigned hook_count;
 static _Noreturn void fail(const char *message) { fprintf(stderr, "%s\n", message); abort(); }
 
-int guest_cpu_hook_slot(uintptr_t address, size_t size, GuestHookEx hook, void *context) {
+int guest_cpu_hook_slot_vector(uintptr_t address, GuestVectorHook hook, void *context) {
     const DriveclubMaskedGroup *group = context;
-    assert(size == 1 && hook);
+    assert(hook);
     assert(address == (uintptr_t)image + group->padding + 2);
     ++hook_count;
     return 1;
@@ -42,35 +42,50 @@ int main(void) {
     const uint32_t initial[] = {0x7fc01234, 0x80000000};
     memcpy(edge, initial, sizeof(initial));
 
-    GuestRegsEx regs = {0};
-    regs.rflags = 0x8d5;
-    regs.gpr[GUEST_R8] = (uintptr_t)edge - 12;
-    regs.gpr[GUEST_RSI] = 3;
-    regs.ymm[0][3] = 0x80;
-    regs.ymm[0][7] = 0x7f;
-    memset(regs.ymm[1], 0xff, 32);
+    uint64_t gpr[GUEST_GPRS] = {0};
+    uint64_t xmm[16][2] = {{0}}, upper[16][2] = {{0}};
+    uint8_t (*low_bytes)[16] = (uint8_t (*)[16])xmm;
+    uint8_t (*high_bytes)[16] = (uint8_t (*)[16])upper;
+    gpr[GUEST_R8] = (uintptr_t)edge - 12;
+    gpr[GUEST_RSI] = 3;
+    low_bytes[0][3] = 0x80;
+    low_bytes[0][7] = 0x7f;
+    memset(low_bytes[1], 0xff, 16);
+    memset(high_bytes[1], 0xff, 16);
     DriveclubMaskedSite load_r8 = driveclub_masked_sites[16];
-    assert(aot_masked_move(&load_r8, &regs) == GUEST_HOOK_CONTINUE);
-    assert(lane(regs.ymm[1], 0) == initial[0]);
-    for (unsigned i = 1; i < 8; ++i) assert(lane(regs.ymm[1], i) == 0);
-    assert(regs.gpr[GUEST_RSI] == 3 && regs.rflags == 0x8d5);
+    aot_masked_move(&load_r8, gpr, xmm, upper);
+    assert(lane(low_bytes[1], 0) == initial[0]);
+    for (unsigned i = 1; i < 4; ++i) assert(lane(low_bytes[1], i) == 0);
+    for (unsigned i = 0; i < 4; ++i) assert(lane(high_bytes[1], i) == 0);
+    assert(gpr[GUEST_RSI] == 3);
 
-    regs.gpr[GUEST_RSI] = (uintptr_t)edge - 4;
-    regs.gpr[GUEST_RAX] = 1;
-    memset(regs.ymm[1], 0, 32);
-    regs.ymm[1][7] = 0x80;
+    gpr[GUEST_RSI] = (uintptr_t)edge - 4;
+    gpr[GUEST_RAX] = 1;
+    memset(low_bytes[1], 0, 16);
+    low_bytes[1][7] = 0x80;
     const uint32_t value = 0xff800000;
-    memcpy(regs.ymm[0] + 4, &value, 4);
+    memcpy(low_bytes[0] + 4, &value, 4);
     DriveclubMaskedSite store = driveclub_masked_sites[1];
-    assert(aot_masked_move(&store, &regs) == GUEST_HOOK_CONTINUE);
+    aot_masked_move(&store, gpr, xmm, upper);
     assert(lane(edge, 0) == initial[0] && lane(edge, 1) == value);
 
-    memset(regs.ymm[1], 0, 32);
-    regs.gpr[GUEST_RDI] = (uintptr_t)(pages + page) - 4;
-    memset(regs.ymm[2], 0xff, 32);
+    memset(low_bytes[1], 0, 16);
+    gpr[GUEST_RDI] = (uintptr_t)(pages + page) - 4;
+    memset(low_bytes[2], 0xff, 16);
+    memset(high_bytes[2], 0xff, 16);
     DriveclubMaskedSite load = driveclub_masked_sites[0];
-    assert(aot_masked_move(&load, &regs) == GUEST_HOOK_CONTINUE);
-    for (unsigned i = 0; i < 8; ++i) assert(lane(regs.ymm[2], i) == 0);
+    aot_masked_move(&load, gpr, xmm, upper);
+    for (unsigned i = 0; i < 4; ++i) {
+        assert(lane(low_bytes[2], i) == 0);
+        assert(lane(high_bytes[2], i) == 0);
+    }
+    memset(low_bytes[0], 0, 16);
+    high_bytes[0][3] = 0x80;
+    gpr[GUEST_R8] = (uintptr_t)edge - 16;
+    gpr[GUEST_RSI] = 0;
+    aot_masked_move(&load_r8, gpr, xmm, upper);
+    assert(lane(high_bytes[1], 0) == initial[0]);
+    assert(lane(low_bytes[1], 0) == 0);
     assert(!munmap(pages, page * 2));
 
     runtime_image_size = 0xa90000;

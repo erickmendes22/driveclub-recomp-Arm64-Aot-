@@ -1,34 +1,47 @@
 /* Native VMASKMOVPS for the verified Driveclub encodings in
  * driveclub_aot_masked.h: YMM operands and a SIB address with no displacement. */
-static uint32_t aot_masked_move(void *context, GuestRegsEx *regs) {
-    const DriveclubMaskedSite *site = context;
+static void aot_masked_move(const DriveclubMaskedSite *site, const uint64_t gpr[GUEST_GPRS],
+                            uint64_t xmm[16][2], uint64_t upper[16][2]) {
     const unsigned inverted = site->code[1] ^ 0xffu;
     const unsigned sib = site->code[5];
     const unsigned base = (sib & 7u) | ((inverted & 0x20u) >> 2);
     const unsigned index = ((sib >> 3) & 7u) | ((inverted & 0x40u) >> 3);
     const unsigned vector = ((site->code[4] >> 3) & 7u) | ((inverted & 0x80u) >> 4);
     const unsigned mask = ((site->code[2] ^ 0xffu) >> 3) & 15u;
-    const uint64_t address = regs->gpr[base] + (regs->gpr[index] << (sib >> 6));
+    const uint64_t address = gpr[base] + (gpr[index] << (sib >> 6));
     const int store = site->code[3] == 0x2e;
-    unsigned char loaded[32] = {0};
-    for (unsigned lane = 0; lane < 32; lane += 4) {
-        if (!(regs->ymm[mask][lane + 3] & 0x80u)) continue;
-        void *memory = (void *)(uintptr_t)(address + lane);
-        if (store) memcpy(memory, regs->ymm[vector] + lane, 4);
-        else memcpy(loaded + lane, memory, 4);
+    // Load into temporaries first, including when the mask and destination alias.
+    uint32_t loaded[2][4] = {{0}};
+    for (unsigned half = 0; half < 2; ++half) {
+        uint64_t (*bank)[2] = half == 0 ? xmm : upper;
+        const uint8_t *mask_bytes = (const uint8_t *)bank[mask];
+        const uint8_t *values = (const uint8_t *)bank[vector];
+        for (unsigned lane = 0; lane < 4; ++lane) {
+            const unsigned byte = lane * 4;
+            if (!(mask_bytes[byte + 3] & 0x80u)) continue;
+            void *memory = (void *)(uintptr_t)(address + half * 16 + byte);
+            if (store) memcpy(memory, values + byte, 4);
+            else memcpy(&loaded[half][lane], memory, 4);
+        }
     }
-    if (!store) memcpy(regs->ymm[vector], loaded, sizeof(loaded));
-    return GUEST_HOOK_CONTINUE;
+    if (!store) {
+        memcpy(xmm[vector], loaded[0], 16);
+        memcpy(upper[vector], loaded[1], 16);
+    }
 }
 
-static uint32_t aot_masked_call(void *context, GuestRegsEx *regs) {
+static void aot_masked_call(void *context, uint64_t rip, const uint64_t gpr[GUEST_GPRS],
+                            uint64_t xmm[16][2], uint64_t upper[16][2]) {
     const DriveclubMaskedGroup *group = context;
-    const uint64_t owner = regs->rip - (group->padding + 2u);
+    const uint64_t owner = rip - (group->padding + 2u);
     uint64_t return_address;
-    memcpy(&return_address, (const void *)(uintptr_t)regs->gpr[GUEST_RSP], sizeof(return_address));
+    memcpy(&return_address, (const void *)(uintptr_t)gpr[GUEST_RSP], sizeof(return_address));
     for (unsigned i = 0; i < group->count; ++i) {
         const DriveclubMaskedSite *site = &driveclub_masked_sites[group->first + i];
-        if (return_address == owner + site->offset + 5u) return aot_masked_move((void *)site, regs);
+        if (return_address == owner + site->offset + 5u) {
+            aot_masked_move(site, gpr, xmm, upper);
+            return;
+        }
     }
     fprintf(stderr, "AOT: unexpected VMASKMOVPS return site +%#" PRIx64 "\n", return_address - (uintptr_t)image);
     fail("incorrect masked-memory call target");
@@ -58,7 +71,7 @@ static void aot_install_masked_moves(void) {
                 fail("incorrect masked-memory patch");
         }
         if (padding[0] != 0xeb || padding[1] != group->length - 2u || padding[2] != 0xc3 ||
-            !guest_cpu_hook_slot((uintptr_t)(padding + 2), 1, aot_masked_call, (void *)group)) {
+            !guest_cpu_hook_slot_vector((uintptr_t)(padding + 2), aot_masked_call, (void *)group)) {
             fprintf(stderr, "AOT: missing VMASKMOVPS hook at +%#" PRIx64 "\n", base + group->padding + 2u);
             fail("compiled image is missing a required masked-memory hook");
         }

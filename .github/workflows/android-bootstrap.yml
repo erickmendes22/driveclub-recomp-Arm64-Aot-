@@ -474,7 +474,8 @@ jobs:
           entries=$(paste -sd, "$fixture/required.txt")
           python3 android/tools/run-bionic-test.py --runtime out/android-bionic aot-test/libbbrecomp.so \
             --boot "$fixture/boot5.bin" --elf "$fixture/eboot.elf" --prx-dir "$fixture" \
-            --target aarch64 --host armv8.2 --resume-entries --no-callee-saved -O1 --no-nice --jobs 2 --shards 2 \
+            --target aarch64 --host armv8.2 --resume-entries --no-callee-saved -O2 --no-nice --jobs 2 --shards 2 \
+            --variants "$fixture/hooks.txt" \
             --bundle-dir "$PWD/aot-test/bundle" --so "$fixture/libfixture.so" \
             --extra-entries "$fixture/required.txt" --check-entries "$entries" --dump-units "$fixture/unit-map.txt" \
             --stats "$fixture/compile.txt" 2>&1 | tee aot-test/compiler-patch-validation.txt

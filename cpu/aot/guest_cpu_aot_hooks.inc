@@ -25,6 +25,7 @@ using SlotFn = uint64_t (*)(GuestState*, uint64_t);
 struct HookRec {
     GuestHook regs = nullptr;
     GuestHookEx ex = nullptr;
+    GuestVectorHook vector = nullptr;
     void* context = nullptr;
     uintptr_t address = 0;
 };
@@ -51,7 +52,7 @@ struct VarState {
     const uint64_t* resume = nullptr;
     void** slots = nullptr;
     std::vector<std::atomic<HookRec*>> recs;
-    std::atomic<uint64_t> slot_hits {0}, hooks_set {0}, hooks_refused {0};
+    std::atomic<uint64_t> hooks_set {0}, hooks_refused {0};
 } V;
 
 uint64_t HashBytes(const unsigned char* p, uint64_t n) {   // the tool's hash: FNV-1a 64, 0x65 hashed as 0x64 (bb-prepare turns fs: into gs:)
@@ -269,8 +270,15 @@ uint64_t RunSlot(GuestState* s, uint64_t k) {
                          r->regs ? "regs" : "ex", name, (unsigned long long)s->gregs[RSP]);
         }
     }
-    if (E.stats) V.slot_hits.fetch_add(1, std::memory_order_relaxed);
+    if (E.stats && self) {
+        auto& hits = r->vector ? self->vector_hooks : self->other_hooks;
+        AddThreadStat(hits);
+    }
     const uint64_t site = E.base + V.sites[k].vaddr;
+    if (r->vector) {
+        r->vector(r->context, site, s->gregs, s->xmm.sse.data, s->avx_high);
+        return GUEST_HOOK_CONTINUE;
+    }
     uint64_t sp;
     if (r->regs) {
         GuestRegs regs;
@@ -337,14 +345,14 @@ bool SiteRunsNatively(int64_t k) {
     return V.state[f] != 2;
 }
 
-int InstallSlot(uintptr_t address, GuestHook regs, GuestHookEx ex, void* context) {
+int InstallSlot(uintptr_t address, GuestHook regs, GuestHookEx ex, void* context,
+                GuestVectorHook vector = nullptr) {
     if (!E.on || !V.nsites) return 0;
     const int64_t k = SiteIndex(address);
     if (k < 0) return 0;
     std::lock_guard<std::mutex> guard(E.lock);
     if (!SiteRunsNatively(k)) { V.hooks_refused.fetch_add(1); return 0; }
-    auto* r = new HookRec;
-    r->regs = regs; r->ex = ex; r->context = context; r->address = address;
+    auto* r = new HookRec{regs, ex, vector, context, address};
     V.recs[k].store(r, std::memory_order_release);   // (a replaced record is not freed: a unit may be running it)
     __atomic_store_n(&V.slots[k], reinterpret_cast<void*>(static_cast<SlotFn>(&RunSlot)), __ATOMIC_RELEASE);
     V.hooks_set.fetch_add(1);

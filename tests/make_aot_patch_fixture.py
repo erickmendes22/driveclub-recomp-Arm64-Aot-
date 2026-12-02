@@ -18,6 +18,8 @@ entry:
 nop
 .endr
 add $2, %eax
+movd %xmm0, %ecx
+add %ecx, %eax
 .rept 5
 nop
 .endr
@@ -46,7 +48,7 @@ end = rx[0]+rx[1]
 first = (end+15)&~15
 second = first+32
 assert first > end and second+1 <= (end+4095)&~4095
-assert flat[entry:entry+14] == bytes.fromhex("909090909083c0029090909090c3")
+assert flat[entry:entry+20] == bytes.fromhex("909090909083c002660f7ec101c89090909090c3")
 module_base = (size+65535)&~65535
 image = bytearray(module_base+size)
 image[:size] = flat
@@ -62,7 +64,7 @@ boot += b"".join(words(*s) for s in segments)+image
 (p/"boot6.bin").write_bytes(boot)
 def jump(source,target):
     return b"\xe9"+struct.pack("<i",target-source-5)
-records=[(entry,jump(entry,first)),(entry+8,jump(entry+8,second)),
+records=[(entry,jump(entry,first)),(entry+14,jump(entry+14,second)),
          (first,b"\xb8"+struct.pack("<I",40)+jump(first+5,entry+5)),(second,b"\xc3")]
 (p/"patches.bin").write_bytes(b"BBPATCH2"+words(0x400000,len(records))+
                             b"".join(words(a,len(b))+b for a,b in records))
@@ -72,4 +74,5 @@ for a,b in records:
     image[a:a+len(b)] = b
 (p/"runtime-image.bin").write_bytes(image)
 (p/"entry.txt").write_text(hex(entry))
+(p/"hooks.txt").write_text(f"hook {entry+5:#x} 3 regs\n")
 print(f"fixture: entry {entry:#x}, padding {first:#x}, {second:#x}, expected 42")
