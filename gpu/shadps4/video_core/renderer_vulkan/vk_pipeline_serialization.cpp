@@ -43,7 +43,7 @@ static u32 ShaderBinaryVersion() {
 }
 // Each translator generation and switch combination keeps its own cache.
 u32 ShaderCacheVersion() { return ShaderBinaryVersion(); }
-static constexpr u32 ShaderMetaVersion = 12u; // BufferResource gains records shift post-op
+static constexpr u32 ShaderMetaVersion = 13u; // preserve fragment shading safety after preload
 static constexpr u32 PipelineKeyVersion = 9u;
 
 } // namespace Serialization
@@ -466,6 +466,7 @@ void Info::Serialize(Serialization::Archive& ar) const {
 
     info.Write(this, sizeof(InfoPersistent));
     info.Write(flattened_ud_buf);
+    info.Write(FragmentFlags());
     srt_info.Serialize(ar);
 }
 
@@ -474,6 +475,10 @@ bool Info::Deserialize(Serialization::Archive& ar) {
 
     info.Read(this, sizeof(Shader::InfoPersistent));
     info.Read(flattened_ud_buf);
+    info.Read(cached_fragment_flags);
+    if (cached_fragment_flags > (NoFragmentSideEffects | CoarseFragmentShading)) {
+        cached_fragment_flags = 0;
+    }
 
     return srt_info.Deserialize(ar);
 }

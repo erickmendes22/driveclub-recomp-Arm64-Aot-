@@ -232,18 +232,17 @@ GraphicsPipeline::GraphicsPipeline(
     const bool clip_distance_emulation = runtime_infos[stage].hw.fs.clip_distance_emulation;
     bool omit_depth_fragment = false;
 #ifdef __ANDROID__
+    const u8 fragment_flags = fragment ? fragment->FragmentFlags() : 0;
+    allows_coarse_shading =
+        !clip_distance_emulation && bool(fragment_flags & Shader::Info::CoarseFragmentShading);
     // A depth-only raster pass can use fixed-function depth when the guest
     // fragment shader has no observable output and performs no side effects.
     omit_depth_fragment =
-        !preloading && fragment && key.num_color_attachments == 0 && key.mrt_mask == 0 &&
+        (fragment_flags & Shader::Info::NoFragmentSideEffects) &&
+        key.num_color_attachments == 0 && key.mrt_mask == 0 &&
         key.z_format != AmdGpu::DepthBuffer::ZFormat::Invalid && key.num_samples == 1 &&
         key.depth_samples == 1 && !sdata.multisampling.alphaToCoverageEnable &&
-        !sdata.multisampling.sampleShadingEnable && !clip_distance_emulation &&
-        !fragment->has_discard && !fragment->has_storage_images && !fragment->uses_dma &&
-        !fragment->stores.GetAny(Shader::IR::Attribute::Depth) &&
-        !fragment->stores.GetAny(Shader::IR::Attribute::StencilRef) &&
-        !fragment->stores.GetAny(Shader::IR::Attribute::SampleMask) &&
-        std::ranges::none_of(fragment->buffers, [](const auto& buffer) { return buffer.is_written; });
+        !sdata.multisampling.sampleShadingEnable && !clip_distance_emulation;
     if (omit_depth_fragment) {
         GraphicsForensics::Note(GraphicsForensics::Event::DepthFragmentStageOmitted);
     }

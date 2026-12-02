@@ -104,6 +104,8 @@ public:
         return key;
     }
 
+    bool AllowsCoarseShading() const { return allows_coarse_shading; }
+
     /// Gets the attributes and bindings for vertex inputs.
     template <typename Attribute, typename Binding>
     void GetVertexInputs(VertexInputs<Attribute>& attributes, VertexInputs<Binding>& bindings,
@@ -117,6 +119,7 @@ private:
 
 private:
     GraphicsPipelineKey key;
+    bool allows_coarse_shading{};
     std::optional<const Shader::Gcn::FetchShaderData> fetch_shader{};
 };
 

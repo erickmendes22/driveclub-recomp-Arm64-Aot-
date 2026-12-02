@@ -3152,25 +3152,14 @@ void Rasterizer::ApplySceneVrs(const GraphicsPipeline& pipeline, const RenderSta
     }
 
     const auto& key = pipeline.GetGraphicsKey();
-    const auto* ps = pipeline.GetStages()[u32(Shader::SwStage::Fragment)];
     const auto& depth = Regs().depth_control;
     // Use coarse shading on opaque scene geometry. The HUD, postprocessing,
     // alpha-tested foliage, blended surfaces and shader side effects stay 1x1.
-    const bool eligible = ps && !attachment_feedback_loop && depth.depth_enable &&
+    const bool eligible = pipeline.AllowsCoarseShading() && !attachment_feedback_loop && depth.depth_enable &&
         depth.depth_write_enable && state.depth_stencil_attachment.has_depth &&
         state.width >= 960 && state.height >= 540 && std::popcount(key.mrt_mask & 0x7f) >= 3 &&
         key.num_samples == 1 && key.depth_samples == 1 &&
         key.logic_op == AmdGpu::ColorControl::LogicOp::Copy &&
-        !ps->has_discard && !ps->has_storage_images && !ps->uses_dma &&
-        !ps->uses_group_quad && !ps->loads.GetAny(Shader::IR::Attribute::FragCoord) &&
-        !ps->stores.GetAny(Shader::IR::Attribute::Depth) &&
-        !ps->stores.GetAny(Shader::IR::Attribute::StencilRef) &&
-        !ps->stores.GetAny(Shader::IR::Attribute::SampleMask) &&
-        std::ranges::none_of(ps->buffers, [](const auto& buffer) { return buffer.is_written; }) &&
-        std::ranges::none_of(ps->fs_interpolation, [](const auto& interpolation) {
-            return interpolation.primary == Shader::Qualifier::Sample ||
-                   interpolation.auxiliary == Shader::Qualifier::Sample;
-        }) &&
         std::ranges::none_of(std::span{key.blend_controls}.first(key.num_color_attachments),
                              [](const auto& blend) { return bool(blend.enable); }) &&
         std::ranges::none_of(key.color_samples, [](u8 samples) { return samples > 1; });
