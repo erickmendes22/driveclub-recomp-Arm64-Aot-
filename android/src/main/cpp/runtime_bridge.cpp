@@ -372,7 +372,7 @@ extern "C" int driveclub_android_resolve(const char *path, char *out, size_t siz
 }
 
 extern "C" JNIEXPORT jint JNICALL Java_org_driveclub_port_GameActivity_runNative(
-        JNIEnv *env, jobject activity, jstring prepared_dir, jstring user_dir, jstring log_path,
+        JNIEnv *env, jobject activity, jstring prepared_dir, jstring user_dir, jstring log_path, jstring aot_path,
         jobject provider, jobject surface) {
     if (started.exchange(true)) return EALREADY;
     const std::string prepared = utf(env, prepared_dir), user = utf(env, user_dir), log = utf(env, log_path);
@@ -395,7 +395,20 @@ extern "C" JNIEXPORT jint JNICALL Java_org_driveclub_port_GameActivity_runNative
     }
     std::fprintf(stderr, "Android: driver Vulkan selecionado: %s\n", driveclub_vk_description());
     const long host_page_size = sysconf(_SC_PAGESIZE);
+#ifdef DRIVECLUB_ANDROID_AOT
+    const std::string aot = utf(env, aot_path);
+    const std::string misses = log + ".aot-misses";
+    if (aot.empty() || env->ExceptionCheck()) return EINVAL;
+    if (setenv("BB_AOT", aot.c_str(), 1) != 0 ||
+        setenv("BB_AOT_MISS_LOG", misses.c_str(), 1) != 0) {
+        return errno;
+    }
+    std::printf("Driveclub Android runtime: Bionic + ARM64 AOT local; TSO off; pid=%d page-size=%ld\n",
+                getpid(), host_page_size);
+#else
+    (void)aot_path;
     std::printf("Driveclub Android runtime: ARM64 Bionic + FEX; pid=%d page-size=%ld\n", getpid(), host_page_size);
+#endif
     if (host_page_size != 4096) {
         std::fprintf(stderr,
             "Android: este aparelho usa páginas de memória de %ld bytes. O renderizador do Driveclub "

@@ -80,6 +80,10 @@ final class PortLog {
             if (current.isFile()) Files.copy(current.toPath(), result);
             appendRuntime(result, previousRuntime, "Execução nativa anterior");
             appendRuntime(result, runtime, "Execução nativa atual");
+            if (BuildConfig.CPU_AOT) {
+                appendRuntime(result, new File(previousRuntime + ".aot-misses"), "Entradas ARM64 ausentes na execução anterior");
+                appendRuntime(result, new File(runtime + ".aot-misses"), "Entradas ARM64 ausentes na execução atual");
+            }
             return result.toByteArray();
         }
     }

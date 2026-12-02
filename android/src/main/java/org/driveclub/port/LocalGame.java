@@ -58,7 +58,7 @@ final class LocalGame {
         for (String name : new String[]{"boot-linked.bin", "content.bin", "patches.bin"})
             if (!Files.isRegularFile(generation.resolve("work/prep").resolve(name))) return false;
         if (!Files.isRegularFile(generation.resolve("update/sce_sys/param.sfo"))) return false;
-        try { return settings.samePatches(PerformanceSettings.readPrepared(generation)); }
+        try { return LocalAot.available(generation) && settings.samePatches(PerformanceSettings.readPrepared(generation)); }
         catch (IOException invalid) { return false; }
     }
 
@@ -113,6 +113,7 @@ final class LocalGame {
                     settings.outputHeight, settings.disableMotionBlur, settings.variableFpsLimit,
                     settings.disablePhotomodeProcessing, settings.freePhotomodeCamera, progress);
             if (!error.isEmpty()) throw new IOException(error);
+            if (BuildConfig.CPU_AOT) LocalAot.prepare(context, next, log, progress);
             remove(baseDir);
             // The loader reads this small metadata file directly at startup. Game
             // content remains in the selected document trees for the runtime bridge.

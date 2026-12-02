@@ -26,7 +26,7 @@ import java.nio.file.StandardCopyOption;
 
 /** Owns the game's native process. Guest exit/crash never takes down the garage. */
 public final class GameActivity extends Activity implements SurfaceHolder.Callback {
-    private native int runNative(String preparedDir, String userDir, String logPath,
+    private native int runNative(String preparedDir, String userDir, String logPath, String aotPath,
                                         RuntimeFiles files, Surface surface);
     private static native void inputNative(int buttons, float lx, float ly, float rx, float ry, float l2, float r2);
     private static native double[] performanceNative();
@@ -204,12 +204,20 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                 Path current = getFilesDir().toPath().resolve("driveclub-runtime.log");
                 if (Files.exists(current)) Files.move(current, getFilesDir().toPath().resolve("driveclub-runtime.previous.log"),
                         StandardCopyOption.REPLACE_EXISTING);
+                if (BuildConfig.CPU_AOT) {
+                    Path misses = current.resolveSibling("driveclub-runtime.log.aot-misses");
+                    if (Files.exists(misses)) Files.move(misses, misses.resolveSibling("driveclub-runtime.previous.log.aot-misses"),
+                            StandardCopyOption.REPLACE_EXISTING);
+                }
                 String update = getIntent().getStringExtra("update");
                 files = new RuntimeFiles(this, Uri.parse(getIntent().getStringExtra("base")),
                         update == null ? null : Uri.parse(update));
                 DriverManager.configure(this, log);
-                log.write("Runtime", "Entrando no carregador Bionic/FEX; conteúdo aberto diretamente das pastas escolhidas");
-                int result = runNative(prepared.toString(), user.toString(), current.toString(), files, holder.getSurface());
+                String aot = BuildConfig.CPU_AOT ? LocalAot.forLaunch(prepared).toString() : "";
+                log.write("Runtime", BuildConfig.CPU_AOT ? "Bionic + ARM64 AOT local, TSO desativado"
+                        : "Bionic + FEX; conteúdo aberto diretamente das pastas escolhidas");
+                int result = runNative(prepared.toString(), user.toString(), current.toString(), aot,
+                        files, holder.getSurface());
                 runOnUiThread(() -> {
                     Toast.makeText(this, "O jogo encerrou (" + result + "). Consulte os logs.", Toast.LENGTH_LONG).show();
                     endRuntime("Carregador retornou " + result);

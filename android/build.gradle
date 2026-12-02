@@ -2,6 +2,12 @@ plugins {
     id 'com.android.application' version '8.7.3'
 }
 
+def cpuBackend = providers.gradleProperty('driveclubCpu').getOrElse('fex')
+if (!(cpuBackend in ['fex', 'aot'])) throw new GradleException("Unknown Driveclub CPU backend: " + cpuBackend)
+def aotEnabled = cpuBackend == 'aot'
+if (aotEnabled && providers.gradleProperty('launcherTestAbi').getOrElse('arm64-v8a') != 'arm64-v8a')
+    throw new GradleException("Driveclub AOT requires arm64-v8a")
+
 android {
     buildFeatures { buildConfig true }
     namespace 'org.driveclub.port'
@@ -14,13 +20,19 @@ android {
 
     defaultConfig {
         applicationId 'org.driveclub.port'
+        if (aotEnabled) applicationIdSuffix '.aot'
+        manifestPlaceholders = [driveclubLabel: aotEnabled ? 'Driveclub Android AOT' : 'Driveclub Android']
         minSdk 30
         targetSdk 35
-        versionCode 36
-        versionName '0.36'
+        versionCode (aotEnabled ? 37 : 36)
+        versionName (aotEnabled ? '0.37-AOT' : '0.36')
         testInstrumentationRunner 'android.test.InstrumentationTestRunner'
         buildConfigField 'boolean', 'GAME_RUNTIME', (providers.gradleProperty('launcherTestAbi').getOrElse('arm64-v8a') == 'arm64-v8a').toString()
-        externalNativeBuild { cmake { arguments '-DANDROID_STL=c++_shared', '-DCMAKE_BUILD_TYPE=Release' } }
+        buildConfigField 'boolean', 'CPU_AOT', aotEnabled.toString()
+        externalNativeBuild { cmake {
+            arguments '-DANDROID_STL=c++_shared', '-DCMAKE_BUILD_TYPE=Release',
+                      "-DDRIVECLUB_ANDROID_AOT=${aotEnabled ? 'ON' : 'OFF'}"
+        } }
         ndk { abiFilters providers.gradleProperty('launcherTestAbi').getOrElse('arm64-v8a') }
     }
     externalNativeBuild {
@@ -44,3 +56,14 @@ tasks.named('preBuild').configure { dependsOn artwork }
 android.sourceSets.main.assets.srcDir('../patches')
 android.sourceSets.main.assets.srcDir('../out/android-driver/assets')
 android.sourceSets.androidTest.assets.srcDir('../out/pkg-fixtures')
+if (aotEnabled) {
+    android.sourceSets.main.jniLibs.srcDir('../out/android-aot/jniLibs')
+    android.sourceSets.main.assets.srcDirs('src/aot/assets', '../out/android-aot/assets')
+    android.packaging.jniLibs.keepDebugSymbols.add('**/libbbrecomp.so')
+    tasks.named('preBuild').configure {
+        doFirst {
+            if (!file('../out/android-aot/jniLibs/arm64-v8a/libbbrecomp.so').isFile())
+                throw new GradleException('Run android/tools/stage-aot-compiler.sh before assembling Driveclub AOT')
+        }
+    }
+}

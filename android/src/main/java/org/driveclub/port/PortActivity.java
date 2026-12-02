@@ -374,7 +374,8 @@ public final class PortActivity extends Activity {
             prepareLocal(false);
             return;
         }
-        log.write("Execução", "Iniciando Driveclub com Bionic e FEX no processo do jogo");
+        log.write("Execução", BuildConfig.CPU_AOT ? "Iniciando Driveclub com ARM64 AOT local"
+                : "Iniciando Driveclub com Bionic e FEX no processo do jogo");
         gameLaunched = true;
         startActivity(new Intent(this, GameActivity.class).putExtra("prepared", prepared.toString())
                 .putExtra("base", library.folder(GameLibrary.BASE).toString())

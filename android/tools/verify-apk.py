@@ -73,6 +73,9 @@ TURNIP_ZIP_SHA256 = "bd457b30f195cf93a334b5302c221b1b5cb59c79c485935decf95d560a3
 TURNIP_LIBRARY = "libvulkan_freedreno.so"
 TURNIP_LIBRARY_SHA256 = "2db3c4601bc3f046596f86d9d189cb5cad693812f8c8c55fe1817ec90ea879ac"
 TURNIP_METADATA_SHA256 = "c40a758f839ecc340216ccd631221b57c00a4da5b7d6f2fb6ed60b67c19d1683"
+AOT_COMPILER = "libbbrecomp.so"
+AOT_COMPILER_SHA256 = "a42fcf9c813a3da652b607c9b49a425e227ac40171842018b19d663c7406c78d"
+AOT_BUNDLE = {"helpers-aarch64.o", "libbbcpu-stub.so", "libm.so", "libclang_rt.builtins-aarch64-android.a"}
 # These are HAL namespace dependencies of the exact driver asset, not additional
 # public NDK libraries allowed for the app's ordinary DT_NEEDED closure.
 TURNIP_HAL_LIBRARIES = {
@@ -104,10 +107,10 @@ def string_at(table: bytes, offset: int) -> str:
 
 
 def inspect_elf(data: bytes, name: str, *, android_api_ceiling: int = 30,
-                required_exports: set[str] | None = None) -> dict:
+                required_exports: set[str] | None = None, executable: bool = False) -> dict:
     require(len(data) >= 64 and data[:4] == b"\x7fELF", f"{name}: not an ELF file")
     require(data[4:7] == b"\x02\x01\x01", f"{name}: requires little-endian ELF64")
-    (kind, machine, _, _, phoff, shoff, _, ehsize, phentsize, phnum,
+    (kind, machine, _, entrypoint, phoff, shoff, _, ehsize, phentsize, phnum,
      shentsize, shnum, _) = struct.unpack_from("<HHIQQQIHHHHHH", data, 16)
     require(kind == 3, f"{name}: expected ET_DYN shared library, got {kind}")
     require(machine == 183, f"{name}: expected AArch64 (183), got machine {machine}")
@@ -117,7 +120,13 @@ def inspect_elf(data: bytes, name: str, *, android_api_ceiling: int = 30,
     programs = [struct.unpack_from("<IIQQQQQQ", data, phoff + i * phentsize) for i in range(phnum)]
     loads = [entry for entry in programs if entry[0] == 1]
     require(loads, f"{name}: has no PT_LOAD segment")
-    require(not any(entry[0] == 3 for entry in programs), f"{name}: shared library contains PT_INTERP")
+    interpreters = [span(data, entry[2], entry[5], f"{name} PT_INTERP")
+                    for entry in programs if entry[0] == 3]
+    if executable:
+        require(entrypoint != 0 and interpreters == [b"/system/bin/linker64\0"],
+                f"{name}: expected an executable with Android's Bionic linker")
+    else:
+        require(not interpreters, f"{name}: shared library contains PT_INTERP")
     for _, _, offset, vaddr, _, filesz, memsz, align in loads:
         require(filesz <= memsz, f"{name}: PT_LOAD file size exceeds memory size")
         span(data, offset, filesz, f"{name} PT_LOAD")
@@ -148,7 +157,7 @@ def inspect_elf(data: bytes, name: str, *, android_api_ceiling: int = 30,
     needed = [string_at(dynstr, value) for value in tags.get(1, [])]
     require(len(needed) == len(set(needed)), f"{name}: duplicate DT_NEEDED entries")
     soname = string_at(dynstr, tags[14][0]) if 14 in tags else None
-    require(soname == name, f"{name}: SONAME mismatch ({soname!r})")
+    require(soname == name or (executable and soname is None), f"{name}: SONAME mismatch ({soname!r})")
     require(not any(token.startswith((b"GLIBC_", b"GLIBCXX_")) for token in dynstr.split(b"\0")),
             f"{name}: contains a GNU libc/libstdc++ version requirement")
     for dependency in needed:
@@ -258,9 +267,26 @@ def audit(apk: Path) -> dict:
         present = {name.rsplit("/", 1)[1]: name for name in libraries}
         missing = set(REQUIRED_EXPORTS) - set(present)
         require(not missing, f"APK missing required runtime libraries: {', '.join(sorted(missing))}")
-        require(not any(re.search(r"(?:^|/)(?:eboot\.bin|boot-linked\.bin|game\d+\.dat)$", name, re.I) for name in names),
+        require(not any(re.search(r"(?:^|/)(?:eboot\.bin|boot-linked\.bin|game\d+\.dat|libdriveclubaot\.so)$",
+                                  name, re.I) for name in names),
                 "APK must prepare and open game data on-device; game executable/archive/prepared boot was packaged")
-        results = {name: inspect_elf(archive.read(path), name) for name, path in sorted(present.items())}
+        is_aot = AOT_COMPILER in present
+        results = {name: inspect_elf(archive.read(path), name, executable=(name == AOT_COMPILER))
+                   for name, path in sorted(present.items())}
+        if is_aot:
+            compiler = archive.read(present[AOT_COMPILER])
+            require(hashlib.sha256(compiler).hexdigest() == AOT_COMPILER_SHA256,
+                    "APK contains a different AOT compiler than the pinned Bionic executable")
+            bundle = {name.removeprefix("assets/aot/bundle/") for name in names
+                      if name.startswith("assets/aot/bundle/") and not name.endswith("/")}
+            require(bundle == AOT_BUNDLE and "assets/aot/licenses/NOTICES.txt" in names
+                    and "assets/aot/hooks-driveclub.txt" in names,
+                    "Incomplete AOT linker bundle or licenses")
+            require({"bbr_dispatch", "bbr_dispatch_tail", "guest_cpu_hook_slot"}
+                    <= results["libbbcpu.so"]["exports"], "Packaged CPU lacks the native AOT ABI")
+        else:
+            require(not any(name.startswith("assets/aot/") for name in names),
+                    "APK includes AOT linker assets without the compiler")
         for name in ("libdriveclub_android.so", "libdriveclub_game.so", "libdriveclub_vulkan.so"):
             require("libvulkan.so" not in results[name]["needed"],
                     f"{name}: direct system Vulkan dependency bypasses the selected driver")
@@ -291,14 +317,14 @@ def audit(apk: Path) -> dict:
             require(driver_imports <= results["libdriveclub_vulkan.so"]["exports"],
                     f"{name}: selected-driver imports are absent from packaged libdriveclub_vulkan.so")
         require("libbbcpu.so" in results["libdriveclub_game.so"]["needed"],
-                "Game JNI library is not linked to the packaged FEX backend")
+                "Game JNI library is not linked to the packaged CPU backend")
         require("libaaudio.so" in results["libdriveclub_game.so"]["needed"],
                 "Game JNI library is not linked to the Android AAudio backend")
         turnip = audit_turnip(archive)
         report = []
         for result in results.values():
             report.append({key: value for key, value in result.items() if key not in ("exports", "strong_imports")})
-    return {"apk": str(apk.resolve()), "libraries": report, "bundled_driver": turnip,
+    return {"apk": str(apk.resolve()), "cpu": "aot" if is_aot else "fex", "libraries": report, "bundled_driver": turnip,
             "selected_driver_forwarders": len(wrappers),
             "runtime_page_size_requirement": 4096,
             "validation": "ELF/link/package audit only; gameplay and Vulkan execution require device tests"}
@@ -323,7 +349,7 @@ def main() -> int:
         driver = result["bundled_driver"]
         print(f"Bundled driver: {driver['name']}; ZIP SHA-256 {driver['zip_sha256']}; HAL {driver['hal_entry']}.")
         print(f"Selected Vulkan loader: {result['selected_driver_forwarders']} direct-call forwarders; no direct system loader dependency.")
-        print("APK audit passed: ARM64 runtime, CPU/JNI exports, selected-driver closure and exact bundled Turnip.")
+        print(f"APK audit passed: ARM64 {result['cpu']} runtime, CPU/JNI exports, selected-driver closure and exact bundled Turnip.")
         print("ELF supports 16 KiB alignment; this renderer still requires a 4 KiB host page size.")
     return 0
 

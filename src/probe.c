@@ -12,6 +12,9 @@
 #include "runtime.h"
 #include "../gpu/shim/bbport_diagnostics.h"
 #include "guest_cpu.h"
+#ifdef DRIVECLUB_ANDROID_AOT
+#include "guest_cpu_aot_slots.h"
+#endif
 #include "gpu/bbgpu.h"
 #if defined(__ANDROID__) && defined(DRIVECLUB_ANDROID_RUNTIME)
 #include "runtime_android.h"
@@ -74,6 +77,9 @@ static size_t page_size;
 #include "runtime_menu_repeat.inc"
 #include "runtime_replay_seek.inc"
 #include "runtime_resource_entry.inc"
+#ifdef DRIVECLUB_ANDROID_AOT
+#include "runtime_aot_gpu_hooks.inc"
+#endif
 /* flags bit 0: the module starts when the game loads it (BBPROBE6), see runtime_start_linked_module. */
 typedef struct { uint64_t base, size, init, tls_address, tls_memsz, tls_filesz, tls_module, flags; char name[32]; int started, starting, start_failed; int32_t start_result; } LinkedModule;
 #define MODULE_START_ON_LOAD 1
@@ -1219,6 +1225,34 @@ static float cull_factor(const char *name, float fallback) {
     const float value=env && *env ? (float)atof(env) : fallback;
     return value>=0.0f && value<=4.0f ? value : fallback;
 }
+#ifdef DRIVECLUB_ANDROID_AOT
+static float aot_cull_scales[3];
+
+static float aot_cull_copy(GuestRegsEx *regs, size_t from, size_t to, float scale) {
+    const unsigned char *tag = (const unsigned char *)(uintptr_t)regs->gpr[GUEST_R14];
+    unsigned char *view = (unsigned char *)(uintptr_t)regs->gpr[GUEST_RBX];
+    float value;
+    memcpy(&value, tag + from, sizeof(value));
+    value *= scale;
+    memcpy(view + to, &value, sizeof(value));
+    return value;
+}
+
+static uint32_t aot_cull_update(void *shadow, GuestRegsEx *regs) {
+    float last;
+    if (shadow) {
+        last = aot_cull_copy(regs, 0x38, 0x0c, aot_cull_scales[2]);
+    } else {
+        aot_cull_copy(regs, 0x30, 0x0c, aot_cull_scales[0]);
+        last = aot_cull_copy(regs, 0x34, 0x10, aot_cull_scales[1]);
+    }
+    memset(regs->ymm[0], 0, sizeof(regs->ymm[0]));
+    memcpy(regs->ymm[0], &last, sizeof(last));
+    regs->rip = (uintptr_t)(image + 0x60ffee);
+    return GUEST_HOOK_JUMP;
+}
+#endif
+
 static void apply_cull_scale(unsigned char *image, uint64_t size) {
     if (size<0x60fff0) return;
     const float scales[3]={cull_factor("BB_CULL_SCALE",0.25f),cull_factor("BB_CULL_SCALE_ZPASS",1.0f),
@@ -1229,6 +1263,20 @@ static void apply_cull_scale(unsigned char *image, uint64_t size) {
                                          0xc4,0xc1,0x7a,0x10,0x46,0x34,0xc5,0xfa,0x11,0x43,0x10};
     unsigned char *site=image+0x60ffcb;
     if (memcmp(site,expect,sizeof expect)) { printf("Pop-in: the cull thresholds are not where eboot 1.28 has them; not changed\n"); return; }
+#ifdef DRIVECLUB_ANDROID_AOT
+    if (!guest_cpu_has_hook_slot((uintptr_t)site) || !guest_cpu_has_hook_slot((uintptr_t)(site + 13))) {
+        puts("AOT: cull threshold hook slots unavailable");
+        return;
+    }
+    static int shadow;
+    memcpy(aot_cull_scales, scales, sizeof(scales));
+    if (!guest_cpu_hook_slot((uintptr_t)site, 6, aot_cull_update, &shadow) ||
+        !guest_cpu_hook_slot((uintptr_t)(site + 13), 6, aot_cull_update, NULL)) {
+        guest_cpu_hook_slot_clear((uintptr_t)site);
+        puts("AOT: cull threshold hook installation failed");
+        return;
+    }
+#else
     unsigned char *t=allocate_code(page_size);
     memcpy(t+0x80,scales,sizeof scales);
     /* (from, to, scale) triples: tag offset -> cull parameter offset, times scales[i]; the shadow thunk at 0, the
@@ -1255,6 +1303,7 @@ static void apply_cull_scale(unsigned char *image, uint64_t size) {
         from[0]=0xe9; memcpy(from+1,&to,4);
     }
     protect(t,page_size,5);
+#endif
     printf("Pop-in: cull thresholds times %.3f (depth pre-pass %.3f, shadows %.3f)\n",scales[0],scales[1],scales[2]);
 }
 /* Restarts the game through run.sh (the settings menu: a new render resolution is a patch
@@ -1474,6 +1523,7 @@ int main(int argc, char **argv) {
 #ifdef _WIN32
     print_system_info();
 #endif
+    if (argc == 2 && !strcmp(argv[1], "--vulkan-only")) return vulkan_smoke();
 #ifndef _WIN32
     /* Keep host heap objects handed to the guest (thread handles, TLS) in the
        non-PIE brk heap, i.e. below 1 TiB: the guest packs pointers into 40 bits. */
@@ -1485,7 +1535,6 @@ int main(int argc, char **argv) {
 #endif
     guest_cpu_init(runtime_low_map);
 #endif
-    if (argc == 2 && !strcmp(argv[1], "--vulkan-only")) return vulkan_smoke();
 #ifdef _WIN32
     /* The PS4 user range must stay free of host allocations (GPU driver, heaps), and the guest
      * TCB needs one of the 64 TEB TLS slots before DLLs (Vulkan drivers) take them. */
@@ -1793,11 +1842,14 @@ int main(int argc, char **argv) {
     }
     free(imports);
     if (patch_file) apply_patches(patch_file, segments, ns, relocs, nr);
+#ifndef DRIVECLUB_ANDROID_AOT
     if (!cpu_only) env_timelapse_install();
     if (!cpu_only) scene_debug_install();
+#endif
     if (!cpu_only) apply_upscale_render_size(image, size);
     if (!cpu_only) apply_ui_resolution(image, size);
     if (!cpu_only) apply_cull_scale(image, size);
+#ifndef DRIVECLUB_ANDROID_AOT
     if (!cpu_only) patch_shared_alloc(image, size);
     if (!cpu_only && !patch_exposure_exact(image, size)) patch_exposure_copy(image, size);
     if (!cpu_only) patch_cloud_get(image, size);
@@ -1816,6 +1868,11 @@ int main(int argc, char **argv) {
     resource_entry_install();
     if (!cpu_only) camera_patch_install();
     if (!cpu_only) horizon_lock_install();
+#else
+    if (!cpu_only) aot_install_gpu_hooks(size);
+    resource_entry_install();
+    puts("AOT: static patches and native hook slots active");
+#endif
     protect(traps, round_page((import_count + 1) * 32), 5);
     protect(image, round_page(size), 0);
     int executable_entry = 0;
