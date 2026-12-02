@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include <cstdint>
+#include <string_view>
 namespace Vulkan::GraphicsCompat {
 #ifdef __ANDROID__
 inline constexpr bool AndroidBuild = true;
@@ -15,6 +16,9 @@ constexpr bool RangeBarriers(const char* env, bool android = AndroidBuild) {
 }
 constexpr bool LocalTextureSets(const char* env, bool android = AndroidBuild) {
     return env ? env[0] != '0' : !android;
+}
+constexpr bool AndroidMaterialTextureSets(const char* env, std::string_view model) {
+    return env ? env[0] != '0' : model == "Adreno (TM) 840";
 }
 constexpr int CubeLodMode(const char* env, bool android = AndroidBuild) {
     return env ? env[0] == '0' ? 0 : env[0] == '1' ? 1 : 2 : android ? 0 : 2;

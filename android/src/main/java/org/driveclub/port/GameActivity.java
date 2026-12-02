@@ -139,7 +139,9 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         menu.getMenu().add(0, 4, 2, "Forçar correção dos blocos");
         menu.getMenu().add(0, 2, 3, "Testar sem AA temporal");
         menu.getMenu().add(0, 1, 4, "Testar sem luzes locais");
-        String[] labels = {"Quadro", "Quadro luzes", "Quadro TAA", "Quadro original", "Quadro corrigido"};
+        menu.getMenu().add(0, 5, 5, "Comparar sem otimizações");
+        String[] labels = {"Quadro", "Quadro luzes", "Quadro TAA", "Quadro original", "Quadro corrigido",
+                "Quadro de referência"};
         menu.setOnMenuItemClickListener(item -> {
             int mode = item.getItemId();
             graphicsTrialNative(mode);

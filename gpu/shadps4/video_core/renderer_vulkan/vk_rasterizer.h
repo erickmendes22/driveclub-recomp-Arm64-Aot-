@@ -409,13 +409,23 @@ private:
         static constexpr u32 MaxImages = 16; ///< larger sets are not memoized
         std::array<u64, MaxImages> hashes{};
         std::array<TextureSetEntry, MaxImages> entries{};
+#ifdef __ANDROID__
+        u64 mapping_generation{};
+        std::array<AmdGpu::Image, MaxImages> sharps{};
+#endif
     };
+#ifdef __ANDROID__
+    std::array<TextureSet, 8192> texture_sets{};
+    bool android_material_sets{};
+#else
     std::array<TextureSet, 32768> texture_sets{};
+#endif
     u64 texture_set_hits = 0, texture_set_misses = 0;
     std::array<u64, 4> texture_set_why{}; ///< misses: other key, generation, image check, new
     /// Returns true when the stage's images were bound from the memo.
     bool BindTexturesFromSet(const Shader::Info& stage, const PreparedStage* prepared,
                              u32 first_image_idx, bool& barrier, TextureSet*& slot);
+    bool LocalTextureSetsEnabled() const;
     /// The prepared sharps of `stage` in the current prepared draw, if they fit it.
     const PreparedStage* FindPreparedStage(const Shader::Info& stage) const;
     /// Whether the helper may bind textures for this pipeline at all (fixed descriptor layout,

@@ -230,7 +230,7 @@ std::shared_ptr<AndroidGraphicsCapture> AndroidGraphicsCapture::Take(u64 frame, 
 }
 
 void AndroidGraphicsCapture::SetTrial(int mode) {
-    trial.store(std::clamp(mode, 0, 4), std::memory_order_relaxed);
+    trial.store(std::clamp(mode, 0, 5), std::memory_order_relaxed);
     std::printf("GPU_FRAME_CAPTURE trial=%d\n", trial.load(std::memory_order_relaxed));
     std::fflush(stdout);
 }
@@ -246,6 +246,10 @@ bool AndroidGraphicsCapture::BypassTemporal() {
 bool AndroidGraphicsCapture::MaskCorruptColor(std::string_view gpu) {
     const int mode = trial.load(std::memory_order_relaxed);
     return mode == 4 || (mode != 3 && gpu == "Adreno (TM) 840");
+}
+
+bool AndroidGraphicsCapture::BypassPerformanceChanges() {
+    return trial.load(std::memory_order_relaxed) == 5;
 }
 
 bool AndroidGraphicsCapture::Reserve(Stage stage) {

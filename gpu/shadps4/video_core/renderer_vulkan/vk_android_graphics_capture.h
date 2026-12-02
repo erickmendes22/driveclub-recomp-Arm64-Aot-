@@ -58,6 +58,7 @@ public:
     static bool IgnoreLocalLights();
     static bool BypassTemporal();
     static bool MaskCorruptColor(std::string_view gpu);
+    static bool BypassPerformanceChanges();
 
     static bool Supports(vk::Format format);
 

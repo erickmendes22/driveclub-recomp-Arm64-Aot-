@@ -25,6 +25,7 @@
 #include "video_core/renderer_vulkan/vk_anti_lag.h"
 #include "video_core/renderer_vulkan/vk_android_graphics_capture.h"
 #include "video_core/renderer_vulkan/vk_frame_generation.h"
+#include "video_core/renderer_vulkan/vk_graphics_forensics.h"
 #include "bbport_overlay.h"
 #include "bbport_neural_settings.h"
 #include "bbport_settings.h"
@@ -1192,8 +1193,20 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     // source frame is complete on the GPU, an evenly spaced batch of copies is not an evenly
     // spaced sequence on the panel.
     // The source must be complete on the GPU before its images are spaced out.
+    bool wait_for_source = frame->source_scheduler != nullptr;
+#ifdef __ANDROID__
+    const bool bypass_performance = AndroidGraphicsCapture::BypassPerformanceChanges();
+    // PresentImage already submits a GPU wait for the source timeline semaphore.
+    // Only interpolated frames and latency pacing need the CPU completion timestamp.
+    const bool use_gpu_source_wait = instance.GetModelName() == "Adreno (TM) 840" &&
+                                     !bypass_performance && is_game_frame && !is_reusing_frame &&
+                                     !frame_gen && generated == 0 &&
+                                     !Reflex::IsActive() && frame->ready_semaphore &&
+                                     !frame->graphics_capture;
+    wait_for_source &= !use_gpu_source_wait;
+#endif
     const auto source_began = std::chrono::steady_clock::now();
-    if (frame->source_scheduler) {
+    if (wait_for_source) {
         frame->source_scheduler->Wait(frame->ready_tick);
     }
     const auto paced = std::chrono::steady_clock::now();
@@ -1204,13 +1217,13 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     static std::chrono::steady_clock::time_point last_completed{}, last_real_shown{};
     static double completion_ms = 16.7;
     if (!is_reusing_frame && is_game_frame) {
-        if (last_completed.time_since_epoch().count() != 0) {
+        if (wait_for_source && last_completed.time_since_epoch().count() != 0) {
             const double ms = std::chrono::duration<double, std::milli>(paced - last_completed).count();
             if (ms > 1.0 && ms < 100.0) {
                 completion_ms += (ms - completion_ms) * 0.1;
             }
         }
-        last_completed = paced;
+        last_completed = wait_for_source ? paced : std::chrono::steady_clock::time_point{};
     }
     const bool gpu_pacing = BbSettings::Get().fg_pacing_gpu.load(std::memory_order_relaxed) && generated &&
                             !is_reusing_frame && is_game_frame;
@@ -1273,6 +1286,12 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
             // blits: they must be done before the frame is drawn again.
             present_scheduler.Finish();
         }
+#ifdef __ANDROID__
+        // No present fence was submitted. The draw GPU still owns the source image.
+        if (use_gpu_source_wait && frame->source_scheduler) {
+            frame->source_scheduler->Wait(frame->ready_tick);
+        }
+#endif
         free_frame();
         return;
     }
@@ -1353,11 +1372,46 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         static u32 status_games = 0, status_images = 0, status_hitches = 0;
         static double status_worst_ms = 0.0;
         static auto status_prev = status_window;
+#ifdef __ANDROID__
+        using GraphicsForensics::Event;
+        constexpr u32 max_bucket_ms = 2048;
+        static std::array<u32, max_bucket_ms + 1> frame_times{};
+        static u32 samples = 0, gpu_source_wait_frames = 0;
+        static double source_wait_total = 0.0, present_total = 0.0;
+        static bool status_bypass = bypass_performance;
+        static u64 last_texture_hits = GraphicsForensics::Read(Event::TextureMemoHit);
+        static u64 last_texture_misses = GraphicsForensics::Read(Event::TextureMemoMiss);
+#endif
+        const auto status_now = std::chrono::steady_clock::now();
+#ifdef __ANDROID__
+        if (status_bypass != bypass_performance) {
+            status_bypass = bypass_performance;
+            status_window = status_prev = status_now;
+            status_games = status_images = status_hitches = 0;
+            status_worst_ms = 0.0;
+            frame_times.fill(0);
+            samples = gpu_source_wait_frames = 0;
+            source_wait_total = present_total = 0.0;
+            last_texture_hits = GraphicsForensics::Read(Event::TextureMemoHit);
+            last_texture_misses = GraphicsForensics::Read(Event::TextureMemoMiss);
+        }
+        source_wait_total += wait_for_source ? source_wait_ms : 0.0;
+        gpu_source_wait_frames += use_gpu_source_wait;
+        present_total +=
+            std::chrono::duration<double, std::milli>(last_real_shown - presented_generated).count();
+#endif
         ++status_games;
         status_images += 1 + shown;
-        const auto status_now = std::chrono::steady_clock::now();
         {
             const double frame_ms = std::chrono::duration<double, std::milli>(status_now - status_prev).count();
+#ifdef __ANDROID__
+            if (status_now > status_prev) {
+                const auto bucket =
+                    static_cast<u32>(std::min(std::ceil(frame_ms), double(max_bucket_ms)));
+                ++frame_times[bucket];
+                ++samples;
+            }
+#endif
             status_prev = status_now;
             status_worst_ms = std::max(status_worst_ms, frame_ms);
             status_hitches += frame_ms > 50.0 ? 1 : 0;
@@ -1372,6 +1426,34 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
                                                             : BbSettings::FrameGenName(cfg.frame_gen),
                         BbSettings::AaName(cfg.aa_mode));
             std::printf("; worst frame %.0f ms, %u over 50 ms", status_worst_ms, status_hitches);
+#ifdef __ANDROID__
+            const auto percentile = [&](u32 percent) {
+                const u32 rank = (samples * percent + 99) / 100;
+                u32 total = 0;
+                for (u32 bucket = 0; bucket < frame_times.size(); ++bucket) {
+                    total += frame_times[bucket];
+                    if (total >= rank) {
+                        return bucket;
+                    }
+                }
+                return max_bucket_ms;
+            };
+            const auto hits = GraphicsForensics::Read(Event::TextureMemoHit);
+            const auto misses = GraphicsForensics::Read(Event::TextureMemoMiss);
+            std::printf("; perf=%s p95=%u ms p99=%u ms cpu_source_wait=%.2f ms/frame "
+                        "cpu_present=%.2f ms/frame gpu_source_wait_frames=%u/%u "
+                        "texture_memo_hits=%llu texture_memo_misses=%llu",
+                        status_bypass ? "baseline" : "auto", percentile(95), percentile(99),
+                        source_wait_total / status_games, present_total / status_games,
+                        gpu_source_wait_frames, status_games,
+                        static_cast<unsigned long long>(hits - last_texture_hits),
+                        static_cast<unsigned long long>(misses - last_texture_misses));
+            last_texture_hits = hits;
+            last_texture_misses = misses;
+            frame_times.fill(0);
+            samples = gpu_source_wait_frames = 0;
+            source_wait_total = present_total = 0.0;
+#endif
             {
                 // Game files looked for and not found (runtime_file.c): on disk, and answered from memory.
                 static u64 last_slow = 0, last_fast = 0, last_us = 0;
@@ -1752,6 +1834,7 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool noti
 
     SubmitInfo info{};
     info.AddWait(swapchain.GetImageAcquiredSemaphore());
+    // The source is read by a transfer, before any color attachment output.
     info.AddWait(frame->ready_semaphore, frame->ready_tick);
     info.AddSignal(swapchain.GetPresentReadySemaphore());
     if (last) {

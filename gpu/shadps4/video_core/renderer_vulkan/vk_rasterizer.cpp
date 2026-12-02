@@ -56,21 +56,31 @@ namespace {
 #ifdef __ANDROID__
 constexpr std::array<u64, 3> LateSceneDraws{
     0x63b26ca4ull, 0xe40b5f55ull, AndroidGraphicsCapture::CorruptColorShader};
+
+bool CanMemoizeAndroidTexture(const VideoCore::Image& image) {
+    const auto flags = std::atomic_ref<u32>(
+        const_cast<u32&>(reinterpret_cast<const u32&>(image.flags))).load(std::memory_order_acquire);
+    return image.info.type == AmdGpu::ImageType::Color2D && !image.info.props.is_depth &&
+           !image.info.props.has_stencil && !image.scene_proxy && !image.usage.render_target &&
+           !image.usage.storage && !image.usage.vo_surface &&
+           !(flags & static_cast<u32>(VideoCore::ImageFlagBits::GpuModified));
+}
 #endif
 DriveMotion* g_drive_motion = nullptr;
 bool g_taa_noted = false; ///< BindBuffers noted the anti-aliasing camera last time (its threads, one at a time)
 bool LightingDiagnosticsEnabled() {
-    static const bool enabled = [] {
-        if (const char* value = std::getenv("BB_LIGHTING_DIAGNOSTICS")) {
-            return std::atoi(value) != 0;
-        }
-#ifdef __ANDROID__
-        return true;
-#else
-        return false;
-#endif
+    static const int setting = [] {
+        const char* env = std::getenv("BB_LIGHTING_DIAGNOSTICS");
+        return env ? int(std::atoi(env) != 0) : -1;
     }();
-    return enabled;
+    if (setting >= 0) {
+        return setting != 0;
+    }
+#ifdef __ANDROID__
+    return AndroidGraphicsCapture::Status() == 1;
+#else
+    return false;
+#endif
 }
 // The game's anti-aliasing pass carries its camera matrices: frame generation takes its motion
 // vectors from them.
@@ -147,6 +157,10 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
       pipeline_cache{instance, scheduler, liverpool, buffer_cache.GetSparsePageShift()},
       host_markers_enabled{EmulatorSettings.IsVkHostMarkersEnabled()},
       guest_markers_enabled{EmulatorSettings.IsVkGuestMarkersEnabled()} {
+#ifdef __ANDROID__
+    android_material_sets = GraphicsCompat::AndroidMaterialTextureSets(
+        std::getenv("BB_TEXTURE_SET_LOCAL"), instance.GetModelName());
+#endif
     // Before the rasterizer is bound: Liverpool enqueues buffers only once it sees it.
     draw_prep = std::make_unique<DrawPreparation>(pipeline_cache);
     scene_targets = std::make_unique<SceneTargets>(instance, scheduler, runtime, texture_cache);
@@ -3393,6 +3407,15 @@ void Rasterizer::CaptureDepthCopy(VideoCore::Image& src, VideoCore::Image* dst, 
     if (!GraphicsForensics::Enabled()) {
         return;
     }
+#ifdef __ANDROID__
+    static const bool always_sample = [] {
+        const char* value = std::getenv("BB_GPU_FORENSICS");
+        return value && value[0] == '1';
+    }();
+    if (!always_sample && AndroidGraphicsCapture::Status() != 1) {
+        return;
+    }
+#endif
     const auto& src_info = src.info;
     const u32 width = src_info.size.width, height = src_info.size.height;
     const u32 bits = src_info.num_bits, texel_bytes = bits / 8;
@@ -3862,7 +3885,8 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 const bool list_reader = stage.pgm_hash == 0x2c918c06ull && buffer_index == 1;
                 u32 list_width{}, list_height{};
                 u64 list_required{};
-                const bool lighting_diagnostics = LightingDiagnosticsEnabled();
+                const bool lighting_diagnostics =
+                    (list_writer || list_reader) && LightingDiagnosticsEnabled();
                 if ((lighting_cull_fix || lighting_diagnostics) && (list_writer || list_reader) &&
                     !stage.buffers.empty()) {
                     const auto constants = stage.buffers[0].GetSharp(stage);
@@ -4112,6 +4136,12 @@ static bool ContinueGeneralRun(VideoCore::Image& image, const Ranges& read, cons
 void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* prepared,
                               Shader::Backend::Bindings& binding, u32& write_index,
                               bool& barrier, bool on_helper) {
+#ifdef __ANDROID__
+    if (stage.images.empty()) {
+        BindSamplers(stage, prepared, binding, write_index);
+        return;
+    }
+#endif
     const u32 first_image_idx = image_infos.size();
     TextureSet* set_slot = nullptr;
     // A draw into the display buffer may be the one OnComposite waits for: never a memoized set.
@@ -4458,6 +4488,10 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         bool is_storage = desc.type == VideoCore::TextureCache::BindingType::Storage;
         if (!image_id) {
             image_infos.emplace_back(VK_NULL_HANDLE, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
+#ifdef __ANDROID__
+            // A rejected/null descriptor can become valid after the game maps its memory.
+            set_ok = false;
+#endif
         } else {
             if (auto& old_image = texture_cache.GetImage(image_id);
                 old_image.binding.needs_rebind) {
@@ -4472,6 +4506,9 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             bound_images.emplace_back(image_id);
 
             auto& image = texture_cache.GetImage(image_id);
+#ifdef __ANDROID__
+            set_ok = set_ok && CanMemoizeAndroidTexture(image);
+#endif
             auto& image_view = texture_cache.FindTexture(
                 image_id, desc, memo_entry ? &memo_entry->view_memo : nullptr, !on_helper);
             const auto binding = image.binding;
@@ -4612,6 +4649,9 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 resolved[binding_index] = {image_id, *image_view.image_view, image.backing,
                                            desc.view_info.range};
                 set_ok = !is_storage && !binding.force_general && !binding.is_target;
+#ifdef __ANDROID__
+                set_ok = set_ok && view == *image_view.image_view;
+#endif
             }
         }
     }
@@ -4701,14 +4741,31 @@ Rasterizer::BeginSignature Rasterizer::MakeBeginSignature(const GraphicsPipeline
     return sig;
 }
 
+bool Rasterizer::LocalTextureSetsEnabled() const {
+#ifdef __ANDROID__
+    return android_material_sets && !AndroidGraphicsCapture::BypassPerformanceChanges();
+#else
+    static const bool enabled = GraphicsCompat::LocalTextureSets(std::getenv("BB_TEXTURE_SET_LOCAL"));
+    return enabled;
+#endif
+}
+
 bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedStage* prepared,
                                      u32 first_image_idx, bool& barrier, TextureSet*& slot) {
     const u32 count = static_cast<u32>(stage.images.size());
-    // bbport: without a prepared draw (draw preparation is off in DriveClub) the T# hashes are
-    // computed here from the current user data, so the set memo works on its own. Opt out with
-    // BB_TEXTURE_SET_LOCAL=0.
-    static const bool local_sets = GraphicsCompat::LocalTextureSets(std::getenv("BB_TEXTURE_SET_LOCAL"));
-    if ((!prepared && !local_sets) || count == 0 || count > TextureSet::MaxImages ||
+#ifdef __ANDROID__
+    // The captured issue was in a late render-target write. Android only reuses sampled
+    // material textures. Keep the full lookup for copies, depth, and render-to-texture.
+    if (stage.sw_stage != Shader::SwStage::Fragment || !LocalTextureSetsEnabled()) {
+        return false;
+    }
+#else
+    if (!prepared && !LocalTextureSetsEnabled()) {
+        GraphicsForensics::Note(GraphicsForensics::Event::TextureMemoDisabled);
+        return false;
+    }
+#endif
+    if (count == 0 || count > TextureSet::MaxImages ||
         BbToggle::Disabled(BbToggle::TextureSetMemo) || FrameCapture::Active()) {
         GraphicsForensics::Note(GraphicsForensics::Event::TextureMemoDisabled);
         return false;
@@ -4720,9 +4777,17 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
     }
     std::array<u64, TextureSet::MaxImages> local_hashes;
     const u64* image_hashes = prepared ? prepared->image_hashes : local_hashes.data();
+#ifdef __ANDROID__
+    std::array<AmdGpu::Image, TextureSet::MaxImages> local_sharps;
+    const auto* sharps = prepared ? prepared->image_sharps : local_sharps.data();
+#endif
     if (!prepared) {
         for (u32 i = 0; i < count; ++i) {
-            local_hashes[i] = ImageDescHash(stage.images[i].GetSharp(stage), stage.images[i]);
+            const auto sharp = stage.images[i].GetSharp(stage);
+            local_hashes[i] = ImageDescHash(sharp, stage.images[i]);
+#ifdef __ANDROID__
+            local_sharps[i] = sharp;
+#endif
         }
     }
     u64 key = XXH3_64bits_withSeed(image_hashes, count * sizeof(u64),
@@ -4731,11 +4796,17 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
     auto& set = texture_sets[key % texture_sets.size()];
     slot = &set;
     const u64 generation = texture_cache.MembershipGeneration();
-    const bool match = set.key == key && set.stage == &stage && set.count == count &&
+    bool match = set.key == key && set.stage == &stage && set.count == count &&
                        set.generation == generation &&
                        set.scene_generation == scene_targets->Generation() &&
                        std::equal(set.hashes.begin(), set.hashes.begin() + count,
                                   image_hashes);
+#ifdef __ANDROID__
+    const u64 mapping_generation = mapped_ranges_generation.load(std::memory_order_acquire);
+    // Hashes select the bucket, but descriptor bytes and mappings establish identity.
+    match = match && set.mapping_generation == mapping_generation &&
+            std::memcmp(set.sharps.data(), sharps, count * sizeof(AmdGpu::Image)) == 0;
+#endif
     if (!match) {
         ++texture_set_why[set.key != key ? 0 : set.generation != generation ? 1 : 3];
         ++texture_set_misses;
@@ -4745,6 +4816,10 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
         set.count = 0;
         set.generation = ~0ull;
         std::copy_n(image_hashes, count, set.hashes.begin());
+#ifdef __ANDROID__
+        set.mapping_generation = mapping_generation;
+        std::memcpy(set.sharps.data(), sharps, count * sizeof(AmdGpu::Image));
+#endif
         return false;
     }
     // Every image still has the backing its view belongs to and needs no refresh.
@@ -4757,7 +4832,11 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
         // Proxy entries need a current proxy; native entries of a proxied image go through
         // BindTextures, which may sample the proxy instead.
         const bool proxies_on = !BbToggle::Disabled(BbToggle::SampleSceneProxies);
-        if (image.backing != entry.backing || image.binding.needs_rebind ||
+        if (
+#ifdef __ANDROID__
+            !CanMemoizeAndroidTexture(image) ||
+#endif
+            image.backing != entry.backing || image.binding.needs_rebind ||
             image.binding.is_target || image.binding.force_general ||
             drive_aa->Redirects(entry.id) || !texture_cache.IsUpToDate(entry.id) ||
             (entry.proxy ? !proxies_on ||
@@ -5942,7 +6021,7 @@ void Rasterizer::NoteFrameStart() {
         profiler->BeginFrame();
     }
     const u64 frame = BbStats::gpu_frames.fetch_add(1, std::memory_order_relaxed) + 1;
-    GraphicsForensics::Snapshot(frame);
+    GraphicsForensics::Snapshot(frame, LocalTextureSetsEnabled());
     // BB_BUFFER_STATS=1: how many earlier frames the GPU has not finished when the GPU thread
     // starts a frame - the lag that decides whether guest memory can be read in place.
     static const bool stats = [] {

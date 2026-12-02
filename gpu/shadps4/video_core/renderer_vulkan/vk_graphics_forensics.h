@@ -49,10 +49,12 @@ inline bool Enabled() noexcept {
     }();
     return enabled;
 }
-inline void Snapshot(std::uint64_t frame) {
-    if (!Enabled() || (frame != 1 && frame % 240 != 0)) return;
+inline void Snapshot(std::uint64_t frame,
+                     bool local_texture_sets = GraphicsCompat::LocalTextureSets(
+                         std::getenv("BB_TEXTURE_SET_LOCAL"))) {
+    constexpr std::uint64_t interval = GraphicsCompat::AndroidBuild ? 1200 : 240;
+    if (!Enabled() || (frame != 1 && frame % interval != 0)) return;
     const char* ranges = std::getenv("BB_RANGE_BARRIERS");
-    const char* memos = std::getenv("BB_TEXTURE_SET_LOCAL");
     const char* cubes = std::getenv("BB_CUBE_LOD_RANGE");
     if (frame == 1) {
         std::printf("GPU_FORENSICS settings version=4 range_barriers=%d cube_lod=%d "
@@ -61,7 +63,7 @@ inline void Snapshot(std::uint64_t frame) {
                     "BB_CUBE_LOD_RANGE, BB_TEXTURE_SET_LOCAL)\n",
                     GraphicsCompat::RangeBarriers(ranges),
                     GraphicsCompat::CubeLodMode(cubes),
-                    GraphicsCompat::LocalTextureSets(memos), Enabled());
+                    local_texture_sets, Enabled());
     }
     std::printf("GPU_FORENSICS snapshot version=4 frame=%llu",
                 static_cast<unsigned long long>(frame));
