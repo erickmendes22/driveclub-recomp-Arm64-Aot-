@@ -148,7 +148,7 @@ public:
     Frame* PrepareLastFrame();
 
 private:
-    Frame* GetRenderFrame(vk::Extent2D size = {});
+    Frame* GetRenderFrame();
 
     void RecreateFrame(Frame* frame, u32 width, u32 height);
     /// bbport: the first `count` images frame generation writes for `frame` (its size), made

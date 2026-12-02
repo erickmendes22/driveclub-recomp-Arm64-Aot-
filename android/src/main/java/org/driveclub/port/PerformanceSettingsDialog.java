@@ -6,7 +6,6 @@ import android.graphics.Typeface;
 import android.view.View;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
-import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.LinearLayout;
 import android.widget.RadioButton;
@@ -15,7 +14,7 @@ import android.widget.ScrollView;
 import android.widget.Spinner;
 import android.widget.TextView;
 
-/** Edits locally prepared patches and runtime graphics options. */
+/** Edits only options implemented by the local patch compiler. */
 final class PerformanceSettingsDialog {
     interface Apply { void apply(PerformanceSettings settings); }
 
@@ -27,9 +26,6 @@ final class PerformanceSettingsDialog {
         form.setPadding(padding, Math.round(8 * density), padding, Math.round(16 * density));
         ScrollView scroll = new ScrollView(activity);
         scroll.addView(form);
-        Button target60 = new Button(activity);
-        target60.setText("Preencher perfil Meta 60 FPS");
-        form.addView(target60);
         label(form, "Limite e cadência", true);
         RadioGroup modes = new RadioGroup(activity);
         String[] frames = {"30 FPS · original", "60 FPS · cadência fixa", "Desbloqueado · experimental",
@@ -79,24 +75,13 @@ final class PerformanceSettingsDialog {
         label(form, "Imagem entregue pelo jogo. A superfície da tela pode ter outro tamanho.", false);
 
         CheckBox blur = checkbox(form, "Desativar desfoque de movimento e de profundidade", current.disableMotionBlur);
-        CheckBox drawWork = checkbox(form, "Reduzir carga de desenho", current.reduceDrawWork);
-        label(form, "Usa a distância de visibilidade original para cenário e sombras. No modo SDR, compõe a imagem no tamanho da saída do jogo.", false);
-        target60.setOnClickListener(clicked -> {
-            modes.check(ids[PerformanceSettings.VARIABLE]);
-            limit.setSelection(java.util.Arrays.binarySearch(PerformanceSettings.VARIABLE_FPS_LIMITS, 60));
-            internal.setSelection(java.util.Arrays.binarySearch(PerformanceSettings.INTERNAL_HEIGHTS, 540));
-            output.setSelection(java.util.Arrays.binarySearch(PerformanceSettings.OUTPUT_HEIGHTS, 720));
-            blur.setChecked(true);
-            drawWork.setChecked(true);
-            scroll.smoothScrollTo(0, modes.getTop());
-        });
         label(form, "Modo foto", true);
         label(form, "As duas opções abaixo afetam somente o modo foto.", false);
         CheckBox photoProcessing = checkbox(form, "Modo foto: desativar processamento adicional", current.disablePhotomodeProcessing);
         label(form, "Reduz o processamento do modo foto e pode mudar a aparência da captura.", false);
         CheckBox photoCamera = checkbox(form, "Modo foto: liberar limites da câmera", current.freePhotomodeCamera);
         label(form, "Remove os limites de distância, altura e colisão da câmera do modo foto.", false);
-        label(form, "As opções valem na próxima abertura do jogo. Mudanças de resolução, cadência e patches são preparadas neste aparelho.", false);
+        label(form, "Ao aplicar, o aplicativo prepara os patches neste aparelho. As opções valem na próxima abertura do jogo.", false);
         return new AlertDialog.Builder(activity).setTitle("Gráficos e desempenho").setView(scroll)
                 .setNegativeButton("Cancelar", null)
                 .setPositiveButton("Aplicar", (dialog, which) -> {
@@ -106,7 +91,7 @@ final class PerformanceSettingsDialog {
                             PerformanceSettings.INTERNAL_HEIGHTS[internal.getSelectedItemPosition()],
                             PerformanceSettings.OUTPUT_HEIGHTS[output.getSelectedItemPosition()], blur.isChecked(),
                             PerformanceSettings.VARIABLE_FPS_LIMITS[limit.getSelectedItemPosition()],
-                            photoProcessing.isChecked(), photoCamera.isChecked(), drawWork.isChecked()));
+                            photoProcessing.isChecked(), photoCamera.isChecked()));
                 }).create();
     }
 

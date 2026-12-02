@@ -514,7 +514,7 @@ bool PersistentSrtInfo::Deserialize(Serialization::Archive& ar) {
     srt.Read(this, sizeof(*this));
 
     if (walker_func_size) {
-        walker_func = RegisterWalkerCode(ar.CurrPtr(), walker_func_size);
+        walker_func = RegisterWalkerCode(ar.CurrPtr(), walker_func_size, flattened_bufsize_dw);
         ar.Advance(walker_func_size);
         if (!walker_func) {
             return false;

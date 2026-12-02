@@ -22,7 +22,6 @@ final class PerformanceSettings {
     static final int[] VARIABLE_FPS_LIMITS = {40, 45, 60, 90, 120};
     final int frameMode, internalHeight, outputHeight, variableFpsLimit;
     final boolean disableMotionBlur;
-    final boolean reduceDrawWork;
     /** Optional changes to photomode only; the driving camera is unchanged. */
     final boolean disablePhotomodeProcessing, freePhotomodeCamera;
 
@@ -32,13 +31,6 @@ final class PerformanceSettings {
 
     PerformanceSettings(int frameMode, int internalHeight, int outputHeight, boolean disableMotionBlur,
                         int variableFpsLimit, boolean disablePhotomodeProcessing, boolean freePhotomodeCamera) {
-        this(frameMode, internalHeight, outputHeight, disableMotionBlur, variableFpsLimit,
-                disablePhotomodeProcessing, freePhotomodeCamera, false);
-    }
-
-    PerformanceSettings(int frameMode, int internalHeight, int outputHeight, boolean disableMotionBlur,
-                        int variableFpsLimit, boolean disablePhotomodeProcessing,
-                        boolean freePhotomodeCamera, boolean reduceDrawWork) {
         if (frameMode < ORIGINAL_30 || frameMode > VARIABLE
                 || !contains(INTERNAL_HEIGHTS, internalHeight) || !contains(OUTPUT_HEIGHTS, outputHeight)
                 || !contains(VARIABLE_FPS_LIMITS, variableFpsLimit))
@@ -50,7 +42,6 @@ final class PerformanceSettings {
         this.variableFpsLimit = variableFpsLimit;
         this.disablePhotomodeProcessing = disablePhotomodeProcessing;
         this.freePhotomodeCamera = freePhotomodeCamera;
-        this.reduceDrawWork = reduceDrawWork;
     }
 
     static PerformanceSettings defaults() { return new PerformanceSettings(ORIGINAL_30, 1080, 1080, false); }
@@ -61,8 +52,7 @@ final class PerformanceSettings {
             return new PerformanceSettings(prefs.getInt("frameMode", ORIGINAL_30),
                     prefs.getInt("internalHeight", 1080), prefs.getInt("outputHeight", 1080),
                     prefs.getBoolean("disableMotionBlur", false), prefs.getInt("variableFpsLimit", 60),
-                    prefs.getBoolean("disablePhotomodeProcessing", false), prefs.getBoolean("freePhotomodeCamera", false),
-                    prefs.getBoolean("reduceDrawWork", false));
+                    prefs.getBoolean("disablePhotomodeProcessing", false), prefs.getBoolean("freePhotomodeCamera", false));
         } catch (ClassCastException | IllegalArgumentException invalid) { return defaults(); }
     }
 
@@ -71,12 +61,11 @@ final class PerformanceSettings {
                 .putInt("frameMode", frameMode).putInt("internalHeight", internalHeight)
                 .putInt("outputHeight", outputHeight).putBoolean("disableMotionBlur", disableMotionBlur)
                 .putInt("variableFpsLimit", variableFpsLimit).putBoolean("disablePhotomodeProcessing", disablePhotomodeProcessing)
-                .putBoolean("freePhotomodeCamera", freePhotomodeCamera)
-                .putBoolean("reduceDrawWork", reduceDrawWork).commit())
+                .putBoolean("freePhotomodeCamera", freePhotomodeCamera).commit())
             throw new IOException("Não foi possível salvar as opções de desempenho");
     }
 
-    /** Include prepared patches only. Draw workload is configured at runtime launch. */
+    /** Include every patch option; a HUD preference never invalidates a game generation. */
     String preparationKey() {
         return PATCH_SCHEMA + "\nframe_mode=" + frameMode + "\ninternal_height=" + internalHeight
                 + "\noutput_height=" + outputHeight + "\ndisable_motion_blur=" + (disableMotionBlur ? 1 : 0)
@@ -144,10 +133,7 @@ final class PerformanceSettings {
     String internalLabel() { return resolutionLabel(internalHeight); }
     String outputLabel() { return resolutionLabel(outputHeight); }
     static String resolutionLabel(int height) { return (height * 16 / 9) + " × " + height; }
-    String summary() {
-        return frameLabel() + "\nInterna " + internalLabel() + " · saída " + outputLabel()
-                + (reduceDrawWork ? "\nCarga de desenho reduzida" : "");
-    }
+    String summary() { return frameLabel() + "\nInterna " + internalLabel() + " · saída " + outputLabel(); }
     String effectsSummary() {
         return "Desfoque de movimento e profundidade: " + (disableMotionBlur ? "desativados" : "originais")
                 + "\nModo foto: processamento " + (disablePhotomodeProcessing ? "reduzido" : "original")

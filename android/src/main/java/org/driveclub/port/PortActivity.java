@@ -361,8 +361,7 @@ public final class PortActivity extends Activity {
 
     private void startGame() {
         if (prepared == null || preparing || packageBusy || driverBusy || !BuildConfig.GAME_RUNTIME) return;
-        PerformanceSettings settings = PerformanceSettings.read(this);
-        if (preparedSettings == null || !preparedSettings.samePatches(settings)) {
+        if (preparedSettings == null || !preparedSettings.samePatches(PerformanceSettings.read(this))) {
             prepareLocal(false);
             return;
         }
@@ -380,8 +379,7 @@ public final class PortActivity extends Activity {
         startActivity(new Intent(this, GameActivity.class).putExtra("prepared", prepared.toString())
                 .putExtra("base", library.folder(GameLibrary.BASE).toString())
                 .putExtra("update", library.effectiveUpdate().toString())
-                .putExtra("performance", preparedSettings.preparationKey())
-                .putExtra("reduceDrawWork", settings.reduceDrawWork));
+                .putExtra("performance", preparedSettings.preparationKey()));
     }
 
     private void folderCard(String title, String key, int request) {
@@ -567,15 +565,10 @@ public final class PortActivity extends Activity {
         PerformanceSettings current = PerformanceSettings.read(this);
         PerformanceSettingsDialog.create(this, current, selected -> {
             if (preparing || packageBusy) { notice("Desempenho", "Aguarde a operação atual terminar."); return; }
-            boolean patchChange = !current.samePatches(selected);
-            if (!patchChange && current.reduceDrawWork == selected.reduceDrawWork) return;
+            if (current.samePatches(selected)) return;
             try {
                 selected.save(this);
                 log.write("Desempenho", "Opções selecionadas: " + selected.summary());
-                if (!patchChange) {
-                    body();
-                    return;
-                }
                 prepared = null; preparedSettings = null;
                 setPreparation("Aplicando as opções de desempenho na preparação local…");
                 body();

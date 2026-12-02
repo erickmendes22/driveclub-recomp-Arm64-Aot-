@@ -20,6 +20,7 @@
 #include "core/emulator_settings.h"
 #include "sdl_window.h"
 #include "video_core/buffer_cache/buffer.h"
+#include "shader_recompiler/ir/passes/srt.h"
 #include "video_core/renderdoc.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/vk_anti_lag.h"
@@ -98,6 +99,9 @@ void ReportDrawBudget(const Scheduler::QueueTimingStats& timing, u64 submit_tick
     static auto previous_forced_flushes = forced_flushes;
     static auto previous_pass_splits = pass_splits;
     static auto previous_batch_limit = batch_limit;
+#if defined(ARCH_ARM64)
+    static auto previous_srt = Shader::ReadSrtWalkerStats();
+#endif
     static double previous_cpu_ms = CpuClockMs();
     static u32 frames = 0;
     static double prepare_total = 0.0, lease_total = 0.0, ahead_total = 0.0;
@@ -115,6 +119,9 @@ void ReportDrawBudget(const Scheduler::QueueTimingStats& timing, u64 submit_tick
         prepare_total = lease_total = ahead_total = 0.0;
     };
     if (batch_limit != previous_batch_limit) {
+#if defined(ARCH_ARM64)
+        previous_srt = Shader::ReadSrtWalkerStats();
+#endif
         start_window(CpuClockMs());
         return;
     }
@@ -148,6 +155,21 @@ void ReportDrawBudget(const Scheduler::QueueTimingStats& timing, u64 submit_tick
                 double(forced_flushes - previous_forced_flushes) / frames,
                 double(pass_splits - previous_pass_splits) / frames,
                 double(draw_calls - previous_draw_calls) / frames);
+#if defined(ARCH_ARM64)
+    const auto srt = Shader::ReadSrtWalkerStats();
+    const u64 checks = srt.checks - previous_srt.checks;
+    std::printf("PERF_SRT native/frame=%.2f interpreter/frame=%.2f checks=%llu fallbacks=%llu "
+                "native_us/check=%.3f interpreter_us/check=%.3f\n",
+                double(srt.native_calls - previous_srt.native_calls) / frames,
+                double(srt.interpreted_calls - previous_srt.interpreted_calls) / frames,
+                static_cast<unsigned long long>(checks),
+                static_cast<unsigned long long>(srt.fallbacks - previous_srt.fallbacks),
+                checks ? double(srt.native_check_ns - previous_srt.native_check_ns) /
+                             double(checks) / 1000.0 : -1.0,
+                checks ? double(srt.interpreter_check_ns - previous_srt.interpreter_check_ns) /
+                             double(checks) / 1000.0 : -1.0);
+    previous_srt = srt;
+#endif
     start_window(cpu_ms);
 }
 #endif
@@ -777,22 +799,11 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     }
 
 #ifdef __ANDROID__
-    static const bool reduce_draw_work = [] {
-        const char* env = std::getenv("BB_ANDROID_REDUCE_DRAW_WORK");
-        return env && env[0] == '1';
-    }();
-    static const bool neural_enabled = BbNeural::Snapshot().enabled;
-    const bool requires_display_size = hdr_output || GameHdr() || fsr_settings.enable ||
-                                       frame_generator->Wanted() || upscaled ||
-                                       BbSettings::Get().aa_mode != BbSettings::AaOff || neural_enabled;
-    const vk::Extent2D composition = GraphicsCompat::CanComposeAtSourceSize(
-        reduce_draw_work, requires_display_size, src_w, src_h,
-        expected_frame_width, expected_frame_height) ? vk::Extent2D{src_w, src_h} : vk::Extent2D{};
     const auto lease_start = FrameClock::now();
-    Frame* frame = GetRenderFrame(composition);
-    const auto lease_end = FrameClock::now();
-#else
+#endif
     Frame* frame = GetRenderFrame();
+#ifdef __ANDROID__
+    const auto lease_end = FrameClock::now();
 #endif
     // bbport: the accepted flip identity is authoritative (zero at startup is intentional);
     // the live counter is what a frame with no accepted flip falls back to.
@@ -2118,7 +2129,7 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool noti
     return true;
 }
 
-Frame* Presenter::GetRenderFrame(vk::Extent2D size) {
+Frame* Presenter::GetRenderFrame() {
     // Wait for free presentation frames
     Frame* frame;
     {
@@ -2152,12 +2163,9 @@ Frame* Presenter::GetRenderFrame(vk::Extent2D size) {
         }
     }
 
-    if (!size.width || !size.height) {
-        size = vk::Extent2D{expected_frame_width, expected_frame_height};
-    }
-    if (frame->width != size.width || frame->height != size.height ||
+    if (frame->width != expected_frame_width || frame->height != expected_frame_height ||
         frame->is_hdr != GameHdr() || (hdr_output && !frame->hdr_image)) {
-        RecreateFrame(frame, size.width, size.height);
+        RecreateFrame(frame, expected_frame_width, expected_frame_height);
     }
 
     return frame;
