@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -38,8 +39,8 @@ struct TilingInfo {
 };
 
 TileManager::TileManager(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
-                         Vulkan::Runtime& runtime_, StreamBuffer& stream_buffer_)
-    : instance{instance_}, scheduler{scheduler_}, runtime{runtime_}, stream_buffer{stream_buffer_} {
+                         Vulkan::Runtime& runtime_, BufferCache& buffer_cache_)
+    : instance{instance_}, scheduler{scheduler_}, runtime{runtime_}, buffer_cache{buffer_cache_} {
     const auto device = instance.GetDevice();
     const std::array<vk::DescriptorSetLayoutBinding, 3> bindings = {{
         {
@@ -253,9 +254,11 @@ std::pair<const Buffer*, u64> TileManager::DetileImage(const VideoCore::Buffer* 
                    dispatch->bytes <= in_buffer->size_bytes - in_offset,
                "Invalid detiling mip range");
 
+    const auto [params_buffer, params_offset] =
+        buffer_cache.CopyToStream(&params, sizeof(params), instance.UniformMinAlignment());
     const vk::DescriptorBufferInfo params_buffer_info{
-        .buffer = stream_buffer.Handle(),
-        .offset = stream_buffer.Copy(&params, sizeof(params), instance.UniformMinAlignment()),
+        .buffer = params_buffer->Handle(),
+        .offset = params_offset,
         .range = sizeof(params),
     };
 
@@ -283,7 +286,7 @@ std::pair<const Buffer*, u64> TileManager::DetileImage(const VideoCore::Buffer* 
     runtime.AccessBuffer(in_buffer, in_offset, dispatch->bytes,
                          vk::PipelineStageFlagBits2::eComputeShader,
                          vk::AccessFlagBits2::eShaderRead);
-    runtime.AccessBuffer(&stream_buffer, params_buffer_info.offset, params_buffer_info.range,
+    runtime.AccessBuffer(params_buffer, params_buffer_info.offset, params_buffer_info.range,
                          vk::PipelineStageFlagBits2::eComputeShader,
                          vk::AccessFlagBits2::eUniformRead);
     runtime.AccessBuffer(staging.buffer, staging.offset, dispatch->bytes,
@@ -331,9 +334,11 @@ void TileManager::TileImage(Image& in_image, std::span<vk::BufferImageCopy> buff
                    dispatch->bytes <= out_buffer->size_bytes - out_offset,
                "Invalid tiling mip range");
 
+    const auto [params_buffer, params_offset] =
+        buffer_cache.CopyToStream(&params, sizeof(params), instance.UniformMinAlignment());
     const vk::DescriptorBufferInfo params_buffer_info{
-        .buffer = stream_buffer.Handle(),
-        .offset = stream_buffer.Copy(&params, sizeof(params), instance.UniformMinAlignment()),
+        .buffer = params_buffer->Handle(),
+        .offset = params_offset,
         .range = sizeof(params),
     };
 
@@ -373,7 +378,7 @@ void TileManager::TileImage(Image& in_image, std::span<vk::BufferImageCopy> buff
     runtime.AccessBuffer(staging_buffer, staging_offset, dispatch->bytes,
                          vk::PipelineStageFlagBits2::eComputeShader,
                          vk::AccessFlagBits2::eShaderRead);
-    runtime.AccessBuffer(&stream_buffer, params_buffer_info.offset, params_buffer_info.range,
+    runtime.AccessBuffer(params_buffer, params_buffer_info.offset, params_buffer_info.range,
                          vk::PipelineStageFlagBits2::eComputeShader,
                          vk::AccessFlagBits2::eUniformRead);
     runtime.AccessBuffer(out_buffer, out_offset, dispatch->bytes,

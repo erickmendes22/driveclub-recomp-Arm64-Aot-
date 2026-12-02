@@ -3780,18 +3780,16 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 // copy that reads the count into memory waits for that shader.
                 bound_buffers.emplace_back(gds_buf, 0, gds_buf->SizeBytes(), desc.is_written);
             } else if (desc.buffer_type == Shader::BufferType::Flatbuf) {
-                auto& vk_buffer = buffer_cache.GetStreamBuffer();
                 const u32 ubo_size = stage.FlatUserData().size() * sizeof(u32);
-                const u64 offset =
-                    vk_buffer.Copy(stage.FlatUserData().data(), ubo_size, alignment);
-                buffer_infos.emplace_back(vk_buffer.Handle(), offset, ubo_size);
+                const auto [buffer, offset] =
+                    buffer_cache.CopyToStream(stage.FlatUserData().data(), ubo_size, alignment);
+                buffer_infos.emplace_back(buffer->Handle(), offset, ubo_size);
             } else if (desc.buffer_type == Shader::BufferType::ClipPlanes) {
                 // Permutations compiled without enabled planes never read the buffer, so the
                 // declared binding is satisfied with a null descriptor instead of a copy.
                 if (Regs().clipper_control.user_clip_plane_enable == 0) {
                     buffer_infos.emplace_back(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
                 } else {
-                    auto& vk_buffer = buffer_cache.GetStreamBuffer();
                     std::array<float, AmdGpu::NUM_CLIP_PLANES * 4> planes{};
                     for (u32 i = 0; i < AmdGpu::NUM_CLIP_PLANES; ++i) {
                         const auto& plane = Regs().clip_user_data[i];
@@ -3801,8 +3799,9 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                         planes[i * 4 + 3] = std::bit_cast<float>(plane.data_w);
                     }
                     const u32 ubo_size = static_cast<u32>(sizeof(planes));
-                    const u64 offset = vk_buffer.Copy(planes.data(), ubo_size, alignment);
-                    buffer_infos.emplace_back(vk_buffer.Handle(), offset, ubo_size);
+                    const auto [buffer, offset] =
+                        buffer_cache.CopyToStream(planes.data(), ubo_size, alignment);
+                    buffer_infos.emplace_back(buffer->Handle(), offset, ubo_size);
                 }
             } else if (desc.buffer_type == Shader::BufferType::BdaPagetable) {
                 const auto* bda_buffer = buffer_cache.GetBdaPageTableBuffer();
@@ -3820,13 +3819,12 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                                                           true);
                 bound_buffers.emplace_back(fault_buffer, 0, fault_buffer->SizeBytes(), true);
             } else if (desc.buffer_type == Shader::BufferType::SharedMemory) {
-                auto& lds_buffer = buffer_cache.GetStreamBuffer();
                 const auto& cs_program = CsRegs();
                 const auto lds_size = cs_program.SharedMemSize() * cs_program.NumWorkgroups();
-                const auto [data, offset] = lds_buffer.Map(lds_size, alignment);
+                const auto [buffer, data, offset] = buffer_cache.MapStream(lds_size, alignment);
                 std::memset(data, 0, lds_size);
-                lds_buffer.Commit();
-                buffer_infos.emplace_back(lds_buffer.Handle(), offset, lds_size);
+                buffer->Commit();
+                buffer_infos.emplace_back(buffer->Handle(), offset, lds_size);
             } else {
                 UNREACHABLE_MSG("Unexpected buffer type {}", u32(desc.buffer_type));
             }
@@ -3880,9 +3878,8 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                     std::array<float, DriveMotionBlur::Bytes / sizeof(float)> shadow;
                     memory->CopySparseMemory(vsharp.base_address, reinterpret_cast<u8*>(shadow.data()), size);
                     if (CorrectMotionBlur(stage, shadow.data(), size)) {
-                        auto& stream = buffer_cache.GetStreamBuffer();
-                        offset = stream.Copy(shadow.data(), size, alignment);
-                        buffer = &stream;
+                        std::tie(buffer, offset) =
+                            buffer_cache.CopyToStream(shadow.data(), size, alignment);
                     }
                 }
                 // DriveClub reads hardware HTILE for local-light/probe culling. Vulkan depth

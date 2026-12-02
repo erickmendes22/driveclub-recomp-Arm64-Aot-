@@ -16,8 +16,8 @@ android {
         applicationId 'org.driveclub.port'
         minSdk 30
         targetSdk 35
-        versionCode 35
-        versionName '0.35'
+        versionCode 36
+        versionName '0.36'
         testInstrumentationRunner 'android.test.InstrumentationTestRunner'
         buildConfigField 'boolean', 'GAME_RUNTIME', (providers.gradleProperty('launcherTestAbi').getOrElse('arm64-v8a') == 'arm64-v8a').toString()
         externalNativeBuild { cmake { arguments '-DANDROID_STL=c++_shared', '-DCMAKE_BUILD_TYPE=Release' } }

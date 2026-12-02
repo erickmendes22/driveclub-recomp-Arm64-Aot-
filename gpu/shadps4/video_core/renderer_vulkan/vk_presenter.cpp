@@ -152,18 +152,25 @@ public:
     void Reset() {
         ReadCounters(phase_previous, BbAndroidPerf::phases);
         ReadCounters(wait_previous, BbAndroidPerf::timeline_waits);
+        ReadCounters(pipe_previous, BbAndroidPerf::pipe_waits);
+        spill_bytes = BbAndroidPerf::stream_spill_bytes.load(std::memory_order_relaxed);
+        spills = BbAndroidPerf::stream_spills.load(std::memory_order_relaxed);
         threads = ReadThreadCpu();
     }
 
     void Report(u32 frames) {
         constexpr std::array phase_labels{
             "graphics_lookup", "compute_lookup", "draw_packet", "targets", "resources",
-            "rendering", "draw_pipe_drain", "recorder_join", "guest_upload_wait",
+            "rendering", "draw_pipe_drain", "draw_pipe_park", "recorder_join", "guest_upload_wait",
             "stencil_transfer_cpu", "depth_transfer_cpu",
         };
         constexpr std::array wait_labels{
             "other", "guest_buffer_read", "guest_fault_read", "ahead", "finish",
-            "submitted", "image_download", "gds_store", "present_source",
+            "submitted", "image_download", "gds_store", "present_source", "stream_recycle",
+        };
+        constexpr std::array pipe_labels{
+            "const_ram", "commands", "compute", "submit", "draw", "rasterizer",
+            "pm4", "memory_order", "ring_space",
         };
         fmt::memory_buffer log;
         auto out = std::back_inserter(log);
@@ -171,6 +178,14 @@ public:
         AppendCounters(log, phase_previous, BbAndroidPerf::phases, phase_labels, frames);
         fmt::format_to(out, "\nPERF_TIMELINE frames={} wait_wall_ms/frame", frames);
         AppendCounters(log, wait_previous, BbAndroidPerf::timeline_waits, wait_labels, frames);
+        fmt::format_to(out, "\nPERF_PIPE frames={} wait_wall_ms/frame", frames);
+        AppendCounters(log, pipe_previous, BbAndroidPerf::pipe_waits, pipe_labels, frames);
+        const u64 current_spills = BbAndroidPerf::stream_spills.load(std::memory_order_relaxed);
+        const u64 current_bytes = BbAndroidPerf::stream_spill_bytes.load(std::memory_order_relaxed);
+        fmt::format_to(out, " stream_spills={} stream_spill_bytes={}",
+                       current_spills - spills, current_bytes - spill_bytes);
+        spills = current_spills;
+        spill_bytes = current_bytes;
 
         auto current = ReadThreadCpu();
         std::vector<ThreadCpu> deltas;
@@ -240,6 +255,9 @@ private:
 
     std::array<Value, BbAndroidPerf::PhaseCount> phase_previous{};
     std::array<Value, BbAndroidPerf::timeline_waits.size()> wait_previous{};
+    std::array<Value, BbAndroidPerf::PipeReasonCount> pipe_previous{};
+    u64 spill_bytes{};
+    u64 spills{};
     ThreadSnapshot threads;
 };
 

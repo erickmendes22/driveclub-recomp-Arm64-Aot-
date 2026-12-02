@@ -106,6 +106,7 @@ struct StreamBuffer : Buffer {
     std::optional<u64> Reserve(u64, u64) { return 0; }
     std::pair<u8*, u64> Map(u64, u64) { return {mapped_data.data(), 0}; }
     void Commit() {}
+    void CommitDeferred() {}
 };
 struct RangeSet { void Add(VAddr, u32) {} void Mark(VAddr, u32) {} };
 struct BufferCache {
@@ -115,6 +116,11 @@ struct BufferCache {
     Memory backing;
     Memory* memory = &backing;
     StreamBuffer stream_buffer;
+    struct StreamMapping { StreamBuffer* buffer; u8* data; u64 offset; };
+    StreamMapping MapStream(u64 size, u64 alignment) {
+        const auto [data, offset] = stream_buffer.Map(size, alignment);
+        return {&stream_buffer, data, offset};
+    }
     Buffer arena;
     RangeSet gpu_modified_ranges, gpu_byte_map;
     u32 block_shift = 14;

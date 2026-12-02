@@ -154,6 +154,11 @@ struct StreamBuffer : public Buffer {
     /// Ensures that reserved bytes of memory are available to the GPU.
     void Commit();
 
+    /// Claim a mapped region now, with the host write and flush done by the copy worker.
+    void CommitDeferred() {
+        AdvanceAndWatch();
+    }
+
     /// Reserves and commits a region in one step.
     std::optional<u64> Reserve(u64 size, u64 alignment = 0, bool allow_wait = true);
 

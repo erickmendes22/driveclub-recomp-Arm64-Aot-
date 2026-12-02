@@ -76,10 +76,16 @@ public:
         return fault_manager->GetFaultBuffer();
     }
 
-    /// Retrieves the stream buffer.
-    StreamBuffer& GetStreamBuffer() noexcept {
-        return stream_buffer;
-    }
+    struct StreamMapping {
+        StreamBuffer* buffer;
+        u8* data;
+        u64 offset;
+    };
+
+    /// Host-written transient data. The actual buffer must travel with its offset.
+    [[nodiscard]] StreamMapping MapStream(u64 size, u64 alignment);
+    [[nodiscard]] std::pair<const Buffer*, u64> CopyToStream(const void* data, u64 size,
+                                                            u64 alignment);
 
     /// bbport: whether the GPU wrote (or a download is under way for) any byte of the range: a guest read of
     /// other bytes on the same protected pages needs no download (BB_FAULT_EMULATE). Any thread, lock-free.
@@ -272,6 +278,10 @@ private:
     std::unique_ptr<MemoryTracker> memory_tracker;
 
     StreamBuffer stream_buffer;
+#ifdef __ANDROID__
+    std::array<std::unique_ptr<StreamBuffer>, 2> spill_buffers{};
+    size_t unavailable_spills{};
+#endif
     Buffer gds_buffer;
     RangeSet gpu_modified_ranges;
 

@@ -21,6 +21,10 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#ifdef __ANDROID__
+#include <condition_variable>
+#include <mutex>
+#endif
 #include <memory>
 #include <thread>
 #include "bbport_cpu.h"
@@ -115,23 +119,35 @@ public:
         ++drains_by_reason[slot];
         const u64 start = BbCpu::Cycles();
         const auto wall = std::chrono::steady_clock::now();
-        bool reported = false;
-        for (u32 spins = 0; consumed.load(std::memory_order_acquire) != head; ++spins) {
-            if (spins < 4096) {
-                BbCpu::Pause();
-            } else {
-                std::this_thread::yield();
-                // bbport: a recording thread stuck for 2 s (a GPU hang inside it) is reported once, with the
-                // reason of this drain, so a freeze leaves a trace in the log.
-                if (!reported && !(spins & 1023) && std::chrono::steady_clock::now() - wall > std::chrono::seconds(2)) {
-                    reported = true;
-                    std::printf("Draw pipe: the recording thread has not finished its packets for 2 s (drain reason "
-                                "%u, %llu ring bytes queued)\n",
-                                reason, static_cast<unsigned long long>(head - consumed.load()));
-                    std::fflush(stdout);
+#ifdef __ANDROID__
+        if (ParkEnabled()) {
+            WaitForPosition(head, reason);
+        } else
+#endif
+        {
+            bool reported = false;
+            for (u32 spins = 0; consumed.load(std::memory_order_acquire) != head; ++spins) {
+                if (spins < 4096) {
+                    BbCpu::Pause();
+                } else {
+                    std::this_thread::yield();
+                    // bbport: a recording thread stuck for 2 s (a GPU hang inside it) is reported once, with the
+                    // reason of this drain, so a freeze leaves a trace in the log.
+                    if (!reported && !(spins & 1023) && std::chrono::steady_clock::now() - wall > std::chrono::seconds(2)) {
+                        reported = true;
+                        std::printf("Draw pipe: the recording thread has not finished its packets for 2 s (drain reason "
+                                    "%u, %llu ring bytes queued)\n",
+                                    reason, static_cast<unsigned long long>(head - consumed.load()));
+                        std::fflush(stdout);
+                    }
                 }
             }
         }
+#ifdef __ANDROID__
+        const u32 bucket = reason >= ReasonConstRam && reason < NumReasons
+                               ? reason - ReasonConstRam : u32(BbAndroidPerf::PipePm4);
+        BbAndroidPerf::Add(BbAndroidPerf::pipe_waits[bucket], BbAndroidPerf::Clock::now() - wall);
+#endif
         const u64 waited = BbCpu::Cycles() - start;
         drain_cycles += waited;
         cycles_by_reason[slot] += waited;
@@ -151,6 +167,15 @@ public:
             return;
         }
         [[maybe_unused]] BbAndroidPerf::Scope<BbAndroidPerf::DrawPipeDrain, 1> timing;
+#ifdef __ANDROID__
+        if (ParkEnabled()) {
+            const auto started = BbAndroidPerf::Clock::now();
+            WaitForPosition(position, ReasonRasterizer);
+            BbAndroidPerf::Add(BbAndroidPerf::pipe_waits[BbAndroidPerf::PipeMemory],
+                               BbAndroidPerf::Clock::now() - started);
+            return;
+        }
+#endif
         for (u32 spins = 1; !Reached(position); ++spins) {
             BbCpu::Pause();
             if (!(spins & 1023)) {
@@ -187,7 +212,71 @@ private:
         return (size + 63) & ~63u;
     }
 
+#ifdef __ANDROID__
+    static bool ParkEnabled() {
+        static const bool enabled = [] {
+            const char* setting = std::getenv("BB_ANDROID_PIPE_PARK");
+            return !(setting && setting[0] == '0');
+        }();
+        return enabled;
+    }
+
+    // Only the producer parks. Sequentially consistent publication and the
+    // recheck under the mutex cover the race with the consumer reaching target
+    // before it notices the waiter. The consumer signals only at that target.
+    void WaitForPosition(u64 position, u32 reason) {
+        for (u32 spins = 0; spins < 64; ++spins) {
+            if (Reached(position)) {
+                return;
+            }
+            BbCpu::Pause();
+        }
+        BbAndroidPerf::Scope<BbAndroidPerf::DrawPipePark, 1> timing;
+        std::unique_lock lock{progress_mutex};
+        wait_position.store(position, std::memory_order_seq_cst);
+        const auto reached = [&] { return consumed.load(std::memory_order_seq_cst) >= position; };
+        bool reported = false;
+        while (!progress_cv.wait_for(lock, std::chrono::seconds(2), reached)) {
+            if (!reported) {
+                reported = true;
+                std::printf("Draw pipe: the recording thread has not reached %llu for 2 s "
+                            "(reason %u)\n", static_cast<unsigned long long>(position), reason);
+                std::fflush(stdout);
+            }
+        }
+        wait_position.store(0, std::memory_order_seq_cst);
+    }
+#endif
+
+    void PublishConsumed(u64 at) {
+#ifdef __ANDROID__
+        if (ParkEnabled()) {
+            consumed.store(at, std::memory_order_seq_cst);
+            const u64 goal = wait_position.load(std::memory_order_seq_cst);
+            if (goal && at >= goal) {
+                std::scoped_lock lock{progress_mutex};
+                // A new wait may have started while the consumer got the mutex.
+                if (wait_position.load(std::memory_order_relaxed) == goal) {
+                    wait_position.store(0, std::memory_order_relaxed);
+                    progress_cv.notify_one();
+                }
+            }
+            return;
+        }
+#endif
+        consumed.store(at, std::memory_order_release);
+    }
+
     void WaitForSpace(u64 at, u64 size) {
+#ifdef __ANDROID__
+        if (ParkEnabled() && at + size - consumed.load(std::memory_order_acquire) > Capacity) {
+            const auto started = BbAndroidPerf::Clock::now();
+            WaitForPosition(at + size - Capacity, ReasonDraw);
+            BbAndroidPerf::Add(BbAndroidPerf::pipe_waits[BbAndroidPerf::PipeSpace],
+                               BbAndroidPerf::Clock::now() - started);
+            return;
+        }
+#endif
         while (at + size - consumed.load(std::memory_order_acquire) > Capacity) {
             BbCpu::Pause();
         }
@@ -238,7 +327,7 @@ private:
             const auto* header = reinterpret_cast<const Header*>(ring.get() + at % Capacity);
             if (header->size == 0) {
                 at += Capacity - at % Capacity;
-                consumed.store(at, std::memory_order_release);
+                PublishConsumed(at);
                 continue;
             }
             const u64 start = BbCpu::Cycles();
@@ -259,7 +348,7 @@ private:
             if (published.load(std::memory_order_acquire) == at) {
                 BbCopy::FlushBatch();
             }
-            consumed.store(at, std::memory_order_release);
+            PublishConsumed(at);
         }
     }
 
@@ -274,6 +363,11 @@ private:
     alignas(64) std::atomic<u32> wake{0};
     std::atomic<bool> sleeping{false};
     std::atomic<u32> stage_b_tid{0};
+#ifdef __ANDROID__
+    alignas(64) std::atomic<u64> wait_position{};
+    std::mutex progress_mutex;
+    std::condition_variable progress_cv;
+#endif
     std::jthread thread;
 };
 

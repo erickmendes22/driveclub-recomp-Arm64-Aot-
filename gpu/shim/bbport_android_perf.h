@@ -19,6 +19,7 @@ enum Phase {
     Resources,
     Rendering,
     DrawPipeDrain,
+    DrawPipePark,
     RecorderJoin,
     GuestUploads,
     StencilTransfer,
@@ -33,7 +34,12 @@ struct Counter {
     std::atomic<std::uint64_t> samples{};
 };
 inline std::array<Counter, PhaseCount> phases;
-inline std::array<Counter, 9> timeline_waits;
+inline std::array<Counter, 10> timeline_waits;
+enum PipeReason { PipeConstRam, PipeCommands, PipeCompute, PipeSubmit, PipeDraw,
+                  PipeRasterizer, PipePm4, PipeMemory, PipeSpace, PipeReasonCount };
+inline std::array<Counter, PipeReasonCount> pipe_waits;
+inline std::atomic<std::uint64_t> stream_spill_bytes{};
+inline std::atomic<std::uint64_t> stream_spills{};
 inline std::atomic<bool> enabled{};
 
 // Publish time before count so a snapshot that sees a new sample also sees its time.

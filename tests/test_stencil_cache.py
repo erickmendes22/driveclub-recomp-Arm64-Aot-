@@ -72,6 +72,7 @@ def main():
         "PRODUCTION_FUNCTIONS": functions,
     }
     harness = r'''
+#include "bbport_android_perf.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -468,7 +469,8 @@ int main(){Test::Selection();Test::Writes();Test::Lifecycle();Test::Retirement()
         (tmp / "test.cpp").write_text(harness)
         subprocess.run([args.cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
                         "-Wno-unknown-pragmas", "-Wno-unused-value", "-Wno-unused-parameter",
-                        "-fno-strict-aliasing", "-I", str(tmp),
+                        "-fno-strict-aliasing",
+                        "-I", str(root / "gpu/shim"), "-I", str(tmp),
                         "-I", str(root / "gpu/shadps4"), "-I", str(headers),
                         str(tmp / "test.cpp"), "-o", str(tmp / "test")], check=True)
         subprocess.run([str(tmp / "test")], check=True)

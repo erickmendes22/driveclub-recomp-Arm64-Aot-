@@ -16,6 +16,7 @@
 #include <cstring>
 #include <string>
 #include <magic_enum/magic_enum.hpp>
+#include "bbport_android_perf.h"
 #include "bbport_copy.h"
 #include "bbport_toggles.h"
 #include "bbport_frametrace.h"
@@ -1295,7 +1296,59 @@ void BufferCache::ApplyQueuedStores() {
     stores.clear();
 }
 
+BufferCache::StreamMapping BufferCache::MapStream(u64 size, u64 alignment) {
+#ifdef __ANDROID__
+    static const bool spill_enabled = [] {
+        const char* setting = std::getenv("BB_ANDROID_STREAM_SPILL");
+        return !(setting && setting[0] == '0');
+    }();
+    constexpr u64 spill_size = 8_MB;
+    if (spill_enabled && size <= spill_size) {
+        if (const auto [data, offset] = stream_buffer.Map(size, alignment, false); data) {
+            return {&stream_buffer, data, offset};
+        }
+        for (size_t i = 0; i < spill_buffers.size(); ++i) {
+            auto& spill = spill_buffers[i];
+            if (!spill && !(unavailable_spills & (size_t{1} << i))) {
+                auto candidate = std::make_unique<StreamBuffer>(
+                    instance, scheduler, MemoryType::Stream, spill_size);
+                if (candidate->mapped_data.empty()) {
+                    unavailable_spills |= size_t{1} << i;
+                    break;
+                }
+                spill = std::move(candidate);
+            }
+            if (spill) {
+                if (const auto [data, offset] = spill->Map(size, alignment, false); data) {
+                    BbAndroidPerf::stream_spill_bytes.fetch_add(size, std::memory_order_relaxed);
+                    BbAndroidPerf::stream_spills.fetch_add(1, std::memory_order_relaxed);
+                    return {spill.get(), data, offset};
+                }
+            }
+        }
+    }
+#endif
+    const auto [data, offset] = stream_buffer.Map(size, alignment);
+    ASSERT_MSG(data, "Failed to map {:#x} bytes in the stream buffer", size);
+    return {&stream_buffer, data, offset};
+}
+
+std::pair<const Buffer*, u64> BufferCache::CopyToStream(const void* source, u64 size,
+                                                       u64 alignment) {
+    const auto [buffer, data, offset] = MapStream(size, alignment);
+    std::memcpy(data, source, size);
+    buffer->Commit();
+    return {buffer, offset};
+}
+
 bool BufferCache::IsHostWrittenBuffer(const Buffer* buffer) const noexcept {
+#ifdef __ANDROID__
+    for (const auto& spill : spill_buffers) {
+        if (spill && buffer == spill.get()) {
+            return true;
+        }
+    }
+#endif
     return buffer == &stream_buffer;
 }
 
@@ -1322,24 +1375,22 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         }
         // bbport: the guest data is copied on a copy thread, started now; submission and
         // guest-visible fences wait for it (Scheduler::WaitHostCopies).
-        if (!stream_buffer.mapped_data.empty() &&
-            !BbToggle::Disabled(BbToggle::DeferredStreamCopies)) {
-            if (const auto offset = stream_buffer.Reserve(size, instance.UniformMinAlignment())) {
-                SmallGuestCopy({
-                    .run = &RunGuestCopy,
-                    .context = this,
-                    .source = device_addr,
-                    .destination = reinterpret_cast<u64>(stream_buffer.mapped_data.data() + *offset),
-                    .size = size,
-                    .extra = reinterpret_cast<u64>(static_cast<Buffer*>(&stream_buffer)),
-                });
-                return {&stream_buffer, *offset};
-            }
+        const auto [buffer, data, offset] = MapStream(size, instance.UniformMinAlignment());
+        if (!BbToggle::Disabled(BbToggle::DeferredStreamCopies)) {
+            buffer->CommitDeferred();
+            SmallGuestCopy({
+                .run = &RunGuestCopy,
+                .context = this,
+                .source = device_addr,
+                .destination = reinterpret_cast<u64>(data),
+                .size = size,
+                .extra = reinterpret_cast<u64>(static_cast<Buffer*>(buffer)),
+            });
+        } else {
+            memory->CopySparseMemory(device_addr, data, size);
+            buffer->Commit();
         }
-        const auto [data, offset] = stream_buffer.Map(size, instance.UniformMinAlignment());
-        memory->CopySparseMemory(device_addr, data, size);
-        stream_buffer.Commit();
-        return {&stream_buffer, offset};
+        return {buffer, offset};
     }
     const u64 first_block = device_addr >> block_shift;
     const u64 last_block = (device_addr + size - 1) >> block_shift;
