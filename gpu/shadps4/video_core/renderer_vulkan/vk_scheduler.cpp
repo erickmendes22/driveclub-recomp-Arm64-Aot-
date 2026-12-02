@@ -837,7 +837,7 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
 #endif
 
     if (prepare_submit) {
-        prepare_submit(signal_value);
+        prepare_submit(u64{signal_value});
     }
 #ifndef __ANDROID__
     if (on_submit) {
