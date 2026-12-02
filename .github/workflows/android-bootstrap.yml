@@ -11,6 +11,7 @@ on:
       - 'tests/test_guest_exit_aot.c'
       - 'tests/test_android_aot.cpp'
       - 'tests/TestAotBootCoverage.java'
+      - 'tests/TestAotEntryCoverage.java'
       - 'tests/test_aot_patch_trampoline.cpp'
       - 'tests/make_aot_patch_fixture.py'
       - 'tests/test_aot_masked_memory.c'
@@ -183,8 +184,9 @@ jobs:
       - name: Verify boot image executable padding and mandatory AOT entry coverage
         run: |
           mkdir -p out/aot-coverage-test
-          javac -d out/aot-coverage-test android/src/main/java/org/driveclub/port/AotBootImage.java android/src/main/java/org/driveclub/port/AotEntryCoverage.java tests/TestAotBootCoverage.java
+          javac -d out/aot-coverage-test android/src/main/java/org/driveclub/port/AotBootImage.java android/src/main/java/org/driveclub/port/AotEntryCoverage.java tests/TestAotBootCoverage.java tests/TestAotEntryCoverage.java
           java -cp out/aot-coverage-test org.driveclub.port.TestAotBootCoverage
+          java -cp out/aot-coverage-test org.driveclub.port.TestAotEntryCoverage
       - uses: android-actions/setup-android@v3
         with:
           packages: 'platforms;android-35 build-tools;35.0.0 ndk;29.0.14206865 cmake;3.31.6'

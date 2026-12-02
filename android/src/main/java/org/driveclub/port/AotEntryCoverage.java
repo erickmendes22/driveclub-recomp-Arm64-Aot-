@@ -38,22 +38,35 @@ final class AotEntryCoverage {
     }
 
     static void requireUnits(Path required, Path unitMap) throws IOException {
+        requireUnits(required, unitMap, -1);
+    }
+
+    static void requireUnits(Path required, Path unitMap, long expectedCount) throws IOException {
         TreeSet<Long> missing = new TreeSet<>(read(required));
-        boolean any = false;
+        long count = 0, previous = -1;
         try (BufferedReader input = Files.newBufferedReader(unitMap, StandardCharsets.US_ASCII)) {
             for (String line; (line = input.readLine()) != null;) {
                 if (!line.startsWith("unit ")) continue;
                 String[] fields = line.split("\\s+");
                 if (fields.length != 6) throw new IOException("Mapa AOT invalido: " + line);
                 try {
-                    long start = Long.decode(fields[1]), end = Long.decode(fields[2]);
-                    if (start < 0 || end <= start) throw new NumberFormatException();
+                    long start = Long.decode(fields[1]);
+                    // This is the compiler's preliminary UnitMeta.end, NOT the
+                    // final bbr_unit_end. emitTable normalizes end <= entry to
+                    // the next unit (or textEnd). Entry membership is sufficient;
+                    // the compiler also checks the final starts equal this map.
+                    Long.decode(fields[2]);
+                    if (start <= previous || start >= (512L << 20)) throw new NumberFormatException();
                     missing.remove(start);
-                    any = true;
+                    previous = start;
+                    ++count;
                 } catch (NumberFormatException bad) { throw new IOException("Mapa AOT invalido: " + line); }
             }
         }
-        if (!any) throw new IOException("Mapa de unidades AOT vazio");
+        if (count == 0) throw new IOException("Mapa de unidades AOT vazio");
+        if (expectedCount >= 0 && count != expectedCount) {
+            throw new IOException("Mapa AOT: " + count + " unidades; biblioteca: " + expectedCount);
+        }
         if (!missing.isEmpty()) {
             List<String> offsets = new ArrayList<>();
             for (long entry : missing) offsets.add(String.format(Locale.ROOT, "0x%x", entry));

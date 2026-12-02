@@ -30,6 +30,9 @@ final class LocalAot {
     private static final String READY = "aot-ready";
     private static final String LIBRARY = "libdriveclubaot.so";
     private static final String COMPILER_VERSION = "3-tlou-string";
+    // Compiler input/flags and static hooks are unchanged from 0.42.
+    // Bump this revision for codegen-affecting changes, not launcher-only fixes.
+    private static final int AOT_CACHE_REVISION = 42;
     private static final String[] BUNDLE = {
         "helpers-aarch64.o", "libbbcpu-stub.so", "libm.so", "libclang_rt.builtins-aarch64-android.a"
     };
@@ -78,15 +81,32 @@ final class LocalAot {
         String key = cacheKey(prep, compilerHash);
         Path work = Files.createDirectories(generation.getParent().resolve("aot").resolve(key));
         Path manifest = work.resolve("compiler.sha256");
-        try {
-            if (readText(manifest).trim().equals(compilerHash)) {
+        if (Files.isRegularFile(work.resolve(LIBRARY))) {
+            try {
+                boolean recover = Files.notExists(manifest);
+                if (!recover && !readText(manifest).trim().equals(compilerHash)) {
+                    throw new IOException("Identidade do compilador em cache mudou");
+                }
+                // Work's key already binds the compiler and all prepared input bytes.
+                // The static catalog is also checked before recovering an unpublished 0.42 result.
+                try (InputStream hooks = context.getAssets().open("aot/hooks-driveclub.txt")) {
+                    if (!hash(hooks).equals(hash(work.resolve("variants/hooks-driveclub.txt")))) {
+                        throw new IOException("Catalogo de hooks em cache mudou");
+                    }
+                }
+                // The old validator could throw AFTER successful linking and JSON
+                // publication, but BEFORE the manifest was written. Recover only
+                // a complete library with matching SHA, ABI, report and unit table.
                 long units = verifiedUnits(work);
+                if (recover) publish(manifest, compilerHash);
                 publish(generation.resolve(READY), key);
-                log.write("ARM64 AOT", "Cache local validado: " + units + " unidades, TSO desativado");
+                log.write("ARM64 AOT", (recover ? "Compilacao local recuperada sem recompilar: "
+                        : "Cache local validado: ") + units + " unidades, TSO desativado");
                 return;
+            } catch (IOException invalid) {
+                log.write("ARM64 AOT", "Cache nao reutilizado: " + invalid.getMessage());
+                // Keep compiler-verified shards for --resume if a rebuild is needed.
             }
-        } catch (IOException invalid) {
-            // Interrupted linking or invalid metadata: keep only compiler-verified shards for --resume.
         }
         Files.deleteIfExists(manifest);
         Path bundle = Files.createDirectories(work.resolve("bundle"));
@@ -215,7 +235,7 @@ final class LocalAot {
             if (!traps.group(1).equals("0")) {
                 throw new IOException("AOT deixou " + traps.group(1) + " unidades sem tradução ARM64");
             }
-            AotEntryCoverage.requireUnits(work.resolve("required-entries.txt"), work.resolve("unit-map.txt"));
+            AotEntryCoverage.requireUnits(work.resolve("required-entries.txt"), work.resolve("unit-map.txt"), units);
             return units;
         } catch (JSONException invalid) {
             throw new IOException("Metadados AOT inválidos", invalid);
@@ -252,7 +272,7 @@ final class LocalAot {
 
     private static String cacheKey(Path prep, String compilerHash) throws IOException {
         if (!compilerHash.matches(DIGEST)) throw new IOException("Identidade do compilador AOT inválida");
-        return hex(digest().digest((BuildConfig.VERSION_CODE + "\ncoverage-v2\n" + FLAGS + "\n"
+        return hex(digest().digest((AOT_CACHE_REVISION + "\ncoverage-v2\n" + FLAGS + "\n"
                 + compilerHash + "\n" + hash(prep.resolve("boot-linked.bin")) + "\n"
                 + hash(prep.resolve("patches.bin")) + "\n" + hash(prep.resolve("hooks-masked.txt")) + "\n"
                 + hash(prep.resolve("entries-masked.txt"))).getBytes(StandardCharsets.UTF_8)));
@@ -264,11 +284,15 @@ final class LocalAot {
     }
 
     private static String hash(Path path) throws IOException {
-        MessageDigest digest = digest();
         try (InputStream file = Files.newInputStream(path)) {
-            byte[] buffer = new byte[256 * 1024];
-            for (int n; (n = file.read(buffer)) != -1;) digest.update(buffer, 0, n);
+            return hash(file);
         }
+    }
+
+    private static String hash(InputStream file) throws IOException {
+        MessageDigest digest = digest();
+        byte[] buffer = new byte[256 * 1024];
+        for (int n; (n = file.read(buffer)) != -1;) digest.update(buffer, 0, n);
         return hex(digest.digest());
     }
 
