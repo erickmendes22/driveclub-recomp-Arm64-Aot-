@@ -264,16 +264,22 @@ void Liverpool::Process(std::stop_token stoken) {
     gpu_tid = gettid();
 #endif
 
+#ifdef __ANDROID__
+    constexpr bool track_idle = true;
+#else
+    constexpr bool track_idle = BB_DIAGNOSTICS;
+#endif
     while (!stoken.stop_requested()) {
         {
-            const auto idle_start = BB_DIAGNOSTICS ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            const auto idle_start = track_idle ? std::chrono::steady_clock::now()
+                                               : std::chrono::steady_clock::time_point{};
             std::unique_lock lk{submit_mutex};
             Common::CondvarWait(submit_cv, lk, stoken,
                                 [this] { return num_commands || num_submits || submit_done; });
-            const auto idle_ns = !BB_DIAGNOSTICS ? 0 : std::chrono::duration_cast<std::chrono::nanoseconds>(
+            const auto idle_ns = !track_idle ? 0 : std::chrono::duration_cast<std::chrono::nanoseconds>(
                                      std::chrono::steady_clock::now() - idle_start)
                                      .count();
-            if constexpr (BB_DIAGNOSTICS) BbStats::gpu_idle_ns.fetch_add(idle_ns, std::memory_order_relaxed);
+            if constexpr (track_idle) BbStats::gpu_idle_ns.fetch_add(idle_ns, std::memory_order_relaxed);
             if constexpr (BB_DIAGNOSTICS) BbTrace::gpu_idle_ns.fetch_add(idle_ns, std::memory_order_relaxed);
         }
         if (stoken.stop_requested()) {

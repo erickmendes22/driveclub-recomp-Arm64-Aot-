@@ -35,6 +35,9 @@ class VkCtxScope;
 namespace Vulkan {
 
 class Instance;
+#ifdef __ANDROID__
+class AndroidQueueTiming;
+#endif
 
 struct RenderAttachment {
     vk::ImageView image_view;
@@ -910,6 +913,20 @@ public:
         return &work_semaphore;
     }
 
+#ifdef __ANDROID__
+    struct QueueTimingStats {
+        double gpu_span_ms{};
+        double waiting_ms{};
+        double query_cpu_ms{};
+        u64 completed{};
+        u64 skipped{};
+        u32 pending{};
+        bool available{};
+    };
+    void EnableQueueTiming();
+    QueueTimingStats ReadQueueTiming();
+#endif
+
     /// Defers an operation until the gpu has reached the current cpu tick.
     /// Will be run when submitting or calling PopPendingOperations.
     void DeferOperation(Common::UniqueFunction<void>&& func) {
@@ -964,6 +981,9 @@ private:
 private:
     const Instance& instance;
     Semaphore work_semaphore;
+#ifdef __ANDROID__
+    std::unique_ptr<AndroidQueueTiming> queue_timing;
+#endif
     CommandPool command_pool;
     DynamicState dynamic_state;
     SubmitFunc on_submit{};

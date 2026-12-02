@@ -68,6 +68,61 @@ namespace Vulkan {
 namespace {
 // When the last image (generated or the game's) went to the display.
 std::chrono::steady_clock::time_point g_last_shown{};
+
+#ifdef __ANDROID__
+using FrameClock = std::chrono::steady_clock;
+
+double CpuClockMs() {
+    const auto clock = BbStats::gpu_thread_clock.load(std::memory_order_relaxed);
+    timespec time{};
+    if (clock == -1 || clock_gettime(static_cast<clockid_t>(clock), &time) != 0) {
+        return -1.0;
+    }
+    return double(time.tv_sec) * 1000.0 + double(time.tv_nsec) / 1e6;
+}
+
+void ReportDrawBudget(const Scheduler::QueueTimingStats& timing, vk::Extent2D input,
+                      vk::Extent2D composed, double prepare_ms, double lease_ms, double ahead_ms) {
+    const auto now = FrameClock::now();
+    const u64 idle_ns = BbStats::gpu_idle_ns.load(std::memory_order_relaxed);
+    static auto started = now;
+    static auto previous = timing;
+    static auto previous_idle_ns = idle_ns;
+    static double previous_cpu_ms = CpuClockMs();
+    static u32 frames = 0;
+    static double prepare_total = 0.0, lease_total = 0.0, ahead_total = 0.0;
+    ++frames;
+    prepare_total += prepare_ms;
+    lease_total += lease_ms;
+    ahead_total += ahead_ms;
+    const double seconds = std::chrono::duration<double>(now - started).count();
+    if (seconds < 5.0) {
+        return;
+    }
+    const double cpu_ms = CpuClockMs();
+    const double thread_delta = cpu_ms >= 0 && previous_cpu_ms >= 0 ? cpu_ms - previous_cpu_ms : -1;
+    const double gpu_ms = timing.available ? timing.gpu_span_ms - previous.gpu_span_ms : -1;
+    std::printf("PERF_DRAW frames=%u interval=%.2f s source=%ux%u composed=%ux%u "
+                "draw_cpu_ms/frame=%.2f draw_idle_ms/frame=%.2f "
+                "prepare_ms/frame=%.2f frame_lease_ms/frame=%.2f frames_ahead_ms/frame=%.2f "
+                "draw_timeline_wait_ms/frame=%.2f gpu_draw_span_ms/frame=%.2f "
+                "gpu_queries=%llu gpu_pending=%u gpu_skipped=%llu query_read_ms/frame=%.3f\n",
+                frames, seconds, input.width, input.height, composed.width, composed.height,
+                thread_delta >= 0 ? thread_delta / frames : -1.0,
+                double(idle_ns - previous_idle_ns) / 1e6 / frames, prepare_total / frames,
+                lease_total / frames, ahead_total / frames,
+                (timing.waiting_ms - previous.waiting_ms) / frames, gpu_ms >= 0 ? gpu_ms / frames : -1.0,
+                static_cast<unsigned long long>(timing.completed - previous.completed), timing.pending,
+                static_cast<unsigned long long>(timing.skipped - previous.skipped),
+                (timing.query_cpu_ms - previous.query_cpu_ms) / frames);
+    started = now;
+    previous = timing;
+    previous_idle_ns = idle_ns;
+    previous_cpu_ms = cpu_ms;
+    frames = 0;
+    prepare_total = lease_total = ahead_total = 0.0;
+}
+#endif
 } // namespace
 
 
@@ -206,6 +261,10 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
 
     frame_generator = std::make_unique<FrameGenerator>(instance, draw_scheduler);
     neural = std::make_unique<NeuralRendering>(instance, draw_scheduler);
+#ifdef __ANDROID__
+    draw_scheduler.EnableQueueTiming();
+    present_scheduler.EnableQueueTiming();
+#endif
     swapchain_frame_gen = frame_generator->Wanted();
     rasterizer->GetUpscaler().SetFrameGenerator(frame_generator.get());
     const vk::Extent2D extent = swapchain.GetExtent();
@@ -625,6 +684,9 @@ static void SaveScreenshot(const Instance& instance, Scheduler& scheduler, vk::C
 Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& attribute,
                                VAddr cpu_address, u64 content_frame_id) {
     const s64 trace_start = BbTrace::enabled ? BbTrace::NowNs() : 0;
+#ifdef __ANDROID__
+    const auto prepare_start = FrameClock::now();
+#endif
 #ifdef _WIN32
     {
         // Neural rendering (off unless nr_enabled is set): F11 switches it off and on, Shift+F11 steps through the
@@ -686,7 +748,13 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         }
     }
 
+#ifdef __ANDROID__
+    const auto lease_start = FrameClock::now();
+#endif
     Frame* frame = GetRenderFrame();
+#ifdef __ANDROID__
+    const auto lease_end = FrameClock::now();
+#endif
     // bbport: the accepted flip identity is authoritative (zero at startup is intentional);
     // the live counter is what a frame with no accepted flip falls back to.
     frame->content_frame_id = content_frame_id;
@@ -1009,6 +1077,9 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         return env ? u32(std::max(0, std::atoi(env))) : 1u;
     }();
     s64 ahead_start = 0, ahead_end = 0;
+#ifdef __ANDROID__
+    const auto ahead_begin = FrameClock::now();
+#endif
     if (frames_ahead) {
         recent_frame_ticks.push_back(frame->ready_tick);
         while (recent_frame_ticks.size() > frames_ahead) {
@@ -1025,6 +1096,13 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         BbTrace::prep_ns.store(u64(BbTrace::NowNs() - trace_start), std::memory_order_relaxed);
         BbTrace::ahead_wait_ns.store(u64(ahead_end - ahead_start), std::memory_order_relaxed);
     }
+#ifdef __ANDROID__
+    const auto end = FrameClock::now();
+    ReportDrawBudget(draw_scheduler.ReadQueueTiming(), image_size, {frame->width, frame->height},
+                     std::chrono::duration<double, std::milli>(end - prepare_start).count(),
+                     std::chrono::duration<double, std::milli>(lease_end - lease_start).count(),
+                     std::chrono::duration<double, std::milli>(end - ahead_begin).count());
+#endif
     return frame;
 }
 
@@ -1367,6 +1445,9 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         }
     }
 
+#ifdef __ANDROID__
+    const auto present_timing = present_scheduler.ReadQueueTiming();
+#endif
     // A line every 30 s for support: how the game was running when something went wrong.
     if (is_game_frame && !is_reusing_frame) {
         static auto status_window = std::chrono::steady_clock::now();
@@ -1383,6 +1464,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         static bool status_bypass = bypass_performance;
         static bool status_recreate_suboptimal = recreate_suboptimal;
         static auto last_wsi = swapchain.GetWsiStats();
+        static auto last_present_timing = present_timing;
         static u64 last_texture_hits = GraphicsForensics::Read(Event::TextureMemoHit);
         static u64 last_texture_misses = GraphicsForensics::Read(Event::TextureMemoMiss);
 #endif
@@ -1399,6 +1481,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
             source_wait_total = present_total = 0.0;
             present_parts = {};
             last_wsi = swapchain.GetWsiStats();
+            last_present_timing = present_timing;
             last_texture_hits = GraphicsForensics::Read(Event::TextureMemoHit);
             last_texture_misses = GraphicsForensics::Read(Event::TextureMemoMiss);
         }
@@ -1474,6 +1557,14 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
                         static_cast<unsigned long long>(wsi.recreations - last_wsi.recreations),
                         (wsi.recreation_ms - last_wsi.recreation_ms) / status_games);
             last_wsi = wsi;
+            const double present_gpu = present_timing.available
+                                           ? (present_timing.gpu_span_ms - last_present_timing.gpu_span_ms) / status_games
+                                           : -1.0;
+            std::printf("; gpu_present_span=%.2f ms/frame gpu_present_queries=%llu gpu_present_skipped=%llu",
+                        present_gpu,
+                        static_cast<unsigned long long>(present_timing.completed - last_present_timing.completed),
+                        static_cast<unsigned long long>(present_timing.skipped - last_present_timing.skipped));
+            last_present_timing = present_timing;
             last_texture_hits = hits;
             last_texture_misses = misses;
             frame_times.fill(0);

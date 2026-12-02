@@ -22,6 +22,7 @@
 #include "common/thread.h"
 #include "imgui/renderer/texture_manager.h"
 #include "video_core/renderer_vulkan/rendering_boundary.h"
+#include "video_core/renderer_vulkan/gpu_timestamp_coverage.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_reflex.h"
@@ -35,6 +36,103 @@ bool FewerBarriers(); // texture_cache/image.cpp
 }
 
 namespace Vulkan {
+
+#ifdef __ANDROID__
+class AndroidQueueTiming {
+public:
+    explicit AndroidQueueTiming(const Instance& instance, u32 valid_bits)
+        : device{instance.GetDevice()}, coverage{valid_bits} {
+        const vk::QueryPoolCreateInfo info{
+            .queryType = vk::QueryType::eTimestamp,
+            .queryCount = Slots * 2,
+        };
+        auto [result, query_pool] = device.createQueryPoolUnique(info);
+        if (result == vk::Result::eSuccess) {
+            pool = std::move(query_pool);
+            period_ns = instance.GetPhysicalDevice().getProperties().limits.timestampPeriod;
+            stats.available = period_ns > 0.0;
+        }
+    }
+
+    void Begin(vk::CommandBuffer commands) {
+        recording = stats.available && stats.pending < Slots;
+        if (recording) {
+            const u32 query = ((tail + stats.pending) % Slots) * 2;
+            commands.resetQueryPool(*pool, query, 2);
+            commands.writeTimestamp2(vk::PipelineStageFlagBits2::eTopOfPipe, *pool, query);
+        } else if (stats.available) {
+            ++stats.skipped;
+        }
+    }
+
+    void End(vk::CommandBuffer commands, u64 tick) {
+        if (!recording) {
+            return;
+        }
+        const u32 slot = (tail + stats.pending) % Slots;
+        commands.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, *pool, slot * 2 + 1);
+        ticks[slot] = tick;
+        ++stats.pending;
+    }
+
+    Scheduler::QueueTimingStats Read(const Semaphore& semaphore) {
+        using Clock = std::chrono::steady_clock;
+        const auto start = Clock::now();
+        while (stats.pending) {
+            const u32 contiguous = std::min(stats.pending, Slots - tail);
+            u32 ready = 0;
+            while (ready < contiguous && semaphore.IsFree(ticks[tail + ready])) {
+                ++ready;
+            }
+            if (!ready) {
+                break;
+            }
+            const auto result = device.getQueryPoolResults(*pool, tail * 2, ready * 2,
+                ready * 2 * sizeof(u64), results.data(), sizeof(u64), vk::QueryResultFlagBits::e64);
+            if (result != vk::Result::eSuccess) {
+                break;
+            }
+            for (u32 i = 0; i < ready; ++i) {
+                coverage.Add(results[i * 2], results[i * 2 + 1]);
+            }
+            tail = (tail + ready) % Slots;
+            stats.pending -= ready;
+            stats.completed += ready;
+        }
+        stats.gpu_span_ms = double(coverage.Ticks()) * period_ns / 1e6;
+        stats.waiting_ms = double(waiting_ns.load(std::memory_order_relaxed)) / 1e6;
+        stats.query_cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        return stats;
+    }
+
+    std::atomic<u64> waiting_ns{};
+
+private:
+    static constexpr u32 Slots = 128;
+    vk::Device device;
+    vk::UniqueQueryPool pool;
+    Scheduler::QueueTimingStats stats{};
+    GpuTimestampCoverage coverage;
+    double period_ns{};
+    std::array<u64, Slots> ticks{};
+    std::array<u64, Slots * 2> results{};
+    u32 tail{};
+    bool recording{};
+};
+
+void Scheduler::EnableQueueTiming() {
+    const auto families = instance.GetPhysicalDevice().getQueueFamilyProperties();
+    const auto valid_bits = families[instance.GetGraphicsQueueFamilyIndex()].timestampValidBits;
+    const char* setting = std::getenv("BB_ANDROID_QUEUE_TIMING");
+    if (!queue_timing && valid_bits && !(setting && setting[0] == '0')) {
+        queue_timing = std::make_unique<AndroidQueueTiming>(instance, valid_bits);
+    }
+}
+
+Scheduler::QueueTimingStats Scheduler::ReadQueueTiming() {
+    return queue_timing ? queue_timing->Read(work_semaphore) : QueueTimingStats{};
+}
+#endif
 
 std::mutex Scheduler::submit_mutex;
 
@@ -411,6 +509,10 @@ void Scheduler::WaitSubmitted() {
 }
 
 void Scheduler::Wait(u64 tick, u32 site) {
+#ifdef __ANDROID__
+    const auto wait_started = queue_timing ? std::chrono::steady_clock::now()
+                                           : std::chrono::steady_clock::time_point{};
+#endif
     if (tick >= work_semaphore.CurrentTick()) {
         // Make sure we are not waiting for the current tick without signalling
         SubmitInfo info{};
@@ -419,6 +521,14 @@ void Scheduler::Wait(u64 tick, u32 site) {
     BbStats::WaitTimer timer{BbStats::tick_wait_ns};
     BbStats::WaitTimer site_timer{BbStats::wait_site_ns[site & 7]};
     work_semaphore.Wait(tick);
+#ifdef __ANDROID__
+    if (queue_timing) {
+        const auto elapsed = std::chrono::steady_clock::now() - wait_started;
+        queue_timing->waiting_ns.fetch_add(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count(),
+            std::memory_order_relaxed);
+    }
+#endif
 }
 
 void Scheduler::PopPendingOperations() {
@@ -485,6 +595,11 @@ void Scheduler::AllocateWorkerCommandBuffers() {
 
     current_cmdbuf = command_pool.Commit();
     Check(current_cmdbuf.begin(begin_info));
+#ifdef __ANDROID__
+    if (queue_timing) {
+        queue_timing->Begin(current_cmdbuf);
+    }
+#endif
 
     // Invalidate dynamic state so it gets applied to the new command buffer.
     dynamic_state.Invalidate();
@@ -536,6 +651,11 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
             .pMemoryBarriers = &barrier,
         });
     }
+#ifdef __ANDROID__
+    if (queue_timing) {
+        queue_timing->End(current_cmdbuf, signal_value);
+    }
+#endif
     Check(current_cmdbuf.end());
 
     const vk::Semaphore timeline = work_semaphore.Handle();
