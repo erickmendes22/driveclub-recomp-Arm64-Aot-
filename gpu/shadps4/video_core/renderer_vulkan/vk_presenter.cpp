@@ -1196,6 +1196,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     bool wait_for_source = frame->source_scheduler != nullptr;
 #ifdef __ANDROID__
     const bool bypass_performance = AndroidGraphicsCapture::BypassPerformanceChanges();
+    const bool recreate_suboptimal = AndroidGraphicsCapture::RepeatSuboptimalRecreation();
     // PresentImage already submits a GPU wait for the source timeline semaphore.
     // Only interpolated frames and latency pacing need the CPU completion timestamp.
     const bool use_gpu_source_wait = instance.GetModelName() == "Adreno (TM) 840" &&
@@ -1380,13 +1381,16 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         static double source_wait_total = 0.0, present_total = 0.0;
         static PresentCpuTimes present_parts{};
         static bool status_bypass = bypass_performance;
+        static bool status_recreate_suboptimal = recreate_suboptimal;
+        static auto last_wsi = swapchain.GetWsiStats();
         static u64 last_texture_hits = GraphicsForensics::Read(Event::TextureMemoHit);
         static u64 last_texture_misses = GraphicsForensics::Read(Event::TextureMemoMiss);
 #endif
         const auto status_now = std::chrono::steady_clock::now();
 #ifdef __ANDROID__
-        if (status_bypass != bypass_performance) {
+        if (status_bypass != bypass_performance || status_recreate_suboptimal != recreate_suboptimal) {
             status_bypass = bypass_performance;
+            status_recreate_suboptimal = recreate_suboptimal;
             status_window = status_prev = status_now;
             status_games = status_images = status_hitches = 0;
             status_worst_ms = 0.0;
@@ -1394,6 +1398,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
             samples = gpu_source_wait_frames = 0;
             source_wait_total = present_total = 0.0;
             present_parts = {};
+            last_wsi = swapchain.GetWsiStats();
             last_texture_hits = GraphicsForensics::Read(Event::TextureMemoHit);
             last_texture_misses = GraphicsForensics::Read(Event::TextureMemoMiss);
         }
@@ -1460,6 +1465,15 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
                         present_parts.submit_ms / status_games,
                         present_parts.queue_lock_ms / status_games,
                         present_parts.queue_present_ms / status_games);
+            const auto wsi = swapchain.GetWsiStats();
+            std::printf("; wsi=%s suboptimal_acquire=%llu suboptimal_present=%llu "
+                        "swapchain_recreates=%llu swapchain_recreate=%.2f ms/frame",
+                        status_recreate_suboptimal ? "recreate_029" : "auto",
+                        static_cast<unsigned long long>(wsi.suboptimal_acquires - last_wsi.suboptimal_acquires),
+                        static_cast<unsigned long long>(wsi.suboptimal_presents - last_wsi.suboptimal_presents),
+                        static_cast<unsigned long long>(wsi.recreations - last_wsi.recreations),
+                        (wsi.recreation_ms - last_wsi.recreation_ms) / status_games);
+            last_wsi = wsi;
             last_texture_hits = hits;
             last_texture_misses = misses;
             frame_times.fill(0);
@@ -1652,9 +1666,9 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool noti
         return std::chrono::duration<double, std::milli>(end - start).count();
     };
 #endif
-    if (!swapchain.AcquireNextImage()) {
+    if (!swapchain.AcquireNextImage(present_scheduler)) {
         swapchain.Recreate(window.GetWidth(), window.GetHeight());
-        if (!swapchain.AcquireNextImage()) {
+        if (!swapchain.AcquireNextImage(present_scheduler)) {
             // User resizes the window too fast and GPU can't keep up. Skip this frame.
             LOG_WARNING(Render_Vulkan, "Skipping frame!");
             return false;
@@ -1869,6 +1883,7 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool noti
 #ifdef __ANDROID__
     const auto submit_start = notify_launcher ? Clock::now() : Clock::time_point{};
 #endif
+    const u64 submission_tick = scheduler.CurrentTick();
     scheduler.Flush(info);
 #ifdef __ANDROID__
     if (notify_launcher) {
@@ -1889,7 +1904,7 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool noti
 #ifdef __ANDROID__
         const auto present_start = notify_launcher ? Clock::now() : Clock::time_point{};
 #endif
-        const auto presentation = swapchain.Present();
+        const auto presentation = swapchain.Present(submission_tick);
 #ifdef __ANDROID__
         if (notify_launcher) {
             last_present_cpu.queue_lock_ms = elapsed_ms(lock_start, present_start);

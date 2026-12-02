@@ -34,5 +34,12 @@ int main() {
         assert(!failed.accepted && !failed.CountsGameFrame(true));
     }
     assert(SwapchainPresentResult::From(VK_ERROR_OUT_OF_DATE_KHR).recreate);
+    // Android can reuse the same compatible swapchain while suboptimal frames
+    // are still accepted. An actual invalidation always wins over this policy.
+    const auto compatible = SwapchainPresentResult::From(VK_SUBOPTIMAL_KHR, false, false);
+    assert(compatible.CountsGameFrame(true) && !compatible.recreate);
+    assert(SwapchainPresentResult::From(VK_SUBOPTIMAL_KHR, true, false).recreate);
+    const auto invalidated = SwapchainPresentResult::From(VK_ERROR_OUT_OF_DATE_KHR, false, false);
+    assert(!invalidated.CountsGameFrame(true) && invalidated.recreate);
     std::puts("PASS: accepted/suboptimal game frames count; failed and repeated frames do not");
 }

@@ -230,7 +230,7 @@ std::shared_ptr<AndroidGraphicsCapture> AndroidGraphicsCapture::Take(u64 frame, 
 }
 
 void AndroidGraphicsCapture::SetTrial(int mode) {
-    trial.store(std::clamp(mode, 0, 5), std::memory_order_relaxed);
+    trial.store(std::clamp(mode, 0, 6), std::memory_order_relaxed);
     std::printf("GPU_FRAME_CAPTURE trial=%d\n", trial.load(std::memory_order_relaxed));
     std::fflush(stdout);
 }
@@ -250,6 +250,10 @@ bool AndroidGraphicsCapture::MaskCorruptColor(std::string_view gpu) {
 
 bool AndroidGraphicsCapture::BypassPerformanceChanges() {
     return trial.load(std::memory_order_relaxed) == 5;
+}
+
+bool AndroidGraphicsCapture::RepeatSuboptimalRecreation() {
+    return trial.load(std::memory_order_relaxed) == 6;
 }
 
 bool AndroidGraphicsCapture::Reserve(Stage stage) {

@@ -10,7 +10,9 @@
 #include "core/emulator_settings.h"
 #include "imgui/renderer/imgui_core.h"
 #include "sdl_window.h"
+#include "video_core/renderer_vulkan/vk_android_graphics_capture.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
 #include "video_core/renderer_vulkan/vk_reflex.h"
 
@@ -20,6 +22,14 @@ static constexpr vk::SurfaceFormatKHR SURFACE_FORMAT_HDR = {
     .format = vk::Format::eA2B10G10R10UnormPack32,
     .colorSpace = vk::ColorSpaceKHR::eHdr10St2084EXT,
 };
+
+static vk::Extent2D SurfaceExtent(const vk::SurfaceCapabilitiesKHR& caps, u32 width, u32 height) {
+    if (caps.currentExtent.width != std::numeric_limits<u32>::max()) {
+        return caps.currentExtent;
+    }
+    return {std::clamp(width, caps.minImageExtent.width, caps.maxImageExtent.width),
+            std::clamp(height, caps.minImageExtent.height, caps.maxImageExtent.height)};
+}
 
 Swapchain::Swapchain(const Instance& instance_, const Frontend::WindowSDL& window_)
     : instance{instance_}, window{window_}, surface{CreateSurface(instance.GetInstance(), window)} {
@@ -47,6 +57,7 @@ void Swapchain::CreateInternal(u32 width_, u32 height_) {
     width = width_;
     height = height_;
     needs_recreation = false;
+    image_index = frame_index = 0;
 
     DestroyInternal();
 
@@ -104,11 +115,19 @@ void Swapchain::CreateInternal(u32 width_, u32 height_) {
 }
 
 void Swapchain::Recreate(u32 width_, u32 height_) {
+#ifdef __ANDROID__
+    const auto began = std::chrono::steady_clock::now();
+#endif
     std::lock_guard<std::mutex> sleep_lock{Reflex::SleepMutex()};
     std::lock_guard<std::mutex> wsi_lock{Reflex::WsiMutex()};
     LOG_DEBUG(Render_Vulkan, "Recreate the swapchain: width={} height={} HDR={}", width_, height_,
               needs_hdr);
     CreateInternal(width_, height_);
+#ifdef __ANDROID__
+    ++wsi_stats.recreations;
+    wsi_stats.recreation_ms +=
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+#endif
 }
 
 void Swapchain::SetHDR(bool hdr) {
@@ -128,7 +147,13 @@ void Swapchain::SetHDR(bool hdr) {
                                                  : surface_format.format);
 }
 
-bool Swapchain::AcquireNextImage() {
+bool Swapchain::AcquireNextImage([[maybe_unused]] Scheduler& scheduler) {
+#ifdef __ANDROID__
+    const auto prior_tick = acquire_submission_ticks[frame_index];
+    if (prior_tick && !scheduler.IsFree(prior_tick)) {
+        scheduler.Wait(prior_tick);
+    }
+#endif
     std::lock_guard<std::mutex> wsi_lock{Reflex::WsiMutex()};
     vk::Device device = instance.GetDevice();
     vk::Result result =
@@ -139,9 +164,13 @@ bool Swapchain::AcquireNextImage() {
     case vk::Result::eSuccess:
         return true;
     case vk::Result::eSuboptimalKHR:
-        // This acquired an image and signalled its semaphore. Consume both in
-        // the normal submit/present path before recreating the swapchain.
+        // Consume the acquired image and the semaphore before any recreation.
+#ifdef __ANDROID__
+        ++wsi_stats.suboptimal_acquires;
+        needs_recreation |= ShouldRecreateSuboptimal();
+#else
         needs_recreation = true;
+#endif
         return true;
     case vk::Result::eErrorSurfaceLostKHR:
     case vk::Result::eErrorOutOfDateKHR:
@@ -158,7 +187,7 @@ bool Swapchain::AcquireNextImage() {
     return !needs_recreation;
 }
 
-SwapchainPresentResult Swapchain::Present() {
+SwapchainPresentResult Swapchain::Present([[maybe_unused]] u64 submission_tick) {
     std::lock_guard<std::mutex> wsi_lock{Reflex::WsiMutex()};
     const vk::PresentInfoKHR present_info = {
         .waitSemaphoreCount = 1,
@@ -169,24 +198,63 @@ SwapchainPresentResult Swapchain::Present() {
     };
 
     auto result = instance.GetPresentQueue().presentKHR(present_info);
-    if (result == vk::Result::eErrorOutOfDateKHR || result == vk::Result::eSuboptimalKHR) {
+    if (result == vk::Result::eSuboptimalKHR) {
+#ifdef __ANDROID__
+        ++wsi_stats.suboptimal_presents;
+        needs_recreation |= ShouldRecreateSuboptimal();
+#else
+        needs_recreation = true;
+#endif
+    } else if (result == vk::Result::eErrorOutOfDateKHR) {
         needs_recreation = true;
     } else {
         ASSERT_MSG(result == vk::Result::eSuccess, "Swapchain presentation failed: {}",
                    vk::to_string(result));
     }
 
+#ifdef __ANDROID__
+    acquire_submission_ticks[frame_index] = submission_tick;
+#endif
     frame_index = (frame_index + 1) % image_count;
 
-    const auto status = SwapchainPresentResult::From(static_cast<VkResult>(result), needs_recreation);
+    const auto status = SwapchainPresentResult::From(static_cast<VkResult>(result),
+                                                    needs_recreation, false);
     if (result == vk::Result::eSuboptimalKHR) {
         static unsigned reported = 0;
         if (reported++ < 3) {
-            std::printf("GPU: Vulkan accepted a suboptimal presentation; FPS counted before surface recreation\n");
+            std::printf("GPU: Vulkan accepted a suboptimal presentation; swapchain %s\n",
+                        status.recreate ? "scheduled for recreation" : "still compatible");
         }
     }
     return status;
 }
+
+#ifdef __ANDROID__
+bool Swapchain::ShouldRecreateSuboptimal() {
+    if (AndroidGraphicsCapture::RepeatSuboptimalRecreation()) {
+        return true;
+    }
+    // Android may report suboptimal for a transform hint even when the swapchain
+    // can keep presenting with the size and pre-transform it was created with.
+    const auto now = std::chrono::steady_clock::now();
+    if (now < next_surface_probe) {
+        return false;
+    }
+    next_surface_probe = now + std::chrono::seconds(2);
+    const auto [result, caps] = instance.GetPhysicalDevice().getSurfaceCapabilitiesKHR(surface);
+    if (result != vk::Result::eSuccess) {
+        return false;
+    }
+    const bool incompatible =
+        SurfaceExtent(caps, width, height) != extent || !(caps.supportedTransforms & transform) ||
+        !(caps.supportedCompositeAlpha & composite_alpha) || image_count < caps.minImageCount ||
+        (caps.maxImageCount && image_count > caps.maxImageCount);
+    if (incompatible) {
+        std::puts("GPU: Android surface capabilities changed; recreating after the accepted frame");
+    }
+    return incompatible;
+}
+#endif
 
 void Swapchain::FindPresentFormat() {
     const auto [formats_result, formats] =
@@ -278,13 +346,7 @@ void Swapchain::SetSurfaceProperties() {
     ASSERT_MSG(capabilities_result == vk::Result::eSuccess,
                "Failed to query surface capabilities: {}", vk::to_string(capabilities_result));
 
-    extent = capabilities.currentExtent;
-    if (capabilities.currentExtent.width == std::numeric_limits<u32>::max()) {
-        extent.width = std::max(capabilities.minImageExtent.width,
-                                std::min(capabilities.maxImageExtent.width, width));
-        extent.height = std::max(capabilities.minImageExtent.height,
-                                 std::min(capabilities.maxImageExtent.height, height));
-    }
+    extent = SurfaceExtent(capabilities, width, height);
 
     // Select number of images in swap chain, we prefer one buffer in the background to work on
     // (bbport: two with frame generation, which presents several images per game frame).
@@ -350,6 +412,9 @@ void Swapchain::RefreshSemaphores() {
     const vk::Device device = instance.GetDevice();
     image_acquired.resize(image_count);
     present_ready.resize(image_count);
+#ifdef __ANDROID__
+    acquire_submission_ticks.assign(image_count, 0);
+#endif
 
     for (vk::Semaphore& semaphore : image_acquired) {
         auto [semaphore_result, sem] = device.createSemaphore({});

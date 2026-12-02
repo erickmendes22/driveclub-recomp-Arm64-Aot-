@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <mutex>
 #include <vector>
 #include "common/types.h"
@@ -31,10 +32,23 @@ public:
     void Recreate(u32 width, u32 height);
 
     /// Acquires the next image in the swapchain.
-    bool AcquireNextImage();
+    bool AcquireNextImage(Scheduler& scheduler);
 
     /// Queue the image, reporting acceptance separately from surface maintenance.
-    SwapchainPresentResult Present();
+    SwapchainPresentResult Present(u64 submission_tick);
+
+#ifdef __ANDROID__
+    struct WsiStats {
+        u64 suboptimal_acquires{};
+        u64 suboptimal_presents{};
+        u64 recreations{};
+        double recreation_ms{};
+    };
+
+    WsiStats GetWsiStats() const {
+        return wsi_stats;
+    }
+#endif
 
     vk::SurfaceKHR GetSurface() const {
         return surface;
@@ -103,6 +117,9 @@ private:
 
     /// Sets the surface properties according to device capabilities
     void SetSurfaceProperties();
+#ifdef __ANDROID__
+    bool ShouldRecreateSuboptimal();
+#endif
 
 public:
     /// bbport: FIFO (V-Sync) waits for the display: frame generation caps the game for it.
@@ -140,6 +157,12 @@ private:
     std::vector<vk::ImageView> images_view;
     std::vector<vk::Semaphore> image_acquired;
     std::vector<vk::Semaphore> present_ready;
+#ifdef __ANDROID__
+    // A binary acquire semaphore can be reused after the prior GPU wait consumed it.
+    std::vector<u64> acquire_submission_ticks;
+    std::chrono::steady_clock::time_point next_surface_probe{};
+    WsiStats wsi_stats{};
+#endif
     u32 width = 0;
     u32 height = 0;
     u32 image_count = 0;
