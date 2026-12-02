@@ -2,10 +2,12 @@ plugins {
     id 'com.android.application' version '8.7.3'
 }
 
-def cpuBackend = providers.gradleProperty('driveclubCpu').getOrElse('fex')
+def targetAbi = providers.gradleProperty('launcherTestAbi').getOrElse('arm64-v8a')
+// ARM64 game builds default to local AOT; FEX is an explicit compatibility backend.
+def cpuBackend = providers.gradleProperty('driveclubCpu').getOrElse(targetAbi == 'arm64-v8a' ? 'aot' : 'fex')
 if (!(cpuBackend in ['fex', 'aot'])) throw new GradleException("Unknown Driveclub CPU backend: " + cpuBackend)
 def aotEnabled = cpuBackend == 'aot'
-if (aotEnabled && providers.gradleProperty('launcherTestAbi').getOrElse('arm64-v8a') != 'arm64-v8a')
+if (aotEnabled && targetAbi != 'arm64-v8a')
     throw new GradleException("Driveclub AOT requires arm64-v8a")
 
 android {
@@ -26,13 +28,13 @@ android {
         versionCode (aotEnabled ? 40 : 39)
         versionName (aotEnabled ? '0.40-AOT' : '0.39')
         testInstrumentationRunner 'android.test.InstrumentationTestRunner'
-        buildConfigField 'boolean', 'GAME_RUNTIME', (providers.gradleProperty('launcherTestAbi').getOrElse('arm64-v8a') == 'arm64-v8a').toString()
+        buildConfigField 'boolean', 'GAME_RUNTIME', (targetAbi == 'arm64-v8a').toString()
         buildConfigField 'boolean', 'CPU_AOT', aotEnabled.toString()
         externalNativeBuild { cmake {
             arguments '-DANDROID_STL=c++_shared', '-DCMAKE_BUILD_TYPE=Release',
                       "-DDRIVECLUB_ANDROID_AOT=${aotEnabled ? 'ON' : 'OFF'}"
         } }
-        ndk { abiFilters providers.gradleProperty('launcherTestAbi').getOrElse('arm64-v8a') }
+        ndk { abiFilters targetAbi }
     }
     externalNativeBuild {
         cmake {

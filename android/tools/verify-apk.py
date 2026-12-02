@@ -335,9 +335,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("apk", type=Path)
     parser.add_argument("--json", action="store_true", help="Print the audit details as JSON")
+    parser.add_argument("--expect-cpu", choices=("aot", "fex"), help="Fail if the APK packages a different CPU backend")
     args = parser.parse_args()
     try:
         result = audit(args.apk)
+        if args.expect_cpu:
+            require(result['cpu'] == args.expect_cpu,
+                    f"Expected {args.expect_cpu} CPU backend, packaged {result['cpu']}")
     except (AuditError, OSError, ValueError, struct.error, zipfile.BadZipFile) as error:
         print(f"APK audit failed: {error}", file=sys.stderr)
         return 1

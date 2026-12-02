@@ -1,4 +1,4 @@
-name: Android Bionic FEX runtime
+name: Android Bionic AOT build and FEX validation
 on:
   workflow_dispatch:
   push:
@@ -8,6 +8,7 @@ on:
       - 'gpu/**'
       - 'src/**'
       - 'tests/test_android_fex.cpp'
+      - 'tests/test_aot_masked_memory.c'
       - 'tests/test_android_runtime_io.c'
       - 'tests/test_runtime_memory.c'
       - 'tests/test_runtime_services.c'
@@ -268,10 +269,11 @@ jobs:
       - name: Test production scheduler rendering boundaries
         run: |
           python3 tests/test_rendering_boundary.py --vulkan-headers out/android-gpu/prefix/include
-      - run: ./gradlew assembleDebug
+      - name: Build explicit FEX compatibility APK
+        run: ./gradlew assembleDebug -PdriveclubCpu=fex
         working-directory: android
-      - name: Verify packaged Bionic runtime and dependency closure
-        run: python3 android/tools/verify-apk.py android/build/outputs/apk/debug/*.apk
+      - name: Verify packaged FEX runtime and dependency closure
+        run: python3 android/tools/verify-apk.py android/build/outputs/apk/debug/*.apk --expect-cpu fex
       - uses: actions/upload-artifact@v4
         with:
           name: driveclub-android-bionic-fex-arm64-debug
@@ -295,6 +297,56 @@ jobs:
         with:
           name: bionic-fex-test
           path: out/fex-test/
+      - name: Stage the pinned local ARM64 AOT compiler
+        run: bash android/tools/stage-aot-compiler.sh
+      - name: Build the main Driveclub ARM64 AOT APK
+        working-directory: android
+        run: |
+          rm -f build/outputs/apk/debug/*.apk
+          ./gradlew assembleDebug -PdriveclubCpu=aot
+      - name: Verify packaged AOT runtime and local compiler
+        run: |
+          python3 android/tools/verify-apk.py android/build/outputs/apk/debug/*.apk --expect-cpu aot
+          mkdir -p out/android-apk/ci
+          cp android/build/outputs/apk/debug/*.apk out/android-apk/ci/Driveclub-Android-AOT-arm64-ci.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: driveclub-android-aot-arm64-ci
+          path: out/android-apk/ci/Driveclub-Android-AOT-arm64-ci.apk
+          if-no-files-found: error
+      # The original release key must remain outside this public repository.
+      # Configure these repository secrets only with the existing PKCS#12 key.
+      - name: Sign AOT APK with the original Driveclub certificate when configured
+        id: aot-sign
+        env:
+          DRIVECLUB_KEYSTORE_B64: ${{ secrets.DRIVECLUB_KEYSTORE_B64 }}
+          DRIVECLUB_KEYSTORE_PASSWORD: ${{ secrets.DRIVECLUB_KEYSTORE_PASSWORD }}
+        run: |
+          if [[ -z "$DRIVECLUB_KEYSTORE_B64" && -z "$DRIVECLUB_KEYSTORE_PASSWORD" ]]; then
+            echo "::notice::Original signing key is not configured in CI; the CI APK must be signed externally before updating installed Driveclub."
+            exit 0
+          fi
+          : "${DRIVECLUB_KEYSTORE_B64:?Missing original PKCS12 signing key}"
+          : "${DRIVECLUB_KEYSTORE_PASSWORD:?Missing original keystore password}"
+          umask 077
+          key="$(mktemp "$RUNNER_TEMP/driveclub-key.XXXXXX.p12")"
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$DRIVECLUB_KEYSTORE_B64" | base64 --decode > "$key"
+          signer="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          mkdir -p out/android-apk/signed
+          apk=out/android-apk/signed/Driveclub-Android-AOT-arm64.apk
+          "$signer" sign --ks "$key" --ks-type PKCS12 --ks-key-alias driveclub-android --ks-pass env:DRIVECLUB_KEYSTORE_PASSWORD --key-pass env:DRIVECLUB_KEYSTORE_PASSWORD --out "$apk" out/android-apk/ci/Driveclub-Android-AOT-arm64-ci.apk
+          "$signer" verify --verbose --print-certs "$apk" | tee out/android-apk/signed/certificate.txt
+          grep -Fxq 'Signer #1 certificate SHA-256 digest: 46068ca7ce4ba21906c06b1b65cbf28ca0dcbbfd16406e67a83c66ecc943eb5b' out/android-apk/signed/certificate.txt
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: steps.aot-sign.outputs.signed == 'true'
+        with:
+          name: driveclub-android-aot-arm64-signed
+          path: |
+            out/android-apk/signed/Driveclub-Android-AOT-arm64.apk
+            out/android-apk/signed/certificate.txt
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -369,7 +421,7 @@ jobs:
           bash android/tools/build-pkg.sh --fixtures
           ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865" bash android/tools/build-pkg.sh --abi x86_64
       - name: Build emulator test APK
-        run: ./gradlew assembleDebug assembleDebugAndroidTest -PlauncherTestAbi=x86_64
+        run: ./gradlew assembleDebug assembleDebugAndroidTest -PlauncherTestAbi=x86_64 -PdriveclubCpu=fex
         working-directory: android
       - name: Enable emulator acceleration
         run: |
