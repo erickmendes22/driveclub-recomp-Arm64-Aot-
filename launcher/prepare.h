@@ -21,6 +21,7 @@ struct PreparePatchOptions {
   int variable_fps_limit = 60; // 40, 45, 60, 90 or 120; only mode 3 uses this limit.
   bool disable_photomode_processing = false;
   bool free_photomode_camera = false;
+  bool native_aot = false; // Android ARM64 compilation uses native masked-memory hooks.
 };
 
 // Exact content of prep/android-options.txt, including its final newline.

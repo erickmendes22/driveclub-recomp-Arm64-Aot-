@@ -4,6 +4,8 @@ O APK AOT usa `org.driveclub.port`, o pacote do launcher anterior. Com a mesma a
 
 A compilação usa dois workers e retoma os shards compatíveis após interrupções. O cache depende da imagem vinculada, dos patches e do compilador. O launcher valida o ABI 2, o SHA-256 da biblioteca e o relatório de cobertura antes de liberar a execução. O diagnóstico inclui as fases de compilação, a instalação dos hooks gráficos e as entradas ARM64 que faltarem durante a execução.
 
+As instruções `VMASKMOVPS` identificadas no executável e no `libfmod.prx` usam rotinas ARM64 que respeitam a máscara de cada faixa de dados. O vinculador valida as sequências x86 antes de inserir as chamadas, que fazem o compilador gravar o estado YMM completo. O diagnóstico registra os endereços de unidades sem tradução, caso o compilador encontre outras operações incompatíveis.
+
 O perfil usa ARMv8.2, `-O1`, `--resume-entries` e `--no-callee-saved`, com TSO desativado. O runtime usa callbacks nativos para os pontos de culling, limpeza do gerenciador de recursos, alocação compartilhada e readbacks gráficos. Os hooks de câmera, horizonte, replay e repetição de menu que geram código x86 durante a execução ainda precisam de adaptação.
 
 ## Build do APK

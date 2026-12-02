@@ -8,6 +8,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -98,6 +99,7 @@ final class LocalAot {
         try (InputStream hooks = context.getAssets().open("aot/hooks-driveclub.txt")) {
             Files.copy(hooks, variants.resolve("hooks-driveclub.txt"), StandardCopyOption.REPLACE_EXISTING);
         }
+        Files.copy(prep.resolve("hooks-masked.txt"), variants.resolve("hooks-masked.txt"), StandardCopyOption.REPLACE_EXISTING);
         Path input = work.resolve("compiler-input.bin");
         Path modules = work.resolve("link.json");
         Path game = generation.resolve("update");
@@ -112,9 +114,12 @@ final class LocalAot {
                     "--game-dir", game.toString(), "--prx-dir", game.toString(),
                     "--so", work.resolve(LIBRARY).toString(), "--stats", compileLog.toString(),
                     "--bundle-dir", bundle.toString(), "--variants", variants.toString()));
+            Path entries = prep.resolve("entries-masked.txt");
+            if (Files.size(entries) != 0) command.addAll(Arrays.asList("--extra-entries", entries.toString()));
             command.addAll(FLAGS);
             log.write("ARM64 AOT", "Compilando executável, módulos e patches no aparelho. TSO desativado.");
             run(command, work, log, progress);
+            logUntranslatedUnits(work, log);
             long units = verifiedUnits(work);
             publish(manifest, compilerHash);
             publish(generation.resolve(READY), key);
@@ -209,6 +214,30 @@ final class LocalAot {
         }
     }
 
+    private static void logUntranslatedUnits(Path work, PortLog log) {
+        try (DirectoryStream<Path> shards = Files.newDirectoryStream(work, LIBRARY + ".*.o.stat")) {
+            for (Path shard : shards) {
+                try (BufferedReader lines = Files.newBufferedReader(shard, StandardCharsets.UTF_8)) {
+                    for (String line; (line = lines.readLine()) != null;) {
+                        if (!line.startsWith("traps ")) continue;
+                        if (!line.equals("traps 0")) {
+                            String[] fields = line.split(" ", 21);
+                            StringBuilder offsets = new StringBuilder();
+                            for (int i = 2; i < Math.min(20, fields.length); i++) {
+                                if (fields[i].matches("[0-9a-f]+")) offsets.append(" +0x").append(fields[i]);
+                            }
+                            if (fields.length == 21) offsets.append(" …");
+                            log.write("ARM64 AOT", shard.getFileName() + " · " + fields[1] + " unidades sem tradução" + offsets);
+                        }
+                        break;
+                    }
+                }
+            }
+        } catch (IOException invalid) {
+            log.write("ARM64 AOT", "Falha ao ler o relatório de endereços: " + invalid.getMessage());
+        }
+    }
+
     private static String cacheKey(Path prep, Path manifest) throws IOException {
         return cacheKey(prep, readText(manifest).trim());
     }
@@ -217,7 +246,8 @@ final class LocalAot {
         if (!compilerHash.matches(DIGEST)) throw new IOException("Identidade do compilador AOT inválida");
         return hex(digest().digest((BuildConfig.VERSION_CODE + "\n" + FLAGS + "\n"
                 + compilerHash + "\n" + hash(prep.resolve("boot-linked.bin")) + "\n"
-                + hash(prep.resolve("patches.bin"))).getBytes(StandardCharsets.UTF_8)));
+                + hash(prep.resolve("patches.bin")) + "\n" + hash(prep.resolve("hooks-masked.txt")) + "\n"
+                + hash(prep.resolve("entries-masked.txt"))).getBytes(StandardCharsets.UTF_8)));
     }
 
     private static MessageDigest digest() {

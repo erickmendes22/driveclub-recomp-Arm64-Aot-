@@ -5,6 +5,7 @@
 // patches (patches.bin). Nothing in the game folders is modified.
 
 #include "prepare.h"
+#include "../src/driveclub_aot_masked.h"
 
 #include <algorithm>
 #include <atomic>
@@ -547,8 +548,13 @@ unsigned PatchFsLoads(Bytes& image, const std::vector<Ph>& ph, uint64_t base) {
   return patched;
 }
 
+struct MaskedAotPlan {
+  std::string hooks, entries;
+  unsigned instructions = 0;
+};
+
 Bytes Link(Image& img, const Module& main, const std::vector<std::pair<std::string, Module>>& mods,
-           const std::set<std::string>& on_load) {
+           const std::set<std::string>& on_load, MaskedAotPlan* aot = nullptr) {
   const uint64_t size = img.size;
   std::unordered_map<std::string, uint32_t> identities;  // key -> import index (insertion order = names)
   std::map<std::string, std::string> main_lib_key, main_mod_key;  // "name:ver" -> encoded id
@@ -739,6 +745,48 @@ Bytes Link(Image& img, const Module& main, const std::vector<std::pair<std::stri
     if (p.type == 0x61000001) { procparam = &p; break; }
   }
   if (!procparam) Fail("no procparam segment");
+
+  if (aot) {
+    const auto fmod = std::find_if(table.begin(), table.end(), [](const auto& mod) { return mod.name == "libfmod.prx"; });
+    const auto check_code = [&](uint64_t offset, uint64_t length) {
+      if (std::none_of(img.segs.begin(), img.segs.end(), [&](const Seg& segment) {
+            return (segment.flags & 1) && segment.vaddr <= offset &&
+                   offset - segment.vaddr <= segment.memsz &&
+                   length <= segment.memsz - (offset - segment.vaddr);
+          })) Fail("AOT masked-memory instruction outside executable segment");
+      if (std::any_of(img.relocs.begin(), img.relocs.end(), [&](const OutReloc& relocation) {
+            return relocation.target < offset + length && offset < relocation.target + 8;
+          })) Fail("AOT masked-memory instruction overlaps a relocation");
+    };
+    for (const auto& group : driveclub_masked_groups) {
+      const auto* first = &driveclub_masked_sites[group.first];
+      if (first->in_fmod && fmod == table.end()) continue;
+      const uint64_t base = first->in_fmod ? fmod->base : 0;
+      const uint64_t extent = first->in_fmod ? fmod->size : size;
+      const auto matches = [&](const DriveclubMaskedSite& site) {
+        return site.offset + sizeof(site.code) <= extent &&
+               std::memcmp(img.bytes.data() + base + site.offset, site.code, sizeof(site.code)) == 0;
+      };
+      if (std::none_of(first, first + group.count, matches)) continue;
+      if (!std::all_of(first, first + group.count, matches) || group.padding + group.length > extent ||
+          std::memcmp(img.bytes.data() + base + group.padding, group.original, group.length))
+        Fail("AOT VMASKMOVPS routine does not match the expected instruction layout");
+      check_code(base + group.padding, group.length);
+      for (unsigned i = 0; i < group.count; ++i) {
+        const auto& site = first[i];
+        check_code(base + site.offset, sizeof(site.code));
+        driveclub_masked_call(img.bytes.data() + base + site.offset, &group, &site);
+      }
+      auto* padding = img.bytes.data() + base + group.padding;
+      std::fill_n(padding, group.length, 0x90);
+      padding[0] = 0xeb; padding[1] = group.length - 2; padding[2] = 0xc3;
+      char entry[24];
+      std::snprintf(entry, sizeof(entry), "0x%llx", static_cast<unsigned long long>(base + group.padding + 2));
+      aot->hooks += std::string("hook ") + entry + " 1 regs\n";
+      aot->entries += std::string(entry) + '\n';
+      aot->instructions += group.count;
+    }
+  }
 
   Bytes out;
   out.insert(out.end(), kBootFormat, kBootFormat + 8);
@@ -1238,7 +1286,15 @@ std::string PrepareGame(const fs::path& update, const fs::path& base, const fs::
     }
 
     progress(3, "Linking the game modules");
-    WriteFile(prep / "boot-linked.bin", Link(img, main, mods, on_load));
+    MaskedAotPlan masked;
+    const bool aot = options && options->native_aot;
+    WriteFile(prep / "boot-linked.bin", Link(img, main, mods, on_load, aot ? &masked : nullptr));
+    if (aot) {
+      WriteFile(prep / "hooks-masked.txt", Bytes(masked.hooks.begin(), masked.hooks.end()));
+      WriteFile(prep / "entries-masked.txt", Bytes(masked.entries.begin(), masked.entries.end()));
+      progress(7, "VMASKMOVPS: " + std::to_string(masked.instructions) +
+                  " instruções preparadas para o runtime ARM64");
+    }
 
     progress(4, "Writing the content profile");
     {

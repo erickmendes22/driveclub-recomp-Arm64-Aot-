@@ -71,8 +71,11 @@ Java_org_driveclub_port_LocalGame_prepareNative(JNIEnv* env, jclass, jstring pat
         if ((disable_photomode_processing != JNI_FALSE && disable_photomode_processing != JNI_TRUE) ||
             (free_photomode_camera != JNI_FALSE && free_photomode_camera != JNI_TRUE))
             throw std::runtime_error("Opção inválida do modo foto");
-        const PreparePatchOptions options{frame_mode, internal_height, output_height, disable_motion_blur == JNI_TRUE,
+        PreparePatchOptions options{frame_mode, internal_height, output_height, disable_motion_blur == JNI_TRUE,
                 variable_fps_limit, disable_photomode_processing == JNI_TRUE, free_photomode_camera == JNI_TRUE};
+#ifdef DRIVECLUB_ANDROID_AOT
+        options.native_aot = true;
+#endif
         const auto error = PrepareGame(root / "update", root / "base", root / "work",
                 root / "patches.xml", false, [&](int percent, const std::string& message) {
                     if (!progress) return;

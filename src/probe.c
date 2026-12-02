@@ -14,6 +14,7 @@
 #include "guest_cpu.h"
 #ifdef DRIVECLUB_ANDROID_AOT
 #include "guest_cpu_aot_slots.h"
+#include "driveclub_aot_masked.h"
 #endif
 #include "gpu/bbgpu.h"
 #if defined(__ANDROID__) && defined(DRIVECLUB_ANDROID_RUNTIME)
@@ -91,6 +92,9 @@ static int gpu_enabled;
 int vulkan_smoke(void);
 
 static _Noreturn void fail(const char *message) { fprintf(stderr, "ERROR: %s\n", message); exit(1); }
+#ifdef DRIVECLUB_ANDROID_AOT
+#include "runtime_aot_masked.inc"
+#endif
 static uint64_t read64(FILE *f) {
     unsigned char b[8];
     if (fread(b, 1, 8, f) != 8) fail("truncated boot file");
@@ -1870,6 +1874,7 @@ int main(int argc, char **argv) {
     if (!cpu_only) horizon_lock_install();
 #else
     if (!cpu_only) aot_install_gpu_hooks(size);
+    aot_install_masked_moves();
     resource_entry_install();
     puts("AOT: static patches and native hook slots active");
 #endif

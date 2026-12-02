@@ -93,6 +93,8 @@ jobs:
         run: |
           cc -std=c11 -D__ANDROID__ -DDRIVECLUB_ANDROID_RUNTIME=1 -I. -Isrc tests/test_android_runtime_io.c src/runtime_file.c src/runtime_pad_android.c -pthread -lm -o /tmp/test-android-io
           /tmp/test-android-io
+          cc -std=c11 -O2 -Wall -Wextra -Werror -Isrc tests/test_aot_masked_memory.c -o /tmp/test-aot-masked
+          /tmp/test-aot-masked
           cc -std=c11 -O2 -ffunction-sections -fdata-sections -pthread tests/test_runtime_memory.c -Wl,--gc-sections -o /tmp/test-runtime-memory
           /tmp/test-runtime-memory
       - name: Test texture conversion bounds and emitted shader atomic behavior
