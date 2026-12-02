@@ -1,6 +1,6 @@
 # Compilação ARM64 local no Android
 
-O APK AOT é instalado como `org.driveclub.port.aot`. Selecione a pasta com o Driveclub 1.28 ou instale os PKGs pelo launcher. A preparação vincula o `eboot.bin` e os módulos, aplica as opções escolhidas à entrada do compilador e gera código ARM64 no aparelho. O jogo continua lendo os arquivos grandes na pasta selecionada.
+O APK AOT usa `org.driveclub.port`, o pacote do launcher anterior. Com a mesma assinatura, o Android aproveita as pastas selecionadas, as instalações de PKG e os saves quando atualiza o aplicativo. A preparação lê a versão no `eboot.bin`, vincula os módulos, aplica as opções escolhidas à entrada do compilador e gera código ARM64 no aparelho. O jogo abre os arquivos grandes na pasta selecionada.
 
 A compilação usa dois workers e retoma os shards compatíveis após interrupções. O cache depende da imagem vinculada, dos patches e do compilador. O launcher valida o ABI 2, o SHA-256 da biblioteca e o relatório de cobertura antes de liberar a execução. O diagnóstico inclui as fases de compilação, a instalação dos hooks gráficos e as entradas ARM64 que faltarem durante a execução.
 

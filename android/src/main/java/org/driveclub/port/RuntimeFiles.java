@@ -45,7 +45,7 @@ final class RuntimeFiles implements Closeable {
         this.base = base; this.update = update == null ? base : update;
     }
 
-    private static String checked(String path) throws IOException {
+    static String checked(String path) throws IOException {
         if (path == null || path.indexOf('\0') >= 0 || path.indexOf('\\') >= 0 || path.startsWith("/"))
             throw new IOException("Caminho de conteúdo inválido");
         if (path.isEmpty()) return path;

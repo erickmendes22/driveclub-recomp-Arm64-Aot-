@@ -19,6 +19,7 @@ final class LocalGame {
     private static native String prepareNative(String root, int frameMode, int internalHeight,
                                                 int outputHeight, boolean disableMotionBlur, int variableFpsLimit,
                                                 boolean disablePhotomodeProcessing, boolean freePhotomodeCamera, Progress progress);
+    static native String ebootBuildNative(String path) throws IOException;
     private static final String[] MODULES = {"sce_module/libc.prx", "sce_module/libSceFios2.prx", "libtbb.prx",
             "libfmod.prx", "libfmodstudio.prx", "iksemelGNMm.prx", "logiWheel.prx", "oskGNMm.prx"};
 
@@ -90,13 +91,18 @@ final class LocalGame {
              RuntimeFiles updateFiles = new RuntimeFiles(context, update, update);
              ParcelFileDescriptor fd = baseFiles.openDescriptor("game000.dat")) {
             log.write("Preparação local", "Lendo executável e módulos no aparelho");
+            log.write("Executável", update.equals(base) ? "eboot.bin da pasta do jogo"
+                    : "file".equals(update.getScheme()) ? "eboot.bin da atualização instalada por PKG"
+                    : "eboot.bin da pasta de atualização selecionada");
             Path updateDir = next.resolve("update");
             Path baseDir = Files.createDirectories(next.resolve("base"));
             // PrepareGame checks the base archive exists. Keep its real descriptor alive
             // through the call so that even very large archives stay in the selected tree.
             Files.createSymbolicLink(baseDir.resolve("game000.dat"), new File("/proc/self/fd/" + fd.getFd()).toPath());
             copy(updateFiles, "eboot.bin", updateDir.resolve("eboot.bin"));
-            copy(updateFiles, updateFiles.hasFile("sce_sys/param.sfo") ? "sce_sys/param.sfo" : "param.sfo",
+            RuntimeFiles metadata = updateFiles.hasFile("sce_sys/param.sfo") || updateFiles.hasFile("param.sfo")
+                    ? updateFiles : baseFiles;
+            copy(metadata, metadata.hasFile("sce_sys/param.sfo") ? "sce_sys/param.sfo" : "param.sfo",
                     updateDir.resolve("sce_sys/param.sfo"));
             StringJoiner stagedModules = new StringJoiner(", ");
             for (String name : MODULES) {

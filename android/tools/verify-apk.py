@@ -23,6 +23,7 @@ REQUIRED_EXPORTS = {
         "Java_org_driveclub_port_PortActivity_probeGraphics",
         "Java_org_driveclub_port_PortActivity_inspect",
         "Java_org_driveclub_port_LocalGame_prepareNative",
+        "Java_org_driveclub_port_LocalGame_ebootBuildNative",
         "Java_org_driveclub_port_DriverManager_configureNative",
     },
     "libdriveclub_game.so": {

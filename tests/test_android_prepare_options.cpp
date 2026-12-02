@@ -276,7 +276,10 @@ void Generations(const std::vector<PatchEntry>& catalogue) {
   const fs::path root = directory, update = root / "update", base = root / "base";
   const fs::path work_a = root / "generation-a", work_b = root / "generation-b", patch = root / "patches.xml";
   const auto elf = SyntheticElf(true), module = SyntheticElf(false);
-  WriteFile(update / "eboot.bin", elf);
+  auto current = elf;
+  constexpr char build[] = "PM.01.28.1.2";
+  std::memcpy(current.data() + 0x2a00, build, sizeof(build));
+  WriteFile(update / "eboot.bin", current);
   WriteFile(update / "sce_sys/param.sfo", Metadata("CUSA00093", "01.28"));
   WriteFile(base / "game000.dat", Bytes{'s', 'y', 'n', 't', 'h', 'e', 't', 'i', 'c'});
   for (const auto& src : kModules) if (!src.on_load) WriteFile(update / (std::string(src.folder) + src.name), module);
@@ -299,7 +302,7 @@ void Generations(const std::vector<PatchEntry>& catalogue) {
   const auto changed = ReadFile(work_b / "prep/android-options.txt");
   assert(std::string(changed.begin(), changed.end()) == PreparePatchOptionsIdentity(tuned) && changed != marker);
   assert(ReadFile(work_b / "prep/patches.bin") != before);
-  assert(ReadFile(update / "eboot.bin") == elf);
+  assert(ReadFile(update / "eboot.bin") == current);
   for (const auto& src : kModules) if (!src.on_load)
     assert(ReadFile(update / (std::string(src.folder) + src.name)) == module);
 
@@ -314,7 +317,19 @@ void Generations(const std::vector<PatchEntry>& catalogue) {
   WriteFile(update / "sce_sys/param.sfo", Metadata("CUSA99999", "01.28"));
   assert(!run(root / "other-title", original).empty());
   WriteFile(update / "sce_sys/param.sfo", Metadata("CUSA00093", "01.27"));
-  assert(!run(root / "other-version", original).empty());
+  assert(run(root / "stale-sfo", original).empty());
+  assert(DriveclubEbootBuild(update / "eboot.bin") == build);
+  assert(FolderIsVersion128(update));
+  WriteFile(update / "sce_sys/param.sfo", Metadata("CUSA00093", "01.28"));
+  auto older = current;
+  older[0x2a00 + 7] = '7';
+  WriteFile(update / "eboot.bin", older);
+  assert(!FolderIsVersion128(update));
+  assert(run(root / "other-version", original).find("PM.01.27.1.2") != std::string::npos);
+  WriteFile(update / "eboot.bin", elf);
+  assert(!FolderIsVersion128(update));
+  assert(!run(root / "no-build-marker", original).empty());
+  WriteFile(update / "eboot.bin", current);
   WriteFile(update / "sce_sys/param.sfo", Metadata("CUSA00003", "01.28"));
   assert(run(root / "supported-eu", original).empty());
 
@@ -341,7 +356,7 @@ void Generations(const std::vector<PatchEntry>& catalogue) {
   for (const auto& entry : fs::directory_iterator(failed / "prep"))
     assert(entry.path().filename().string().find(".tmp-") == std::string::npos);
   assert(ReadFile(work_a / "prep/patches.bin") == before && ReadFile(work_a / "prep/android-options.txt") == marker);
-  assert(ReadFile(update / "eboot.bin") == elf);
+  assert(ReadFile(update / "eboot.bin") == current);
   fs::remove_all(root);
   std::cout << "PASS: new-generation identity, title/version checks, atomic completion failure and unchanged source files\n";
 }

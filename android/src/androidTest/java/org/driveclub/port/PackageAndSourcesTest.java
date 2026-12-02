@@ -62,7 +62,7 @@ public final class PackageAndSourcesTest extends InstrumentationTestCase {
         assertNull("Extraction must not publish a partially selected game", library.folder(GameLibrary.BASE));
         assertEquals(BASE_EXECUTABLE, read(base.root.resolve("eboot.bin")));
         assertEquals(BASE_ARCHIVE, read(base.root.resolve("game000.dat")));
-        library.publish(base, log);
+        library.publish(base, log, () -> false);
         Uri baseUri = Uri.fromFile(base.root.toFile());
         assertEquals(baseUri, library.folder(GameLibrary.BASE));
         assertNull(library.folder(GameLibrary.UPDATE));
@@ -72,25 +72,22 @@ public final class PackageAndSourcesTest extends InstrumentationTestCase {
         PkgInstaller.Result update = installFixture("driveclub-update-test.pkg", true, "01.28");
         assertNull("The old selection must remain active until publication", library.folder(GameLibrary.UPDATE));
         assertFalse("The update fixture contains no base archive", Files.exists(update.root.resolve("game000.dat")));
-        library.publish(update, log);
-        Uri updateUri = Uri.fromFile(update.root.toFile());
+        library.publish(update, log, () -> false);
         assertEquals(baseUri, library.folder(GameLibrary.BASE));
-        assertEquals(updateUri, library.folder(GameLibrary.UPDATE));
-        assertEquals(updateUri, library.effectiveUpdate());
-        assertTrue(library.matches(baseUri, updateUri));
-        assertFalse(library.matches(baseUri, baseUri));
-        assertEquals("Publishing an overlay must not modify the base executable", BASE_EXECUTABLE, read(base.root.resolve("eboot.bin")));
+        assertNull(library.folder(GameLibrary.UPDATE));
+        assertEquals(baseUri, library.effectiveUpdate());
+        assertTrue(library.matches(baseUri, baseUri));
+        assertEquals(UPDATE_EXECUTABLE, read(base.root.resolve("eboot.bin")));
         assertEquals(BASE_ARCHIVE, read(base.root.resolve("game000.dat")));
-        assertOverlay();
+        assertMerged();
         assertEquals(SAVE, read(save));
         noStaging();
 
-        // A replacement base clears the selected overlay. Previous generations remain
-        // available until real local preparation succeeds, while saves stay outside both.
+        // The updated base remains available until real local preparation of its replacement succeeds.
         PkgInstaller.Result replacement = installFixture("driveclub-base-test.pkg", false, "01.00");
-        library.publish(replacement, log);
+        library.publish(replacement, log, () -> false);
         assertTrue("Keep the previous base until preparation succeeds", Files.exists(base.root));
-        assertTrue("Keep the previous update until preparation succeeds", Files.exists(update.root));
+        assertFalse("Discard the update staging directory after the merge", Files.exists(update.root));
         assertEquals(Uri.fromFile(replacement.root.toFile()), library.folder(GameLibrary.BASE));
         assertNull(library.folder(GameLibrary.UPDATE));
         assertEquals(SAVE, read(save));
@@ -103,9 +100,9 @@ public final class PackageAndSourcesTest extends InstrumentationTestCase {
 
     public void testCancelledAndCorruptExtractionKeepPublishedGameAndRemoveStaging() throws Exception {
         PkgInstaller.Result base = installFixture("driveclub-base-test.pkg", false, "01.00");
-        library.publish(base, log);
+        library.publish(base, log, () -> false);
         PkgInstaller.Result update = installFixture("driveclub-update-test.pkg", true, "01.28");
-        library.publish(update, log);
+        library.publish(update, log, () -> false);
         Map<String, ?> preferences = new HashMap<>(context.getSharedPreferences("game-library", Context.MODE_PRIVATE).getAll());
         Set<String> existing = installedPaths();
 
@@ -143,6 +140,24 @@ public final class PackageAndSourcesTest extends InstrumentationTestCase {
         assertPublishedUnchanged(preferences, existing, base);
     }
 
+    public void testCancelledMergeRestoresFilesInTheActiveFolder() throws Exception {
+        PkgInstaller.Result base = installFixture("driveclub-base-test.pkg", false, "01.00");
+        library.publish(base, log, () -> false);
+        PkgInstaller.Result update = installFixture("driveclub-update-test.pkg", true, "01.28");
+        AtomicLong calls = new AtomicLong();
+        try {
+            library.publish(update, log, () -> calls.incrementAndGet() >= 4);
+            fail("The merge must roll back on cancellation");
+        } catch (PkgInstaller.CancelledException expected) {
+            assertEquals(BASE_EXECUTABLE, read(base.root.resolve("eboot.bin")));
+            assertEquals(BASE_ARCHIVE, read(base.root.resolve("game000.dat")));
+            assertFalse(Files.exists(base.root.resolve("update-only.bin")));
+            assertNull(library.folder(GameLibrary.UPDATE));
+        } finally { library.discard(update, log); }
+        assertFalse(Files.exists(installed.getParent().resolve("pkg-merge")));
+        assertEquals(SAVE, read(save));
+    }
+
     public void testUnifiedFolderNeedsNoSeparateUpdateAndUsesTheSameRuntimeAccess() throws Exception {
         Path merged = Files.createDirectories(installed.resolve("unified-fixture"));
         Files.write(merged.resolve("game000.dat"), BASE_ARCHIVE.getBytes(StandardCharsets.UTF_8));
@@ -175,14 +190,14 @@ public final class PackageAndSourcesTest extends InstrumentationTestCase {
     private void assertPublishedUnchanged(Map<String, ?> preferences, Set<String> existing, PkgInstaller.Result base) throws Exception {
         assertEquals(preferences, context.getSharedPreferences("game-library", Context.MODE_PRIVATE).getAll());
         assertEquals("Only unpublished staging may be removed", existing, installedPaths());
-        assertEquals(BASE_EXECUTABLE, read(base.root.resolve("eboot.bin")));
+        assertEquals(UPDATE_EXECUTABLE, read(base.root.resolve("eboot.bin")));
         assertEquals(BASE_ARCHIVE, read(base.root.resolve("game000.dat")));
-        assertOverlay();
+        assertMerged();
         assertEquals(SAVE, read(save));
         noStaging();
     }
 
-    private void assertOverlay() throws Exception {
+    private void assertMerged() throws Exception {
         try (RuntimeFiles files = new RuntimeFiles(context, library.folder(GameLibrary.BASE), library.effectiveUpdate())) {
             assertEquals(UPDATE_EXECUTABLE, read(files, "eboot.bin"));
             assertEquals(BASE_ARCHIVE, read(files, "game000.dat"));

@@ -31,7 +31,7 @@ public final class PortActivity extends Activity {
     private long hostPageSize;
 
     private static final int SFO = 1, BASE = 2, UPDATE = 3, EXPORT_LOG = 4, INSTALL_PKG = 5,
-            IMPORT_DRIVER = 6, EXPORT_GRAPHICS = 7;
+            IMPORT_DRIVER = 6, EXPORT_GRAPHICS = 7, PKG_WRITE_ACCESS = 8;
     private static final int BG = 0xff101116, PANEL = 0xff202128, RED = 0xffff394e,
             WHITE = 0xfffafafa, MUTED = 0xffc0c1ca;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
@@ -48,6 +48,8 @@ public final class PortActivity extends Activity {
     private final ArrayList<Button> sourceActions = new ArrayList<>();
     private final AtomicBoolean cancelInstall = new AtomicBoolean();
     private boolean packageBusy;
+    private Uri pendingPackage, pendingPackageBase;
+    private PkgInstaller.Plan pendingPackagePlan;
     private String packageStatus = "Instale o jogo base ou uma atualização a partir de um arquivo PKG local.";
     private int packageProgress;
     private long graphicsQuery;
@@ -289,9 +291,7 @@ public final class PortActivity extends Activity {
     }
 
     private void prepareLocal(boolean refresh) {
-        Uri base = library.folder(GameLibrary.BASE);
-        Uri update = library.effectiveUpdate();
-        if (!nativeReady || base == null || packageBusy || preparing) return;
+        if (!nativeReady || library.folder(GameLibrary.BASE) == null || packageBusy || preparing) return;
         PerformanceSettings options = PerformanceSettings.read(this);
         prepared = null;
         preparedSettings = null;
@@ -300,6 +300,8 @@ public final class PortActivity extends Activity {
         if (system) body();
         worker.execute(() -> {
             try {
+                library.recoverMergedUpdate(log);
+                Uri base = library.folder(GameLibrary.BASE), update = library.effectiveUpdate();
                 java.nio.file.Path ready = LocalGame.prepare(getApplicationContext(), library, base, update, refresh, options, log,
                         (stage, message) -> {
                             String[] steps = {"Verificando as pastas…", "Lendo os módulos…", "Convertendo o executável…",
@@ -332,7 +334,7 @@ public final class PortActivity extends Activity {
                 String message = e.getMessage();
                 log.write("Preparação local", message == null ? e.getClass().getSimpleName() : message);
                 runOnUiThread(() -> {
-                    if (!isDestroyed() && library.matches(base, update)) {
+                    if (!isDestroyed()) {
                         preparing = false;
                         setPreparation("Não foi possível preparar: " + (message == null ? "consulte os logs." : message));
                     }
@@ -392,6 +394,7 @@ public final class PortActivity extends Activity {
         box.addView(result);
         sourceActions.add(action(box, selected ? "Trocar pasta  ›" : "Escolher pasta  ›", () -> startActivityForResult(
                 new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        | (GameLibrary.BASE.equals(key) ? Intent.FLAG_GRANT_WRITE_URI_PERMISSION : 0)
                         | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION), request)));
         if (GameLibrary.UPDATE.equals(key) && selected)
             sourceActions.add(action(box, "Usar atualização da pasta do jogo", () -> {
@@ -603,8 +606,7 @@ public final class PortActivity extends Activity {
                 if (cancelInstall.get()) throw new PkgInstaller.CancelledException();
                 if (plan.isUpdate && library.folder(GameLibrary.BASE) == null)
                     throw new IOException("Selecione a pasta do jogo ou instale o PKG base antes da atualização.");
-                if (plan.isUpdate && !plan.version.matches("0*1\\.28"))
-                    throw new IOException("Este runtime usa a atualização 1.28. O PKG selecionado é " + plan.version + ".");
+                if (!plan.skippedMetadata.isEmpty()) log.write("PKG", "Metadados opcionais não extraídos: " + plan.skippedMetadata);
                 runOnUiThread(() -> {
                     if (isDestroyed() || isFinishing()) return;
                     packageBusy = false;
@@ -614,7 +616,7 @@ public final class PortActivity extends Activity {
                     String size = plan.extractedBytes > 0 ? Formatter.formatFileSize(this, plan.extractedBytes) : "a verificar";
                     String message = type + " · " + plan.title + "\n" + plan.titleId + " · versão " + plan.version
                             + "\nEspaço para instalação: " + size
-                            + "\n\n" + (plan.isUpdate ? "A atualização será usada com o jogo selecionado."
+                            + "\n\n" + (plan.isUpdate ? "Os arquivos da atualização substituirão os correspondentes na pasta do jogo."
                             : "A nova instalação ficará selecionada no aplicativo.") + " Seus saves serão mantidos.";
                     new AlertDialog.Builder(this).setTitle(plan.isUpdate ? "Instalar atualização" : "Instalar jogo")
                             .setMessage(message).setNegativeButton("Cancelar", null)
@@ -628,6 +630,19 @@ public final class PortActivity extends Activity {
 
     private void installPackage(Uri uri, PkgInstaller.Plan plan) {
         if (packageBusy || preparing) return;
+        Uri base = library.folder(GameLibrary.BASE);
+        if (plan.isUpdate && base != null && !library.hasWriteGrant(base)) {
+            pendingPackage = uri;
+            pendingPackageBase = base;
+            pendingPackagePlan = plan;
+            notice("PKG", "Selecione a mesma pasta do jogo para autorizar a gravação.");
+            Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                            | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+                    .putExtra(android.provider.DocumentsContract.EXTRA_INITIAL_URI, base);
+            startActivityForResult(pick, PKG_WRITE_ACCESS);
+            return;
+        }
         cancelInstall.set(false);
         packageBusy = true;
         packageProgress = 0;
@@ -659,14 +674,27 @@ public final class PortActivity extends Activity {
                     return true;
                 });
                 if (cancelInstall.get() || Thread.currentThread().isInterrupted()) throw new PkgInstaller.CancelledException();
-                library.publish(result, log);
+                if (result.isUpdate) {
+                    String build = LocalGame.ebootBuildNative(result.root.resolve("eboot.bin").toString());
+                    if (build == null || !build.startsWith("PM.01.28."))
+                        throw new IOException("O eboot.bin do PKG não é a atualização 1.28" +
+                                (build == null || build.isEmpty() ? "." : " (" + build + ")."));
+                    log.write("PKG", "Versão confirmada no eboot.bin do PKG: " + build);
+                    runOnUiThread(() -> {
+                        if (isDestroyed()) return;
+                        packageStatus = "Aplicando arquivos na pasta do jogo…";
+                        updatePackageProgress();
+                    });
+                }
+                library.publish(result, log, () -> cancelInstall.get() || Thread.currentThread().isInterrupted());
                 published = true;
                 log.write("PKG", "Instalação concluída e ativada: " + result.titleId + " " + result.version);
                 runOnUiThread(() -> {
                     if (isDestroyed()) return;
                     packageBusy = false;
                     packageProgress = 1000;
-                    packageStatus = (plan.isUpdate ? "Atualização " : "Jogo ") + plan.version + " instalado neste aparelho.";
+                    packageStatus = plan.isUpdate ? "Atualização 1.28 aplicada na pasta do jogo."
+                            : "Jogo base instalado neste aparelho.";
                     prepared = null;
                     getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                     body();
@@ -720,6 +748,21 @@ public final class PortActivity extends Activity {
 
     @Override protected void onActivityResult(int request, int code, Intent data) {
         super.onActivityResult(request, code, data);
+        if (request == PKG_WRITE_ACCESS) {
+            Uri source = pendingPackage, base = pendingPackageBase;
+            PkgInstaller.Plan plan = pendingPackagePlan;
+            pendingPackage = pendingPackageBase = null;
+            pendingPackagePlan = null;
+            if (code != RESULT_OK || data == null || plan == null) return;
+            try {
+                if (!base.equals(data.getData()) || !base.equals(library.folder(GameLibrary.BASE)) ||
+                        (data.getFlags() & Intent.FLAG_GRANT_WRITE_URI_PERMISSION) == 0)
+                    throw new IOException("Selecione a pasta ativa do jogo e autorize a gravação");
+                library.select(GameLibrary.BASE, base, data.getFlags());
+                installPackage(source, plan);
+            } catch (IOException | SecurityException error) { finishPackageError(error); }
+            return;
+        }
         if (code != RESULT_OK || data == null || data.getData() == null) return;
         Uri uri = data.getData();
         if (request == EXPORT_LOG) {
@@ -728,7 +771,7 @@ public final class PortActivity extends Activity {
             worker.execute(() -> exportGraphicsCapture(uri));
         } else if (request == BASE || request == UPDATE) {
             try {
-                library.select(request == BASE ? GameLibrary.BASE : GameLibrary.UPDATE, uri);
+                library.select(request == BASE ? GameLibrary.BASE : GameLibrary.UPDATE, uri, data.getFlags());
                 prepareLocal(true);
             }
             catch (IOException | SecurityException e) { notice("Pasta", "Falha ao selecionar a pasta: " + e.getMessage()); }

@@ -37,6 +37,25 @@ fn encrypted_signed_compressed_pkg_round_trip() {
 }
 
 #[test]
+fn unavailable_optional_metadata_does_not_block_full_pkg() {
+    let temp = Temp::new();
+    let source = write_fixture(&temp.0.join("optional-metadata.pkg"), Options::default()).unwrap();
+    source.write_all_at(&4u32.to_be_bytes(), 0xc).unwrap();
+    source.write_all_at(&4u32.to_be_bytes(), 0x10).unwrap();
+    let mut entry = [0u8; 32];
+    for (at, value) in [(0, 0x402u32), (8, 0x80000000), (12, 0x2000), (16, 0x3100), (20, 16)] {
+        entry[at..at + 4].copy_from_slice(&value.to_be_bytes());
+    }
+    source.write_all_at(&entry, 0x1800 + 3 * 32).unwrap();
+    let plan = inspect(&source).unwrap();
+    assert_eq!(plan.skipped_metadata, ["sce_sys/nptitle.dat"]);
+    let stage = temp.stage("installed");
+    install(&source, &plan, &stage).unwrap();
+    assert_eq!(fs::read(stage.join("game000.dat")).unwrap(), support::BASE_ARCHIVE);
+    assert!(!stage.join("sce_sys/nptitle.dat").exists());
+}
+
+#[test]
 fn update_is_a_separate_overlay_and_existing_destination_is_never_overwritten() {
     let temp = Temp::new(); let base = temp.stage("existing-base");
     fs::write(base.join("game000.dat"), b"keep-existing-archive").unwrap();

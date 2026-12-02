@@ -11,7 +11,9 @@ import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.StringJoiner;
 import java.util.UUID;
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -23,7 +25,7 @@ final class PkgInstaller {
     }
 
     static final class Plan {
-        final String titleId, title, version, contentId, fingerprint;
+        final String titleId, title, version, contentId, fingerprint, skippedMetadata;
         final boolean isUpdate;
         final long packageBytes, extractedBytes;
 
@@ -36,6 +38,10 @@ final class PkgInstaller {
             isUpdate = value.getBoolean("isUpdate");
             packageBytes = value.getLong("packageBytes");
             extractedBytes = value.getLong("extractedBytes");
+            StringJoiner omitted = new StringJoiner(", ");
+            JSONArray metadata = value.optJSONArray("skippedMetadata");
+            if (metadata != null) for (int i = 0; i < metadata.length(); i++) omitted.add(metadata.getString(i));
+            skippedMetadata = omitted.toString();
         }
     }
 
@@ -120,7 +126,11 @@ final class PkgInstaller {
                 if (!extracted.fingerprint.equals(current.fingerprint))
                     throw new IOException("Os metadados do PKG mudaram durante a instalação.");
             }
-            Path destination = installed.resolve((extracted.isUpdate ? "update-" : "base-") + UUID.randomUUID());
+            if (extracted.isUpdate) {
+                complete = true;
+                return new Result(extracted, staging);
+            }
+            Path destination = installed.resolve("base-" + UUID.randomUUID());
             try {
                 Files.move(staging, destination, StandardCopyOption.ATOMIC_MOVE);
             } catch (AtomicMoveNotSupportedException error) {
@@ -151,7 +161,7 @@ final class PkgInstaller {
         }
     }
 
-    private static void deleteStaging(Path staging) throws IOException {
+    static void deleteStaging(Path staging) throws IOException {
         // This walk never follows symlinks and only visits this invocation's unique staging root.
         Files.walkFileTree(staging, new SimpleFileVisitor<Path>() {
             @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attributes) throws IOException {

@@ -2,7 +2,7 @@
 //! Input is a borrowed SAF descriptor. No package copy or executable subprocess is used.
 use memmap2::MmapOptions;
 use orbis_pfs::{directory::{DirEntry, Directory}, image::Image, pfsc::PfscImage};
-use orbis_pkg::{entry::{EntryId, PkgEntry}, header::PkgHeader, Pkg};
+use orbis_pkg::{entry::{EntryId, PkgEntry}, header::PkgHeader, EntryDataError, Pkg};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
@@ -31,6 +31,7 @@ pub struct Plan {
     pub is_update: bool,
     pub package_bytes: u64,
     pub extracted_bytes: u64,
+    pub skipped_metadata: Vec<String>,
 }
 
 fn error(context: &str, value: impl std::fmt::Debug) -> String {
@@ -134,6 +135,7 @@ struct Contents<'a> {
     files: Vec<Work<'a>>,
     directories: Vec<PathBuf>,
     metadata: Vec<(PathBuf, Vec<u8>)>,
+    skipped_metadata: Vec<String>,
     total: u64,
 }
 
@@ -176,7 +178,7 @@ fn collect<'a>(dir: Directory<'a>, parent: &Path, depth: usize, names: &mut Hash
 }
 
 fn contents<'a>(pkg: &'a Pkg<&'a [u8]>) -> Result<Contents<'a>> {
-    let mut output = Contents { files: Vec::new(), directories: Vec::new(), metadata: Vec::new(), total: 0 };
+    let mut output = Contents { files: Vec::new(), directories: Vec::new(), metadata: Vec::new(), skipped_metadata: Vec::new(), total: 0 };
     let image = pkg.get_pfs_image().ok_or("Imagem PFS truncada.")?;
     let outer = orbis_pfs::open_slice(image.data, Some(image.ekpfs)).map_err(|e| error("PFS externo inválido ou criptografia não suportada", e))?;
     let mut root = directory_root(&outer)?.open().map_err(|e| error("PFS externo inválido", e))?;
@@ -196,10 +198,19 @@ fn contents<'a>(pkg: &'a Pkg<&'a [u8]>) -> Result<Contents<'a>> {
     let mut metadata_bytes = 0usize;
     for value in pkg.entries() {
         let (_, entry) = value.map_err(|e| error("Entrada PKG inválida", e))?;
+        if matches!(entry.entry_id(), EntryId::Digests | EntryId::EntryKeys | EntryId::PfsImageKey |
+            EntryId::GeneralDigests | EntryId::Metas | EntryId::EntryNames) { continue; }
         let Some(path) = entry.to_path("sce_sys") else { continue };
         safe_path(&path)?;
         check(names.insert(path.to_string_lossy().to_ascii_lowercase()), "Metadados e PFS contêm caminhos em conflito.")?;
-        let data = pkg.entry_data(&entry).map_err(|e| error("Não foi possível decifrar uma entrada PKG; apenas FPKGs compatíveis são aceitos", e))?;
+        let data = match pkg.entry_data(&entry) {
+            Ok(data) => data,
+            Err(EntryDataError::NoDecryptionKey { .. }) if entry.entry_id() != EntryId::ParamSfo => {
+                output.skipped_metadata.push(path.to_string_lossy().into_owned());
+                continue;
+            }
+            Err(e) => return Err(format!("Não foi possível ler {}: {e:?}", path.display())),
+        };
         metadata_bytes = metadata_bytes.checked_add(data.len()).ok_or("Metadados PKG excessivos.")?;
         check(metadata_bytes <= MAX_METADATA, "Metadados PKG excedem o limite de 64 MiB.")?;
         output.total += data.len() as u64;
@@ -235,6 +246,7 @@ fn prepare<'a>(pkg: &'a Pkg<&'a [u8]>, raw: &[u8], modified: (i64, i64)) -> Resu
         title_id: "CUSA00093".into(), title: fields.get("TITLE").cloned().unwrap_or_else(|| "DRIVECLUB".into()),
         version, content_id: pkg.header().content_id().as_str().into(), fingerprint: format!("{:x}", hash.finalize()),
         is_update, package_bytes: raw.len() as u64, extracted_bytes: output.total,
+        skipped_metadata: output.skipped_metadata.clone(),
     };
     Ok((plan, output))
 }

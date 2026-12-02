@@ -20,6 +20,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -393,6 +394,34 @@ bool Version128(const std::map<std::string, std::string>& sfo) {
   }
   return false;
 }
+
+std::string EbootBuild(const SelfFile& self) {
+  std::string build;
+  const auto digit = [](char c) { return c >= '0' && c <= '9'; };
+  for (const auto& segment : self.ph) {
+    if (segment.type != 1 || !segment.filesz) continue;
+    Span(self.elf, segment.offset, segment.filesz);
+    const std::string_view bytes(reinterpret_cast<const char*>(self.elf.data() + segment.offset), segment.filesz);
+    for (size_t at = bytes.find("PM."); at != bytes.npos; at = bytes.find("PM.", at + 3)) {
+      if (at && bytes[at - 1] != '\0') continue;
+      const auto candidate = bytes.substr(at, 33);
+      if (candidate.size() < 13 || candidate[5] != '.' || candidate[8] != '.' ||
+          !digit(candidate[3]) || !digit(candidate[4]) || !digit(candidate[6]) || !digit(candidate[7])) continue;
+      size_t first = 9, end = first;
+      while (end < candidate.size() && digit(candidate[end])) ++end;
+      if (end == first || end == candidate.size() || candidate[end] != '.') continue;
+      first = ++end;
+      while (end < candidate.size() && digit(candidate[end])) ++end;
+      if (end == first || end == candidate.size() || candidate[end] != '\0') continue;
+      const std::string_view found = candidate.substr(0, end);
+      if (!build.empty() && build != found) Fail("eboot.bin contains conflicting Driveclub build markers");
+      build = found;
+    }
+  }
+  return build;
+}
+
+bool IsBuild128(std::string_view build) { return build.starts_with("PM.01.28."); }
 
 bool InitEnvIsRet(const fs::path& libc_path) {
   const Module m = LoadModule(libc_path);
@@ -1064,11 +1093,13 @@ bool SfoIsVersion128(const fs::path& param_sfo) {
   }
 }
 
+std::string DriveclubEbootBuild(const fs::path& eboot) {
+  return EbootBuild(ParseSelf(ReadFile(eboot)));
+}
+
 bool FolderIsVersion128(const fs::path& folder) {
-  if (SfoIsVersion128(folder / "sce_sys" / "param.sfo")) return true;
   try {
-    const Bytes eboot = ReadFile(folder / "eboot.bin");
-    return eboot.size() == 25650713 && Fnv1a64(eboot) == "c706870aa4881011";
+    return IsBuild128(DriveclubEbootBuild(folder / "eboot.bin"));
   } catch (const std::exception&) {
     return false;
   }
@@ -1157,10 +1188,16 @@ std::string PrepareGame(const fs::path& update, const fs::path& base, const fs::
     // The US release (CUSA00093) or the European one (CUSA00003).
     const std::string title = sfo.count("TITLE_ID") ? sfo.at("TITLE_ID") : std::string();
     if (!IsDriveclubTitle(title)) return "The update folder is not DriveClub (CUSA00093 or CUSA00003).";
-    if (!FolderIsVersion128(update)) {
-      const auto field = [&](const char* key) { return sfo.count(key) ? sfo.at(key) : std::string("none"); };
-      return "The update folder must be DriveClub version 1.28 (its param.sfo says APP_VER " + field("APP_VER") + ", VERSION " + field("VERSION") + ").";
+    const Module main = LoadModule(update / "eboot.bin");
+    const std::string build = EbootBuild(main.self);
+    if (!IsBuild128(build)) {
+      if (options) return build.empty()
+          ? "O eboot.bin selecionado não contém a identificação de build do Driveclub 1.28. Confira a pasta ou o PKG da atualização."
+          : "O eboot.bin selecionado é da build " + build + ". O port exige o executável da atualização 1.28.";
+      return build.empty() ? "eboot.bin has no Driveclub 1.28 build marker."
+                           : "Driveclub 1.28 is required; eboot.bin reports " + build + ".";
     }
+    if (options) progress(7, "Versão confirmada no eboot.bin: " + build);
     if (!fs::exists(base / "game000.dat")) return "The base game folder has no game000.dat.";
     patch_title = title;
 
@@ -1182,7 +1219,6 @@ std::string PrepareGame(const fs::path& update, const fs::path& base, const fs::
     }
 
     progress(2, "Converting the game executable");
-    const Module main = LoadModule(update / "eboot.bin");
     const bool init_env_ret = InitEnvIsRet(libc_path);
     Image img = PrepareImage(main.self, init_env_ret, main);
     // Validate all selected Android writes before producing a linked image.

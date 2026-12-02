@@ -40,8 +40,10 @@ UpdateMetadata InspectUpdateMetadata(const std::vector<uint8_t>& bytes);
 // Whether a param.sfo says the game is version 1.28 (its APP_VER or VERSION field).
 bool SfoIsVersion128(const std::filesystem::path& param_sfo);
 
-// Whether a folder holds the version 1.28 update: its param.sfo says so, or (when a repacked dump has another
-// version in the file) its eboot.bin is the very file of the 1.28 update.
+// Read the build marker from the loadable SELF/ELF image, independent of param.sfo.
+std::string DriveclubEbootBuild(const std::filesystem::path& eboot);
+
+// Whether eboot.bin holds a Driveclub 1.28 executable.
 bool FolderIsVersion128(const std::filesystem::path& folder);
 
 // One text or number field of a param.sfo ("" when it is missing or the file cannot be read).

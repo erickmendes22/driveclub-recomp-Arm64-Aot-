@@ -13,6 +13,7 @@ import java.util.Comparator;
 import java.util.Objects;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 import java.util.stream.Stream;
 
 /** A game folder can already include its update; a separate update is an optional overlay. */
@@ -41,15 +42,16 @@ final class GameLibrary {
         return Objects.equals(base, folder(BASE)) && Objects.equals(update, effectiveUpdate());
     }
 
-    void select(String key, Uri tree) throws IOException {
+    void select(String key, Uri tree, int granted) throws IOException {
         if (!"content".equals(tree.getScheme()) || !android.provider.DocumentsContract.isTreeUri(tree))
             throw new IOException("Selecione uma pasta pelo seletor do Android");
-        context.getContentResolver().takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        context.getContentResolver().takePersistableUriPermission(tree, granted &
+                (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION));
         Uri oldBase = folder(BASE), oldUpdate = folder(UPDATE);
         SharedPreferences.Editor change = prefs.edit().putString(key, tree.toString());
         rememberSelection(change, oldBase, oldUpdate);
         // A newly selected game is self-contained unless the user adds an overlay afterwards.
-        if (BASE.equals(key)) change.remove(UPDATE);
+        if (BASE.equals(key) && !tree.equals(oldBase)) change.remove(UPDATE);
         if (!change.commit()) throw new IOException("Não foi possível salvar a pasta selecionada");
         releaseUnusedGrant(oldBase);
         releaseUnusedGrant(oldUpdate);
@@ -67,21 +69,58 @@ final class GameLibrary {
         if (old == null || !"content".equals(old.getScheme()) || old.equals(folder(BASE)) || old.equals(folder(UPDATE))
                 || old.equals(folder(PREVIOUS_BASE)) || old.equals(folder(PREVIOUS_UPDATE))) return;
         try {
-            context.getContentResolver().releasePersistableUriPermission(old, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            int flags = Intent.FLAG_GRANT_READ_URI_PERMISSION;
+            if (hasWriteGrant(old)) flags |= Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
+            context.getContentResolver().releasePersistableUriPermission(old, flags);
         } catch (SecurityException ignored) { /* The provider may already have revoked it. */ }
     }
 
-    /** Publish only a complete extraction. No current files or save data are modified in place. */
-    void publish(PkgInstaller.Result result, PortLog log) throws IOException {
+    boolean hasWriteGrant(Uri tree) {
+        if (tree == null) return false;
+        if ("file".equals(tree.getScheme())) return true;
+        return context.getContentResolver().getPersistedUriPermissions().stream()
+                .anyMatch(permission -> tree.equals(permission.getUri()) && permission.isWritePermission());
+    }
+
+    private void publishMergedSelection(Uri base) throws IOException {
+        if (!base.equals(folder(BASE))) return;
+        Set<String> cleanup = new HashSet<>(prefs.getStringSet(CLEANUP, java.util.Collections.emptySet()));
+        remember(cleanup, folder(UPDATE));
+        if (!prefs.edit().remove(UPDATE).putStringSet(CLEANUP, cleanup).commit())
+            throw new IOException("Falha ao ativar o conteúdo aplicado na pasta do jogo");
+    }
+
+    void recoverMergedUpdate(PortLog log) throws IOException {
+        Uri finished = PkgMerge.recover(context);
+        if (finished == null) return;
+        publishMergedSelection(finished);
+        try { PkgMerge.finish(context, finished); }
+        catch (IOException | SecurityException cleanup) {
+            log.write("PKG", "Atualização aplicada. Limpeza temporária pendente: " + cleanup.getMessage());
+        }
+    }
+
+    /** Publish a complete base installation or merge a complete update into the active base. */
+    void publish(PkgInstaller.Result result, PortLog log, BooleanSupplier cancelled) throws IOException {
         if (!"CUSA00093".equals(result.titleId)) throw new IOException("Este PKG não pertence ao Driveclub CUSA00093");
         Uri uri = Uri.fromFile(result.root.toFile());
         RuntimeFiles.checkedInstalledRoot(context, uri);
         Uri oldBase = folder(BASE), oldUpdate = folder(UPDATE);
-        if (result.isUpdate && oldBase == null)
-            throw new IOException("Instale o jogo base ou selecione sua pasta antes de instalar a atualização");
-        SharedPreferences.Editor change = prefs.edit();
-        if (result.isUpdate) change.putString(UPDATE, uri.toString());
-        else change.putString(BASE, uri.toString()).remove(UPDATE);
+        if (result.isUpdate) {
+            if (oldBase == null) throw new IOException("Selecione o jogo base antes de instalar a atualização");
+            if (!hasWriteGrant(oldBase)) throw new IOException("Permita gravação na pasta do jogo para aplicar a atualização");
+            recoverMergedUpdate(log);
+            try (RuntimeFiles base = new RuntimeFiles(context, oldBase, oldBase)) {
+                if (!base.hasFile("game000.dat")) throw new IOException("A pasta selecionada não contém o jogo base");
+            }
+            PkgMerge.apply(context, oldBase, result.root, cancelled);
+            publishMergedSelection(oldBase);
+            releaseUnusedGrant(oldUpdate);
+            recoverMergedUpdate(log);
+            discard(result, log);
+            return;
+        }
+        SharedPreferences.Editor change = prefs.edit().putString(BASE, uri.toString()).remove(UPDATE);
         rememberSelection(change, oldBase, oldUpdate);
         if (!change.commit()) throw new IOException("Não foi possível ativar o PKG instalado");
         releaseUnusedGrant(oldBase);

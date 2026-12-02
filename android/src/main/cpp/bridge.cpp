@@ -26,12 +26,26 @@ Java_org_driveclub_port_PortActivity_inspect(JNIEnv* env, jclass, jbyteArray byt
     }
     const char* result = "Metadados inválidos ou sem TITLE_ID.";
     switch (InspectUpdateMetadata(data)) {
-        case UpdateMetadata::driveclub_128: result = "Driveclub identificado. Atualização 1.28 confirmada pelo SFO."; break;
-        case UpdateMetadata::other_version: result = "Driveclub identificado. O executável será conferido durante a preparação."; break;
+        case UpdateMetadata::driveclub_128:
+        case UpdateMetadata::other_version: result = "Driveclub identificado. A preparação verifica a versão no eboot.bin."; break;
         case UpdateMetadata::other_title: result = "O título indicado pelo SFO não é uma edição compatível de Driveclub."; break;
         case UpdateMetadata::invalid: break;
     }
     return env->NewStringUTF(result);
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_driveclub_port_LocalGame_ebootBuildNative(JNIEnv* env, jclass, jstring path) {
+    const char* raw = env->GetStringUTFChars(path, nullptr);
+    if (!raw) return nullptr;
+    std::filesystem::path executable(raw);
+    env->ReleaseStringUTFChars(path, raw);
+    try {
+        return env->NewStringUTF(DriveclubEbootBuild(executable).c_str());
+    } catch (const std::exception& error) {
+        if (!env->ExceptionCheck()) env->ThrowNew(env->FindClass("java/io/IOException"), error.what());
+        return nullptr;
+    }
 }
 
 extern "C" JNIEXPORT jstring JNICALL
