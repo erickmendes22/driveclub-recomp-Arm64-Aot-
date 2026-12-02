@@ -197,6 +197,10 @@ public:
         ReadCounters(phase_previous, BbAndroidPerf::phases);
         ReadCounters(wait_previous, BbAndroidPerf::timeline_waits);
         ReadCounters(pipe_previous, BbAndroidPerf::pipe_waits);
+        ReadCounters(memory_previous, BbAndroidPerf::memory_waits);
+        direct_reads = ReadVolume(BbAndroidPerf::sync_readback_direct);
+        staged_reads = ReadVolume(BbAndroidPerf::sync_readback_staging);
+        pm4_stores = BbAndroidPerf::pm4_write_faults_avoided.load(std::memory_order_relaxed);
         spill_bytes = BbAndroidPerf::stream_spill_bytes.load(std::memory_order_relaxed);
         spills = BbAndroidPerf::stream_spills.load(std::memory_order_relaxed);
         threads = ReadThreadCpu();
@@ -231,6 +235,21 @@ public:
         spills = current_spills;
         spill_bytes = current_bytes;
 
+        constexpr std::array memory_labels{"graphics", "compute", "constant_dump"};
+        fmt::format_to(out, "\nPERF_MEMORY_ORDER frames={} wait_wall_ms/frame", frames);
+        AppendCounters(log, memory_previous, BbAndroidPerf::memory_waits, memory_labels, frames);
+        const auto direct = ReadVolume(BbAndroidPerf::sync_readback_direct);
+        const auto staged = ReadVolume(BbAndroidPerf::sync_readback_staging);
+        const u64 stores = BbAndroidPerf::pm4_write_faults_avoided.load(std::memory_order_relaxed);
+        fmt::format_to(out, "\nPERF_READBACK frames={} direct_jobs={} direct_bytes={} "
+                            "staged_jobs={} staged_bytes={} pm4_write_faults_avoided={}",
+                       frames, direct.jobs - direct_reads.jobs, direct.bytes - direct_reads.bytes,
+                       staged.jobs - staged_reads.jobs, staged.bytes - staged_reads.bytes,
+                       stores - pm4_stores);
+        direct_reads = direct;
+        staged_reads = staged;
+        pm4_stores = stores;
+
         auto current = ReadThreadCpu();
         std::vector<ThreadCpu> deltas;
         bool runnable_available = false;
@@ -263,6 +282,16 @@ public:
     }
 
 private:
+    struct Volume {
+        u64 jobs{};
+        u64 bytes{};
+    };
+
+    static Volume ReadVolume(const BbAndroidPerf::ReadbackVolume& volume) {
+        return {volume.jobs.load(std::memory_order_relaxed),
+                volume.bytes.load(std::memory_order_relaxed)};
+    }
+
     struct Value {
         u64 ns{};
         u64 samples{};
@@ -301,6 +330,9 @@ private:
     std::array<Value, BbAndroidPerf::PhaseCount> phase_previous{};
     std::array<Value, BbAndroidPerf::timeline_waits.size()> wait_previous{};
     std::array<Value, BbAndroidPerf::PipeReasonCount> pipe_previous{};
+    std::array<Value, BbAndroidPerf::memory_waits.size()> memory_previous{};
+    Volume direct_reads{}, staged_reads{};
+    u64 pm4_stores{};
     u64 spill_bytes{};
     u64 spills{};
     ThreadSnapshot threads;

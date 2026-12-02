@@ -160,7 +160,8 @@ public:
                     u64 toggle = BbToggle::PipelinedTasks, bool writes_guest_memory = true);
     /// bbport: stage A, before a pipeline selection: WriteData/DMA queued for stage B may write the
     /// descriptor tables the selection walks; wait until stage B has run the last one.
-    void WaitQueuedMemoryWrites();
+    void WaitQueuedMemoryWrites(BbAndroidPerf::MemoryWait source =
+                                    BbAndroidPerf::MemoryWait::Graphics);
     u64 last_memory_task = 0;
     /// Stage A: the draw pipe position after the last handed-over packet, and whether the
     /// recording thread has run everything before a position.

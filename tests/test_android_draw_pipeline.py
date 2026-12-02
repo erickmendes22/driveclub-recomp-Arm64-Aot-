@@ -18,14 +18,17 @@ COMMON = r'''
 #include <cassert>
 #include <chrono>
 #include <condition_variable>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <linux/futex.h>
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include <vector>
 #include "bbport_android_perf.h"
@@ -100,10 +103,22 @@ int main() {
     }
     pipe.Drain();
     assert(state.next == wrap_packets && pipe.Idle());
+    // The consumer can meet the second position while the producer is
+    // finishing its first wait. Repeatedly re-arm the handoff in both orders.
+    constexpr u32 handoffs = 12000;
+    for (u32 i = wrap_packets; i < wrap_packets + handoffs; i += 2) {
+        Enqueue(pipe, i, 128);
+        const u64 first = pipe.Head();
+        Enqueue(pipe, i + 1, 256);
+        pipe.WaitFor(first, BbAndroidPerf::MemoryWait::ConstDump);
+        assert(pipe.Reached(first));
+        pipe.WaitFor(pipe.Head(), BbAndroidPerf::MemoryWait::Compute);
+        assert(state.next == i + 2);
+    }
     state.delay = true;
     const auto wall = std::chrono::steady_clock::now();
     const double begin = CpuMs();
-    for (u32 i = wrap_packets; i < wrap_packets + 2000; ++i) {
+    for (u32 i = wrap_packets + handoffs; i < wrap_packets + handoffs + 2000; ++i) {
         Enqueue(pipe, i, 1024);
         if (i % 2) {
             pipe.Drain(pipe.ReasonConstRam);

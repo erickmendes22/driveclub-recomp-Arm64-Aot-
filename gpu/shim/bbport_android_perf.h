@@ -11,6 +11,8 @@
 
 namespace BbAndroidPerf {
 
+enum class MemoryWait { Graphics, Compute, ConstDump, Count };
+
 enum Phase {
     GraphicsLookup,
     ComputeLookup,
@@ -38,6 +40,13 @@ inline std::array<Counter, 10> timeline_waits;
 enum PipeReason { PipeConstRam, PipeCommands, PipeCompute, PipeSubmit, PipeDraw,
                   PipeRasterizer, PipePm4, PipeMemory, PipeSpace, PipeReasonCount };
 inline std::array<Counter, PipeReasonCount> pipe_waits;
+inline std::array<Counter, static_cast<unsigned>(MemoryWait::Count)> memory_waits;
+struct ReadbackVolume {
+    std::atomic<std::uint64_t> jobs{};
+    std::atomic<std::uint64_t> bytes{};
+};
+inline ReadbackVolume sync_readback_direct, sync_readback_staging;
+inline std::atomic<std::uint64_t> pm4_write_faults_avoided{};
 inline std::atomic<std::uint64_t> stream_spill_bytes{};
 inline std::atomic<std::uint64_t> stream_spills{};
 inline std::atomic<bool> enabled{};

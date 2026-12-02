@@ -940,11 +940,11 @@ bool Rasterizer::RunInOrder(OrderedTask task, const void* data, u32 size, u64 to
     return true;
 }
 
-void Rasterizer::WaitQueuedMemoryWrites() {
+void Rasterizer::WaitQueuedMemoryWrites(BbAndroidPerf::MemoryWait source) {
     // bbport: the selection reads guest memory (SRT walk, fetch V#s, sharps) a queued
     // WriteData or DmaData may still change; only that packet has to have run, not the whole ring.
     if (draw_pipe && last_memory_task && OnStageA()) {
-        draw_pipe->WaitFor(last_memory_task);
+        draw_pipe->WaitFor(last_memory_task, source);
     }
 }
 
@@ -2316,7 +2316,7 @@ void Rasterizer::DispatchDirect() {
     if (!pipelined) {
         DrainDrawPipe();
     }
-    WaitQueuedMemoryWrites();
+    WaitQueuedMemoryWrites(BbAndroidPerf::MemoryWait::Compute);
     const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
     if (!pipeline) {
         return;
@@ -2598,7 +2598,7 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     if (!pipelined) {
         DrainDrawPipe();
     }
-    WaitQueuedMemoryWrites();
+    WaitQueuedMemoryWrites(BbAndroidPerf::MemoryWait::Compute);
     const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
     if (!pipeline) {
         return;

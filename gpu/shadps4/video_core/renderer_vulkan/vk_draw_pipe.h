@@ -22,8 +22,10 @@
 #include <chrono>
 #include <cstring>
 #ifdef __ANDROID__
-#include <condition_variable>
-#include <mutex>
+#include <cerrno>
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #endif
 #include <memory>
 #include <thread>
@@ -162,7 +164,8 @@ public:
     }
 
     /// Stage A: waits until stage B has run everything before `position` (it keeps going after it).
-    void WaitFor(u64 position) {
+    void WaitFor(u64 position, [[maybe_unused]] BbAndroidPerf::MemoryWait source =
+                                   BbAndroidPerf::MemoryWait::Graphics) {
         if (Reached(position)) {
             return;
         }
@@ -171,8 +174,9 @@ public:
         if (ParkEnabled()) {
             const auto started = BbAndroidPerf::Clock::now();
             WaitForPosition(position, ReasonRasterizer);
-            BbAndroidPerf::Add(BbAndroidPerf::pipe_waits[BbAndroidPerf::PipeMemory],
-                               BbAndroidPerf::Clock::now() - started);
+            const auto elapsed = BbAndroidPerf::Clock::now() - started;
+            BbAndroidPerf::Add(BbAndroidPerf::pipe_waits[BbAndroidPerf::PipeMemory], elapsed);
+            BbAndroidPerf::Add(BbAndroidPerf::memory_waits[static_cast<unsigned>(source)], elapsed);
             return;
         }
 #endif
@@ -221,9 +225,8 @@ private:
         return enabled;
     }
 
-    // Only the producer parks. Sequentially consistent publication and the
-    // recheck under the mutex cover the race with the consumer reaching target
-    // before it notices the waiter. The consumer signals only at that target.
+    // A futex epoch closes the race between observing progress and entering
+    // the kernel. The consumer never takes a mutex to hand the queue back.
     void WaitForPosition(u64 position, u32 reason) {
         for (u32 spins = 0; spins < 64; ++spins) {
             if (Reached(position)) {
@@ -232,12 +235,16 @@ private:
             BbCpu::Pause();
         }
         BbAndroidPerf::Scope<BbAndroidPerf::DrawPipePark, 1> timing;
-        std::unique_lock lock{progress_mutex};
         wait_position.store(position, std::memory_order_seq_cst);
-        const auto reached = [&] { return consumed.load(std::memory_order_seq_cst) >= position; };
         bool reported = false;
-        while (!progress_cv.wait_for(lock, std::chrono::seconds(2), reached)) {
-            if (!reported) {
+        for (;;) {
+            const u32 observed = progress_epoch.load(std::memory_order_seq_cst);
+            if (consumed.load(std::memory_order_seq_cst) >= position) {
+                break;
+            }
+            const timespec timeout{2, 0};
+            if (syscall(SYS_futex, &progress_epoch, FUTEX_WAIT_PRIVATE, observed, &timeout) == -1 &&
+                errno == ETIMEDOUT && !reported) {
                 reported = true;
                 std::printf("Draw pipe: the recording thread has not reached %llu for 2 s "
                             "(reason %u)\n", static_cast<unsigned long long>(position), reason);
@@ -252,14 +259,10 @@ private:
 #ifdef __ANDROID__
         if (ParkEnabled()) {
             consumed.store(at, std::memory_order_seq_cst);
-            const u64 goal = wait_position.load(std::memory_order_seq_cst);
-            if (goal && at >= goal) {
-                std::scoped_lock lock{progress_mutex};
-                // A new wait may have started while the consumer got the mutex.
-                if (wait_position.load(std::memory_order_relaxed) == goal) {
-                    wait_position.store(0, std::memory_order_relaxed);
-                    progress_cv.notify_one();
-                }
+            u64 goal = wait_position.load(std::memory_order_seq_cst);
+            if (goal && at >= goal && wait_position.compare_exchange_strong(goal, 0)) {
+                progress_epoch.fetch_add(1, std::memory_order_seq_cst);
+                syscall(SYS_futex, &progress_epoch, FUTEX_WAKE_PRIVATE, 1);
             }
             return;
         }
@@ -365,8 +368,8 @@ private:
     std::atomic<u32> stage_b_tid{0};
 #ifdef __ANDROID__
     alignas(64) std::atomic<u64> wait_position{};
-    std::mutex progress_mutex;
-    std::condition_variable progress_cv;
+    static_assert(std::atomic<u32>::is_always_lock_free && sizeof(std::atomic<u32>) == sizeof(u32));
+    std::atomic<u32> progress_epoch{};
 #endif
     std::jthread thread;
 };

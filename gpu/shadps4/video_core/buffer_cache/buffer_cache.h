@@ -239,6 +239,14 @@ private:
 
     struct Readback;
     using DownloadCopies = boost::container::small_vector<vk::BufferCopy, 1>;
+    struct MappedReadbackSpan {
+        const u8* source;
+        VAddr address;
+        u64 size;
+        u64 packed_offset{};
+    };
+    bool MapReadbackSpans(VAddr arena_base, const DownloadCopies& copies,
+                         std::vector<MappedReadbackSpan>& spans);
     /// Moves the GPU modified ranges of a span out of gpu_modified_ranges into copies from the arena,
     /// packed from offset 0. Returns the packed size.
     u64 CollectDownloads(const Buffer* arena, VAddr device_addr, u64 size, DownloadCopies& copies);
@@ -328,6 +336,9 @@ private:
     bool arena_host_visible{false};
     std::atomic<bool> direct_readback{true};
     u32 direct_reads{};
+#ifdef __ANDROID__
+    bool sync_direct_checked{};
+#endif
     std::array<u64, 4096> window_write_tick{};
     /// bbport: the newest tick of a lazy (background, not flushed) readback copy; a caller that has to wait for
     /// pending readbacks flushes first when it is not submitted yet (it may be the one that would submit it).

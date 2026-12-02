@@ -522,10 +522,19 @@ void RunWriteData(Vulkan::Rasterizer& rasterizer, const u8* data) {
     // precede writes the guest sees.
     rasterizer.WaitHostCopies();
     rasterizer.WaitDeferredSignals();
-    BbWriteLog::Note(write_data->Address<u64>(), write_data->data,
-                     (header->type3.count.Value() - 2) * sizeof(u32), BbWriteLog::WriteData);
-    std::memcpy(write_data->Address<u64*>(), write_data->data,
-                (header->type3.count.Value() - 2) * sizeof(u32));
+    const u32 size = (header->type3.count.Value() - 2) * sizeof(u32);
+    BbWriteLog::Note(write_data->Address<u64>(), write_data->data, size, BbWriteLog::WriteData);
+#ifdef __ANDROID__
+    // A label can share a protected page with GPU results without touching
+    // those bytes. The cache can update the backing and queue the exact dwords
+    // for subsequent GPU reads, keeping the rest of the page protected.
+    if (size != 0 && rasterizer.StoreUntracked(write_data->Address<VAddr>(),
+                                               write_data->data, size)) {
+        BbAndroidPerf::pm4_write_faults_avoided.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+#endif
+    std::memcpy(write_data->Address<u64*>(), write_data->data, size);
 }
 
 void RunEventWriteEos(Vulkan::Rasterizer& rasterizer, const u8* data) {
@@ -640,7 +649,7 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
                     // Without the drain: a WriteData/DMA still queued for the recording thread must not land
                     // over this dump later (write order), and the range is recorded so that any resource read
                     // live that overlaps it turns the drain back on (BbStats::CheckCeConflict).
-                    rasterizer->WaitQueuedMemoryWrites();
+                    rasterizer->WaitQueuedMemoryWrites(BbAndroidPerf::MemoryWait::ConstDump);
                     const u64 dst = dump_const->Address<u64>();
                     BbStats::NoteCeDump(dst, dump_const->Size());
                 }
