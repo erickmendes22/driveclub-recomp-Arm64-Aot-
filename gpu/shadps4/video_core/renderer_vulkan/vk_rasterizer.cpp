@@ -4,6 +4,7 @@
 
 #include <array>
 #include "common/bytes_equal.h"
+#include "bbport_android_perf.h"
 #include "bbport_cpu.h"
 #include <cstring>
 #include <cstdlib>
@@ -357,6 +358,7 @@ VideoCore::ImageId Rasterizer::FindTargetMemoized(VideoCore::TextureCache::Image
 }
 
 void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
+    [[maybe_unused]] BbAndroidPerf::Scope<BbAndroidPerf::Targets, 32> timing;
     // Prefetch render targets to handle overlaps with bound textures (e.g. mipgen)
     const auto& key = pipeline->GetGraphicsKey();
     const auto& regs = Regs();
@@ -740,6 +742,7 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
 void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_prepared,
                           bool is_indexed, u32 index_offset, const AmdGpu::ComputeProgram* cs,
                           const IndirectDraw* indirect) {
+    [[maybe_unused]] BbAndroidPerf::Scope<BbAndroidPerf::DrawPacket, 32> timing;
     auto& dirty = liverpool->pipe_dirty;
     if (!pipe_synced) {
         // Stage B has not run yet: its register copy starts as this one.
@@ -2794,6 +2797,7 @@ void Rasterizer::JoinBindHelper(void* context) {
 }
 
 bool Rasterizer::BindResources(const Pipeline* pipeline) {
+    [[maybe_unused]] BbAndroidPerf::Scope<BbAndroidPerf::Resources, 32> timing;
     pending_lighting_capture = {};
     if (IsComputeImageCopy(pipeline) || IsComputeMetaClear(pipeline) ||
         IsComputeImageClear(pipeline)) {
@@ -3329,6 +3333,7 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {
 bool Rasterizer::CopyDepthToColorBuffer(VideoCore::Image& src, VideoCore::Image* dst,
                                         const AmdGpu::Buffer& src_sharp,
                                         const AmdGpu::Buffer& dst_sharp) {
+    [[maybe_unused]] BbAndroidPerf::Scope<BbAndroidPerf::DepthTransfer, 1> timing;
     using GraphicsForensics::Event;
     const auto& src_info = src.info;
     const bool depth32 = src_info.pixel_format != vk::Format::eD16Unorm;
@@ -4903,6 +4908,7 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
 }
 
 RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
+    [[maybe_unused]] BbAndroidPerf::Scope<BbAndroidPerf::Rendering, 32> timing;
     // bbport: RenderStateMemo (see BeginMemo).
     const bool memo_on = !BbToggle::Disabled(BbToggle::RenderStateMemo) && !FrameCapture::Active();
     if (BbStats::enabled && ((begin_memo_hits + begin_memo_misses) & 0x3FFFF) == 0x3FFFF) {

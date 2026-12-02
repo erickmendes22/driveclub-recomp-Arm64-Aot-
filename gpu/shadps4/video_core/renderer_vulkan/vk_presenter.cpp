@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <psapi.h>
 #endif
+#include "bbport_android_perf.h"
 #include "bbport_frame_info.h"
 #include "bbport_launch_ready.h"
 #include "bbport_performance.h"
@@ -58,6 +59,11 @@
 #include <thread>
 #include <vector>
 #include <vk_mem_alloc.h>
+#ifdef __ANDROID__
+#include <dirent.h>
+#include <ranges>
+#include <unordered_map>
+#endif
 #ifdef MemoryBarrier
 #undef MemoryBarrier // bbport: winnt.h macro (through fmt), clashes with vk::MemoryBarrier
 #endif
@@ -82,6 +88,161 @@ double CpuClockMs() {
     return double(time.tv_sec) * 1000.0 + double(time.tv_nsec) / 1e6;
 }
 
+struct ThreadCpu {
+    std::string name;
+    unsigned long long running_ns{};
+    unsigned long long runnable_ns{};
+};
+using ThreadSnapshot = std::unordered_map<std::string, ThreadCpu>;
+
+ThreadSnapshot ReadThreadCpu() {
+    ThreadSnapshot result;
+    DIR* tasks = opendir("/proc/self/task");
+    if (!tasks) {
+        return result;
+    }
+    while (const auto* entry = readdir(tasks)) {
+        if (entry->d_name[0] < '0' || entry->d_name[0] > '9') {
+            continue;
+        }
+        const std::string directory = std::string("/proc/self/task/") + entry->d_name;
+        ThreadCpu time;
+        if (FILE* stats = std::fopen((directory + "/schedstat").c_str(), "r")) {
+            const int fields =
+                std::fscanf(stats, "%llu %llu", &time.running_ns, &time.runnable_ns);
+            std::fclose(stats);
+            if (fields != 2) {
+                continue;
+            }
+        } else {
+            continue;
+        }
+        char name[32]{};
+        if (FILE* comm = std::fopen((directory + "/comm").c_str(), "r")) {
+            const bool read = std::fgets(name, sizeof(name), comm) != nullptr;
+            std::fclose(comm);
+            if (!read) {
+                continue;
+            }
+        } else {
+            continue;
+        }
+        time.name = name;
+        if (!time.name.empty() && time.name.back() == '\n') {
+            time.name.pop_back();
+        }
+        for (char& character : time.name) {
+            if (!std::isalnum(static_cast<unsigned char>(character)) &&
+                character != ':' && character != '_' && character != '-') {
+                character = '_';
+            }
+        }
+        result.emplace(entry->d_name, std::move(time));
+    }
+    closedir(tasks);
+    return result;
+}
+
+class CriticalPathBudget {
+public:
+    CriticalPathBudget() {
+        Reset();
+    }
+
+    void Reset() {
+        ReadCounters(phase_previous, BbAndroidPerf::phases);
+        ReadCounters(wait_previous, BbAndroidPerf::timeline_waits);
+        threads = ReadThreadCpu();
+    }
+
+    void Report(u32 frames) {
+        constexpr std::array phase_labels{
+            "graphics_lookup", "compute_lookup", "draw_packet", "targets", "resources",
+            "rendering", "draw_pipe_drain", "recorder_join", "guest_upload_wait",
+            "stencil_transfer_cpu", "depth_transfer_cpu",
+        };
+        constexpr std::array wait_labels{
+            "other", "guest_buffer_read", "guest_fault_read", "ahead", "finish",
+            "submitted", "image_download", "gds_store", "present_source",
+        };
+        fmt::memory_buffer log;
+        auto out = std::back_inserter(log);
+        fmt::format_to(out, "PERF_PHASE frames={} sampled_wall_ms/frame", frames);
+        AppendCounters(log, phase_previous, BbAndroidPerf::phases, phase_labels, frames);
+        fmt::format_to(out, "\nPERF_TIMELINE frames={} wait_wall_ms/frame", frames);
+        AppendCounters(log, wait_previous, BbAndroidPerf::timeline_waits, wait_labels, frames);
+
+        auto current = ReadThreadCpu();
+        std::vector<ThreadCpu> deltas;
+        bool runnable_available = false;
+        for (const auto& [tid, now] : current) {
+            if (const auto previous = threads.find(tid);
+                previous != threads.end() && previous->second.name == now.name &&
+                now.running_ns >= previous->second.running_ns &&
+                now.runnable_ns >= previous->second.runnable_ns) {
+                const u64 running = now.running_ns - previous->second.running_ns;
+                const u64 runnable = now.runnable_ns - previous->second.runnable_ns;
+                if (running || runnable) {
+                    deltas.push_back({now.name, running, runnable});
+                    runnable_available |= runnable != 0;
+                }
+            }
+        }
+        threads = std::move(current);
+        std::ranges::sort(deltas, std::greater{}, [](const auto& task) {
+            return task.running_ns + task.runnable_ns;
+        });
+        fmt::format_to(out, "\nPERF_THREADS frames={} runnable_available={} cpu_ms/frame+runnable_ms/frame",
+                       frames, runnable_available);
+        for (const auto& task : deltas | std::views::take(10)) {
+            fmt::format_to(out, " {}={:.2f}+{:.2f}", task.name,
+                           PerFrame(task.running_ns, frames), PerFrame(task.runnable_ns, frames));
+        }
+        fmt::format_to(out, "\n");
+        std::fwrite(log.data(), 1, log.size(), stdout);
+    }
+
+private:
+    struct Value {
+        u64 ns{};
+        u64 samples{};
+    };
+
+    static Value Read(const BbAndroidPerf::Counter& counter) {
+        const u64 samples = counter.samples.load(std::memory_order_acquire);
+        return {counter.ns.load(std::memory_order_relaxed), samples};
+    }
+
+    static double PerFrame(u64 ns, u32 frames) {
+        return double(ns) / (frames * 1e6);
+    }
+
+    template<size_t Size>
+    static void ReadCounters(std::array<Value, Size>& previous,
+                             const std::array<BbAndroidPerf::Counter, Size>& counters) {
+        for (size_t i = 0; i < Size; ++i) {
+            previous[i] = Read(counters[i]);
+        }
+    }
+
+    template<size_t Size>
+    static void AppendCounters(fmt::memory_buffer& log, std::array<Value, Size>& previous,
+                               const std::array<BbAndroidPerf::Counter, Size>& counters,
+                               const std::array<const char*, Size>& labels, u32 frames) {
+        for (size_t i = 0; i < Size; ++i) {
+            const auto now = Read(counters[i]);
+            const u64 samples = now.samples - previous[i].samples;
+            fmt::format_to(std::back_inserter(log), " {}={:.3f}/{}", labels[i],
+                           PerFrame(now.ns - previous[i].ns, frames), samples);
+            previous[i] = now;
+        }
+    }
+
+    std::array<Value, BbAndroidPerf::PhaseCount> phase_previous{};
+    std::array<Value, BbAndroidPerf::timeline_waits.size()> wait_previous{};
+    ThreadSnapshot threads;
+};
+
 void ReportDrawBudget(const Scheduler::QueueTimingStats& timing, u64 submit_tick, u32 batch_limit,
                       vk::Extent2D input, vk::Extent2D composed,
                       double prepare_ms, double lease_ms, double ahead_ms) {
@@ -99,6 +260,7 @@ void ReportDrawBudget(const Scheduler::QueueTimingStats& timing, u64 submit_tick
     static auto previous_forced_flushes = forced_flushes;
     static auto previous_pass_splits = pass_splits;
     static auto previous_batch_limit = batch_limit;
+    static CriticalPathBudget critical_path;
 #if defined(ARCH_ARM64)
     static auto previous_srt = Shader::ReadSrtWalkerStats();
 #endif
@@ -119,6 +281,7 @@ void ReportDrawBudget(const Scheduler::QueueTimingStats& timing, u64 submit_tick
         prepare_total = lease_total = ahead_total = 0.0;
     };
     if (batch_limit != previous_batch_limit) {
+        critical_path.Reset();
 #if defined(ARCH_ARM64)
         previous_srt = Shader::ReadSrtWalkerStats();
 #endif
@@ -137,7 +300,7 @@ void ReportDrawBudget(const Scheduler::QueueTimingStats& timing, u64 submit_tick
     const double thread_delta = cpu_ms >= 0 && previous_cpu_ms >= 0 ? cpu_ms - previous_cpu_ms : -1;
     const double gpu_ms = timing.available ? timing.gpu_span_ms - previous.gpu_span_ms : -1;
     std::printf("PERF_DRAW frames=%u interval=%.2f s source=%ux%u composed=%ux%u "
-                "draw_cpu_ms/frame=%.2f draw_idle_ms/frame=%.2f "
+                "pm4_cpu_ms/frame=%.2f pm4_submit_idle_ms/frame=%.2f "
                 "prepare_ms/frame=%.2f frame_lease_ms/frame=%.2f frames_ahead_ms/frame=%.2f "
                 "draw_timeline_wait_ms/frame=%.2f gpu_draw_span_ms/frame=%.2f "
                 "gpu_queries=%llu gpu_pending=%u gpu_skipped=%llu query_read_ms/frame=%.3f "
@@ -170,6 +333,7 @@ void ReportDrawBudget(const Scheduler::QueueTimingStats& timing, u64 submit_tick
                              double(checks) / 1000.0 : -1.0);
     previous_srt = srt;
 #endif
+    critical_path.Report(frames);
     start_window(cpu_ms);
 }
 #endif
@@ -1337,7 +1501,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
 #endif
     const auto source_began = std::chrono::steady_clock::now();
     if (wait_for_source) {
-        frame->source_scheduler->Wait(frame->ready_tick);
+        frame->source_scheduler->Wait(frame->ready_tick, 8);
     }
     const auto paced = std::chrono::steady_clock::now();
     const double source_wait_ms = std::chrono::duration<double, std::milli>(paced - source_began).count();
@@ -1419,7 +1583,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
 #ifdef __ANDROID__
         // No present fence was submitted. The draw GPU still owns the source image.
         if (use_gpu_source_wait && frame->source_scheduler) {
-            frame->source_scheduler->Wait(frame->ready_tick);
+            frame->source_scheduler->Wait(frame->ready_tick, 8);
         }
 #endif
         free_frame();

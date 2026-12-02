@@ -12,6 +12,7 @@
 #pragma once
 
 #include <cstdlib>
+#include "bbport_android_perf.h"
 #include "bbport_threads.h"
 #include "bbport_copy.h"
 #include "bbport_toggles.h"
@@ -108,6 +109,7 @@ public:
         if (consumed.load(std::memory_order_acquire) == head) {
             return;
         }
+        [[maybe_unused]] BbAndroidPerf::Scope<BbAndroidPerf::DrawPipeDrain, 1> timing;
         ++drains;
         const u32 slot = reason < NumReasons ? reason : ReasonRasterizer;
         ++drains_by_reason[slot];
@@ -148,6 +150,7 @@ public:
         if (Reached(position)) {
             return;
         }
+        [[maybe_unused]] BbAndroidPerf::Scope<BbAndroidPerf::DrawPipeDrain, 1> timing;
         for (u32 spins = 1; !Reached(position); ++spins) {
             BbCpu::Pause();
             if (!(spins & 1023)) {

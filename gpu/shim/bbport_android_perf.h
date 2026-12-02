@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#pragma once
+
+#include <cstddef>
+#ifdef __ANDROID__
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#endif
+
+namespace BbAndroidPerf {
+
+enum Phase {
+    GraphicsLookup,
+    ComputeLookup,
+    DrawPacket,
+    Targets,
+    Resources,
+    Rendering,
+    DrawPipeDrain,
+    RecorderJoin,
+    GuestUploads,
+    StencilTransfer,
+    DepthTransfer,
+    PhaseCount,
+};
+
+#ifdef __ANDROID__
+using Clock = std::chrono::steady_clock;
+struct Counter {
+    std::atomic<std::uint64_t> ns{};
+    std::atomic<std::uint64_t> samples{};
+};
+inline std::array<Counter, PhaseCount> phases;
+inline std::array<Counter, 9> timeline_waits;
+inline std::atomic<bool> enabled{};
+
+// Publish time before count so a snapshot that sees a new sample also sees its time.
+inline void Add(Counter& counter, Clock::duration elapsed, unsigned weight = 1) {
+    using namespace std::chrono;
+    counter.ns.fetch_add(duration_cast<nanoseconds>(elapsed).count() * weight,
+                         std::memory_order_relaxed);
+    counter.samples.fetch_add(1, std::memory_order_release);
+}
+
+inline void AddTimelineWait(unsigned site, Clock::duration elapsed) {
+    Add(timeline_waits[site < timeline_waits.size() ? site : 0], elapsed);
+}
+
+template<Phase phase, unsigned SampleRate = 32>
+class Scope {
+public:
+    Scope() {
+        if (!enabled.load(std::memory_order_relaxed)) {
+            return;
+        }
+        if constexpr (SampleRate > 1) {
+            // Consecutive guest commands can repeat with fixed periods, so a
+            // fixed interval could sample the same draw in each pass.
+            static thread_local std::uint32_t rng = 0x1c69b3f5u;
+            rng = rng * 1664525u + 1013904223u;
+            if ((rng >> 16) % SampleRate) {
+                return;
+            }
+        }
+        start = Clock::now();
+    }
+    ~Scope() {
+        if (start != Clock::time_point{}) {
+            Add(phases[phase], Clock::now() - start, SampleRate);
+        }
+    }
+
+    Scope(const Scope&) = delete;
+    Scope& operator=(const Scope&) = delete;
+
+private:
+    Clock::time_point start{};
+};
+#else
+template<Phase phase, unsigned SampleRate = 32>
+struct Scope {};
+#endif
+} // namespace BbAndroidPerf

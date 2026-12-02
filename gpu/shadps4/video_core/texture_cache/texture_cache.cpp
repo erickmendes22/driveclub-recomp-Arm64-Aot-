@@ -13,6 +13,7 @@
 #include <unordered_map>
 #include <xxhash.h>
 
+#include "bbport_android_perf.h"
 #include "bbport_toggles.h"
 #include "bbport_frametrace.h"
 #include "common/assert.h"
@@ -1510,6 +1511,7 @@ void TextureCache::CopyStencilToBuffer(Image& image, const ImageInfo& plane,
         .imageExtent = {std::min(mip.pitch, plane.size.width),
                         std::min(mip.height, plane.size.height), 1},
     };
+    [[maybe_unused]] BbAndroidPerf::Scope<BbAndroidPerf::StencilTransfer, 1> timing;
     tile_manager.TileImage(image, {&copy, 1}, buffer, offset, &plane);
 }
 

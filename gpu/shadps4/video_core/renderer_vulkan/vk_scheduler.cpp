@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "bbport_android_perf.h"
 #include "bbport_frame_info.h"
 #include "bbport_cpu.h"
 #include <thread>
@@ -121,6 +122,7 @@ private:
 };
 
 void Scheduler::EnableQueueTiming() {
+    BbAndroidPerf::enabled.store(true, std::memory_order_relaxed);
     const auto families = instance.GetPhysicalDevice().getQueueFamilyProperties();
     const auto valid_bits = families[instance.GetGraphicsQueueFamilyIndex()].timestampValidBits;
     const char* setting = std::getenv("BB_ANDROID_QUEUE_TIMING");
@@ -377,6 +379,7 @@ void Scheduler::WaitDeferredSignals() {
 }
 
 void Scheduler::WaitHostCopies() {
+    [[maybe_unused]] BbAndroidPerf::Scope<BbAndroidPerf::GuestUploads, 1> timing;
     if (host_copies_done.load(std::memory_order_acquire) < host_copies_issued) {
         BbStats::WaitTimer timer{BbStats::host_copies_wait_ns};
         if constexpr (BB_DIAGNOSTICS) BbStats::host_copy_waits.fetch_add(1, std::memory_order_relaxed);
@@ -431,6 +434,7 @@ void Scheduler::SyncRecording() {
         return;
     }
     KickRecording(true);
+    [[maybe_unused]] BbAndroidPerf::Scope<BbAndroidPerf::RecorderJoin, 1> timing;
     BbStats::WaitTimer timer{BbStats::sync_recording_ns};
     std::unique_lock lk{recorder_mutex};
     recorder_idle_cv.wait(lk, [this] { return recorder_queue.empty() && !recorder_busy; });
@@ -527,6 +531,7 @@ void Scheduler::Wait(u64 tick, u32 site) {
         queue_timing->waiting_ns.fetch_add(
             std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count(),
             std::memory_order_relaxed);
+        BbAndroidPerf::AddTimelineWait(site, elapsed);
     }
 #endif
 }

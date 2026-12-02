@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "bbport_android_perf.h"
 #include "bbport_frametrace.h"
 #include "shader_recompiler/depth_size_fix.h"
 #include <atomic>
@@ -446,6 +447,7 @@ const GraphicsPipeline* PipelineCache::TryPreparedPipeline(const PreparedDraw& p
 
 const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectParams params,
                                                            const PreparedDraw* prepared) {
+    [[maybe_unused]] BbAndroidPerf::Scope<BbAndroidPerf::GraphicsLookup> timing;
     used_prepared = nullptr;
     if (prepared) {
         if (const auto* pipeline = TryPreparedPipeline(*prepared)) {
@@ -500,6 +502,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
 }
 
 const ComputePipeline* PipelineCache::GetComputePipeline() {
+    [[maybe_unused]] BbAndroidPerf::Scope<BbAndroidPerf::ComputeLookup> timing;
     if (!RefreshComputeKey()) {
         return nullptr;
     }
