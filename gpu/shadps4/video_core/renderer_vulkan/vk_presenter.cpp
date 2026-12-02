@@ -198,6 +198,7 @@ public:
         ReadCounters(wait_previous, BbAndroidPerf::timeline_waits);
         ReadCounters(pipe_previous, BbAndroidPerf::pipe_waits);
         ReadCounters(pm4_previous, BbAndroidPerf::pm4_drains);
+        label_previous = Read(BbAndroidPerf::pm4_label_producer_waits);
         compute_fence_skips = BbAndroidPerf::compute_fence_waits_avoided.load(std::memory_order_relaxed);
         ReadCounters(memory_previous, BbAndroidPerf::memory_waits);
         direct_reads = ReadVolume(BbAndroidPerf::sync_readback_direct);
@@ -345,8 +346,13 @@ private:
         std::ranges::sort(waits, [](const auto& a, const auto& b) { return a.delta.ns > b.delta.ns; });
         const u64 skipped = BbAndroidPerf::compute_fence_waits_avoided.load(std::memory_order_relaxed);
         auto out = std::back_inserter(log);
-        fmt::format_to(out, "\nPERF_PM4_DRAIN frames={} compute_pending_fence_hits={} wait_wall_ms/frame",
-                       frames, skipped - compute_fence_skips);
+        const auto label = Read(BbAndroidPerf::pm4_label_producer_waits);
+        fmt::format_to(out, "\nPERF_PM4_DRAIN frames={} compute_pending_fence_hits={} "
+                            "wait_wall_ms/frame label_producer={:.3f}/{}",
+                       frames, skipped - compute_fence_skips,
+                       PerFrame(label.ns - label_previous.ns, frames),
+                       label.samples - label_previous.samples);
+        label_previous = label;
         compute_fence_skips = skipped;
         for (const auto& op : waits | std::views::take(8)) {
             fmt::format_to(out, " op_{:02x}={:.3f}/{}", op.opcode, PerFrame(op.delta.ns, frames),
@@ -379,6 +385,7 @@ private:
     std::array<Value, BbAndroidPerf::timeline_waits.size()> wait_previous{};
     std::array<Value, BbAndroidPerf::PipeReasonCount> pipe_previous{};
     std::array<Value, BbAndroidPerf::pm4_drains.size()> pm4_previous{};
+    Value label_previous{};
     std::array<Value, BbAndroidPerf::memory_waits.size()> memory_previous{};
     Volume direct_reads{}, staged_reads{}, prefetch{};
     u64 prefetch_hits{}, prefetch_waits{}, deferred_compute{}, range_scopes{};
@@ -388,10 +395,12 @@ private:
     ThreadSnapshot threads;
 };
 
-void ReportDrawBudget(const Scheduler::QueueTimingStats& timing, u64 submit_tick, u32 batch_limit,
+void ReportDrawBudget(Scheduler& scheduler, u32 batch_limit,
                       vk::Extent2D input, vk::Extent2D composed,
                       double prepare_ms, double lease_ms, double ahead_ms) {
     const auto now = FrameClock::now();
+    const auto timing = scheduler.ReadQueueTiming();
+    const auto submit_tick = scheduler.CurrentTick();
     const u64 idle_ns = BbStats::gpu_idle_ns.load(std::memory_order_relaxed);
     const u64 draw_calls = BbStats::draws.load(std::memory_order_relaxed);
     using GraphicsForensics::Event;
@@ -410,6 +419,11 @@ void ReportDrawBudget(const Scheduler::QueueTimingStats& timing, u64 submit_tick
     static auto previous_depth_copies = depth_copies;
     static auto previous_depth_reuses = depth_reuses;
     static auto previous_depth_visible = depth_visible;
+    const u64 disjoint_boundaries =
+        BbAndroidPerf::disjoint_render_boundaries.load(std::memory_order_relaxed);
+    const u64 continued_clears = BbAndroidPerf::contiguous_clear_passes.load(std::memory_order_relaxed);
+    static auto previous_disjoint_boundaries = disjoint_boundaries;
+    static auto previous_continued_clears = continued_clears;
     static auto previous_batch_limit = batch_limit;
     static CriticalPathBudget critical_path;
 #if defined(ARCH_ARM64)
@@ -429,6 +443,8 @@ void ReportDrawBudget(const Scheduler::QueueTimingStats& timing, u64 submit_tick
         previous_depth_copies = depth_copies;
         previous_depth_reuses = depth_reuses;
         previous_depth_visible = depth_visible;
+        previous_disjoint_boundaries = disjoint_boundaries;
+        previous_continued_clears = continued_clears;
         previous_batch_limit = batch_limit;
         previous_cpu_ms = cpu_ms;
         frames = 0;
@@ -436,6 +452,7 @@ void ReportDrawBudget(const Scheduler::QueueTimingStats& timing, u64 submit_tick
     };
     if (batch_limit != previous_batch_limit) {
         critical_path.Reset();
+        scheduler.ReportSampledRenderPasses(0);
 #if defined(ARCH_ARM64)
         previous_srt = Shader::ReadSrtWalkerStats();
 #endif
@@ -499,6 +516,10 @@ void ReportDrawBudget(const Scheduler::QueueTimingStats& timing, u64 submit_tick
                 sample_ms(Work::ColorPass), static_cast<unsigned long long>(samples(Work::ColorPass)),
                 sample_ms(Work::MultiColorPass),
                 static_cast<unsigned long long>(samples(Work::MultiColorPass)));
+    std::printf("PERF_GPU_BOUNDARY frames=%u disjoint_skips=%llu continued_after_clear=%llu\n",
+                frames, static_cast<unsigned long long>(disjoint_boundaries - previous_disjoint_boundaries),
+                static_cast<unsigned long long>(continued_clears - previous_continued_clears));
+    scheduler.ReportSampledRenderPasses(frames);
 #if defined(ARCH_ARM64)
     const auto srt = Shader::ReadSrtWalkerStats();
     const u64 checks = srt.checks - previous_srt.checks;
@@ -1178,6 +1199,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     };
 
     draw_scheduler.EndRendering();
+    draw_scheduler.NoteExternalRendering();
     const auto cmdbuf = draw_scheduler.CommandBuffer();
     cmdbuf.pipelineBarrier2(vk::DependencyInfo{
         .imageMemoryBarrierCount = 1,
@@ -1493,7 +1515,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     }
 #ifdef __ANDROID__
     const auto end = FrameClock::now();
-    ReportDrawBudget(draw_scheduler.ReadQueueTiming(), draw_scheduler.CurrentTick(),
+    ReportDrawBudget(draw_scheduler,
                      rasterizer->DrawBatchLimit(), image_size, {frame->width, frame->height},
                      std::chrono::duration<double, std::milli>(end - prepare_start).count(),
                      std::chrono::duration<double, std::milli>(lease_end - lease_start).count(),
@@ -1565,6 +1587,7 @@ Frame* Presenter::PrepareBlankFrame(bool present_thread, u64 content_frame_id) {
         .pImageMemoryBarriers = &pre_barrier,
     });
 
+    scheduler.NoteExternalRendering();
     cmdbuf.beginRendering(rendering_info);
     cmdbuf.endRendering();
 

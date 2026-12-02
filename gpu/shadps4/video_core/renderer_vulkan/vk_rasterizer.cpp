@@ -684,16 +684,28 @@ bool Rasterizer::PendingWriteOverlaps(VAddr address, u64 size) {
     return false;
 }
 
-bool Rasterizer::HasQueuedWriteAfter(VAddr address, u64 size, u64 position) const {
+u64 Rasterizer::LatestDrawWrite(VAddr address, u64 size) const {
     const VAddr end = address + size;
-    return address < pending_max && pending_min < end &&
-           std::ranges::any_of(pending_writes, [&](const PendingWrite& write) {
-               // Writes annotated after an ordered packet commits may still
-               // carry the unresolved marker. The label queue covers those
-               // tasks exactly. Draw/dispatch writes have a committed position.
-               return write.position != UnresolvedWrite && write.position > position &&
-                      write.begin < end && address < write.end;
-           });
+    if (address >= pending_max || end <= pending_min) {
+        return 0;
+    }
+    u64 latest = 0;
+    for (const auto& write : pending_writes) {
+        // Ordered PM4 writes are also in the label queue. Draw/dispatch
+        // output ranges have committed positions here.
+        if (write.position != UnresolvedWrite && write.begin < end && address < write.end) {
+            latest = std::max(latest, write.position);
+        }
+    }
+    return latest;
+}
+
+bool Rasterizer::WaitForLabelProducer(u64 position) {
+    if (!draw_pipe || !OnStageA() || draw_pipe->Reached(position)) {
+        return false;
+    }
+    draw_pipe->WaitFor(position, BbAndroidPerf::MemoryWait::Graphics, true);
+    return true;
 }
 
 void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDraw* prepared,
@@ -1747,7 +1759,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     }
     UpdateDynamicState(pipeline, is_indexed);
     MarkPass(pipeline, state);
-    scheduler.BeginRendering(state);
+    const auto* fragment = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+    scheduler.BeginRendering(state, fragment ? fragment->pgm_hash : 0);
 
     const auto& vs_info = pipeline->GetStage(Shader::SwStage::Vertex);
     const auto& fetch_shader = pipeline->GetFetchShader();
@@ -2387,7 +2400,8 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     }
     UpdateDynamicState(pipeline, is_indexed);
     MarkPass(pipeline, state);
-    scheduler.BeginRendering(state);
+    const auto* fragment = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+    scheduler.BeginRendering(state, fragment ? fragment->pgm_hash : 0);
 
     ASSERT(stride == (is_indexed ? sizeof(VkDrawIndexedIndirectCommand)
                                  : sizeof(VkDrawIndirectCommand)));
@@ -5277,6 +5291,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
             is_clear ? LiverpoolToVK::ColorBufferClearValue(col_buf) : vk::ClearValue{};
         auto& attachment = state.color_attachments[cb];
         attachment.image_view = *image_view.image_view;
+        attachment.image = image->GetImage();
         attachment.image_layout = image->backing->state.layout;
         attachment.clear_value = clear_value.color.uint32;
         attachment.is_clear = is_clear;
@@ -5284,6 +5299,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         if (reduced) {
             const auto target = scene_targets->Attachment(image_id, desc.view_info);
             attachment.image_view = target.view;
+            attachment.image = vk::Image{};
             attachment.image_layout = target.layout;
         }
         image->usage.render_target = 1u;
@@ -5293,6 +5309,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
                 guest_extent = {image->info.size.width, image->info.size.height};
                 original_color = {attachment.image_view, attachment.image_layout};
                 attachment.image_view = redirect.view;
+                attachment.image = vk::Image{};
                 attachment.image_layout = redirect.layout;
             }
         }
@@ -5361,6 +5378,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
 
         auto& attachment = state.depth_stencil_attachment;
         attachment.image_view = *image_view.image_view;
+        attachment.image = image.GetImage();
         attachment.image_layout = image.backing->state.layout;
         attachment.clear_value = {};
         attachment.is_clear = 0;
@@ -5379,6 +5397,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         if (reduced) {
             const auto target = scene_targets->Attachment(image_id, desc.view_info);
             attachment.image_view = target.view;
+            attachment.image = vk::Image{};
             attachment.image_layout = target.layout;
         }
         image.usage.depth_target = true;
@@ -5388,6 +5407,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
             if (depth_redirected) {
                 guest_extent = {image.info.size.width, image.info.size.height};
                 attachment.image_view = depth_redirect.view;
+                attachment.image = vk::Image{};
                 attachment.image_layout = depth_redirect.layout;
                 redirect = depth_redirect;
             }

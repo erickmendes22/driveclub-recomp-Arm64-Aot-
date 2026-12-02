@@ -67,6 +67,15 @@ std::array<u8, 48_KB> Liverpool::ConstantEngine::constants_heap;
 
 extern "C" int runtime_memory_read_backing(uintptr_t address, void* data, uint64_t size);
 
+static bool ExactPm4Waits() {
+#ifdef __ANDROID__
+    static const bool enabled = EmulatorSettingsImpl::Flag("BB_ANDROID_EXACT_PM4_WAITS", true);
+    return enabled;
+#else
+    return false;
+#endif
+}
+
 // A wait on a memory label reads the value from the backing store, not through the guest view: a view
 // page the GPU has written is read-protected, and each read of it was a synchronous GPU download. A
 // label the CPU or the fence handlers wrote is already in the backing; one written by a shader is
@@ -605,24 +614,28 @@ void Liverpool::NotePendingWrite(const PM4CmdWriteData& write_data, u32 num_byte
     NotePendingLabel(write_data.Address<VAddr>(), data, num_bytes, value_known);
 }
 
-bool Liverpool::PendingFenceValue(VAddr address, u32& value) {
+const Liverpool::PendingFence* Liverpool::FindPendingLabel(VAddr address) const {
     for (auto it = pending_fences.rbegin(); it != pending_fences.rend(); ++it) {
         if (rasterizer->DrawPipeReached(it->position)) {
             break; // written already: memory holds it (or a later write)
         }
         if (address < it->address + it->num_bytes && it->address < address + sizeof(u32)) {
-            // A later partial write supersedes the earlier value. Wait for
-            // backing memory when a single packet cannot supply all four bytes.
-            if (!it->value_known || address < it->address ||
-                address + sizeof(u32) > it->address + it->num_bytes ||
-                rasterizer->HasQueuedWriteAfter(address, sizeof(value), it->position)) {
-                return false;
-            }
-            value = static_cast<u32>(it->data >> ((address - it->address) * 8));
-            return true;
+            return &*it;
         }
     }
-    return false;
+    return nullptr;
+}
+
+bool Liverpool::PendingFenceValue(VAddr address, u32& value) {
+    const auto* label = FindPendingLabel(address);
+    // A later partial or unknown write supersedes the earlier value.
+    if (!label || !label->value_known || address < label->address ||
+        address + sizeof(u32) > label->address + label->num_bytes ||
+        rasterizer->LatestDrawWrite(address, sizeof(value)) > label->position) {
+        return false;
+    }
+    value = static_cast<u32>(label->data >> ((address - label->address) * 8));
+    return true;
 }
 
 bool Liverpool::PendingFenceSatisfies(const PM4CmdWaitRegMem& wait) {
@@ -630,6 +643,16 @@ bool Liverpool::PendingFenceSatisfies(const PM4CmdWaitRegMem& wait) {
     return wait.mem_space.Value() == PM4CmdWaitRegMem::MemSpace::Memory &&
            !BbToggle::Disabled(BbToggle::PendingFenceWaits) &&
            PendingFenceValue(wait.Address<VAddr>(), value) && wait.TestValue(value);
+}
+
+bool Liverpool::WaitForLabelProducer(const PM4CmdWaitRegMem& wait) {
+    if (!rasterizer || wait.mem_space.Value() != PM4CmdWaitRegMem::MemSpace::Memory) {
+        return false;
+    }
+    const auto address = wait.Address<VAddr>();
+    const auto* label = FindPendingLabel(address);
+    const u64 writer = rasterizer->LatestDrawWrite(address, sizeof(u32));
+    return rasterizer->WaitForLabelProducer(label ? std::max(label->position, writer) : writer);
 }
 
 Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
@@ -1507,8 +1530,15 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 // there are no other submits to yield to we can sleep the thread
                 // instead and allow other tasks to run.
                 const u64* wait_addr = wait_reg_mem->Address<u64*>();
-                if (vo_port->IsVoLabel(wait_addr) &&
+                if (wait_reg_mem->mem_space.Value() == PM4CmdWaitRegMem::MemSpace::Memory &&
+                    vo_port->IsVoLabel(wait_addr) &&
                     num_submits == mapped_queues[GfxQueueId].submits.size()) {
+                    if (ExactPm4Waits()) {
+                        WaitForLabelProducer(*wait_reg_mem);
+                        if (wait_reg_mem->Test(regs.reg_array)) {
+                            break;
+                        }
+                    }
                     if (rasterizer) {
                         rasterizer->DrainDrawPipe(static_cast<u32>(opcode));
                     }
@@ -1524,11 +1554,25 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 // catch up before yielding to other queues.
                 u32 polls = 0;
                 WaitRegMemTimer timer{0};
-                while (!TestWaitRegMem(wait_reg_mem, regs.reg_array, polls, rasterizer)) {
+                for (;;) {
+                    if (ExactPm4Waits() && WaitForLabelProducer(*wait_reg_mem)) {
+                        continue;
+                    }
+                    if (TestWaitRegMem(wait_reg_mem, regs.reg_array, polls, rasterizer)) {
+                        break;
+                    }
                     timer.Begin();
                     if (rasterizer && !rasterizer->DrawPipeIdle()) {
-                        rasterizer->DrainDrawPipe(static_cast<u32>(opcode));
-                        continue;
+                        // Let other PM4 queues run while an untracked producer
+                        // is outstanding. Keep a periodic fallback for GPU
+                        // labels whose address was not visible to the decoder.
+                        const bool fallback = wait_reg_mem->mem_space.Value() ==
+                                                  PM4CmdWaitRegMem::MemSpace::Memory &&
+                                              (polls & 63) == 0;
+                        if (!ExactPm4Waits() || fallback) {
+                            rasterizer->DrainDrawPipe(static_cast<u32>(opcode));
+                            continue;
+                        }
                     }
                     YIELD_GFX();
                 }
@@ -1693,6 +1737,9 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                     if (!ComputeInOrder() || queue.tmp_dwords != 0 ||
                         acb.size_bytes() < sizeof(PM4CmdWaitRegMem)) {
                         return false;
+                    }
+                    if (ExactPm4Waits()) {
+                        return true; // the opcode itself tests and waits for its producer
                     }
                     u32 polls = 0;
                     const auto& wait = *reinterpret_cast<const PM4CmdWaitRegMem*>(peek);
@@ -1983,8 +2030,22 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             }
             u32 polls = 0;
             WaitRegMemTimer timer{1};
-            while (!TestWaitRegMem(wait_reg_mem, regs.reg_array, polls, rasterizer)) {
+            for (;;) {
+                if (ExactPm4Waits() && WaitForLabelProducer(*wait_reg_mem)) {
+                    continue;
+                }
+                if (TestWaitRegMem(wait_reg_mem, regs.reg_array, polls, rasterizer)) {
+                    break;
+                }
                 timer.Begin();
+                if (ExactPm4Waits()) {
+                    if (rasterizer &&
+                        wait_reg_mem->mem_space.Value() == PM4CmdWaitRegMem::MemSpace::Memory &&
+                        (polls & 63) == 0 && !rasterizer->DrawPipeIdle()) {
+                        rasterizer->DrainDrawPipe(static_cast<u32>(PM4ItOpcode::WaitRegMem));
+                        continue;
+                    }
+                }
                 YIELD_ASC(vqid);
             }
             break;

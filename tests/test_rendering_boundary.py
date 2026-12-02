@@ -53,7 +53,7 @@ def main():
 #include <string>
 #include <vector>
 #include "video_core/renderer_vulkan/rendering_boundary.h"
-using u16=uint16_t; using u32=uint32_t;
+using u16=uint16_t; using u32=uint32_t; using u64=uint64_t;
 namespace Common { template<size_t N> bool BytesEqual(const void* a,const void* b){return std::memcmp(a,b,N)==0;} }
 namespace VideoCore { bool fewer{}; bool FewerBarriers(){return fewer;} }
 namespace BbFrame { void NoteRender(u32,u32){} }
@@ -93,7 +93,7 @@ struct Scheduler {
     FakeCommandBuffer current_cmdbuf{&events};
     template<class F>void Record(F&& f){if(recording_threaded)queue.emplace_back(std::forward<F>(f));else f(current_cmdbuf);}
     void Drain(){for(auto& f:queue)f(current_cmdbuf);queue.clear();}
-    void BeginRendering(const RenderState&);
+    void BeginRendering(const RenderState&, u64 fragment_hash = 0);
     void EndRendering();
 };
 PRODUCTION_BEGIN
@@ -188,6 +188,58 @@ void HelperScopes(){
                   "early and late depth/stencil writes precede the next instance");
         }
 }
+void AttachmentHistoryCases() {
+    RenderingAttachmentHistory history;
+    const std::array a{vk::Image{(VkImage)1}, vk::Image{(VkImage)2}};
+    const std::array b{vk::Image{(VkImage)3}};
+    const std::array unknown{vk::Image{}};
+    Check(history.NeedsDependency(a), "initial history is conservative");
+    history.Record(a, true);
+    Check(!history.NeedsDependency(b), "disjoint images need no attachment boundary");
+    history.Record(b, false);
+    Check(history.NeedsDependency(a), "A -> B -> A retains the unresolved history of A");
+    history.Record(a, true);
+    Check(!history.NeedsDependency(b), "a full-scope dependency retires the prior history");
+    Check(history.NeedsDependency(unknown), "unidentified backings keep the dependency");
+    history.Record(unknown, true);
+    Check(history.NeedsDependency(b), "unknown earlier targets affect the next pass too");
+    history.Record(b, true);
+    Check(!history.NeedsDependency(a), "the unknown flag is retired by synchronization");
+    history.RecordExternal();
+    Check(history.NeedsDependency(a), "external rendering cannot be treated as disjoint");
+    Check(!history.NeedsDependency({}), "absent attachments add no dependency");
+}
+void ClearContinuationCases() {
+    RenderState cleared{};
+    cleared.width = 1280;
+    cleared.height = 720;
+    cleared.num_layers = 1;
+    cleared.num_color_attachments = 1;
+    auto& color = cleared.color_attachments[0];
+    color.image_view = View(1);
+    color.is_clear = 1;
+    color.clear_value[0] = 0x1234;
+    auto& ds = cleared.depth_stencil_attachment;
+    ds.image_view = View(2);
+    ds.has_depth = true;
+    ds.has_stencil = true;
+    ds.depth_clear = true;
+    ds.stencil_clear = true;
+    ds.clear_value = {0x3f800000, 7, 0, 0};
+    auto load = cleared;
+    load.color_attachments[0].is_clear = 0;
+    load.color_attachments[0].clear_value = {};
+    load.depth_stencil_attachment.depth_clear = false;
+    load.depth_stencil_attachment.stencil_clear = false;
+    load.depth_stencil_attachment.clear_value = {};
+    Check(cleared.CanContinueAfterClear(load), "one clear is followed by loads in the open pass");
+    Check(!load.CanContinueAfterClear(cleared), "the next requested clear still happens");
+    load.depth_stencil_attachment.image_view = View(5);
+    Check(!cleared.CanContinueAfterClear(load), "another depth view needs a new pass");
+    load.depth_stencil_attachment.image_view = ds.image_view;
+    ++load.height;
+    Check(!cleared.CanContinueAfterClear(load), "another render extent needs a new pass");
+}
 }
 int main(){
     const Case cases[]={
@@ -210,6 +262,8 @@ int main(){
     };
     for(const auto& c:cases)for(bool threaded:{false,true})for(bool fewer:{false,true})Run(c,threaded,fewer);
     HelperScopes();
+    AttachmentHistoryCases();
+    ClearContinuationCases();
     std::printf("Rendering boundaries: %u scheduler scenarios, %u helper cases, %u/%u checks passed\n",
                 scenarios,helper_cases,checks-failures,checks);
     return failures?1:0;

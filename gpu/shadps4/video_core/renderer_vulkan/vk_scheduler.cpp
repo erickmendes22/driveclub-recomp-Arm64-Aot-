@@ -77,6 +77,14 @@ public:
         ++stats.pending;
     }
 
+    struct PassKey {
+        u64 fragment_hash;
+        u32 width;
+        u32 height;
+        u32 colors;
+        bool operator==(const PassKey&) const = default;
+    };
+
     std::optional<u32> BeginSample(Scheduler& scheduler, Scheduler::SampledWork work, u32 interval) {
         // Sample individual operations without forcing completion of a frame.
         if (!stats.available || (++sample_sequence[u32(work)] % interval) != 0 ||
@@ -93,13 +101,17 @@ public:
             sample_pool = std::move(created);
         }
         const u32 slot = (sample_tail + samples_pending) % Slots;
-        samples[slot] = {~u64{0}, work};
+        samples[slot] = {~u64{0}, work, {}};
         ++samples_pending;
         scheduler.Record([pool = *sample_pool, query = slot * 2](vk::CommandBuffer commands) {
             commands.resetQueryPool(pool, query, 2);
             commands.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, pool, query);
         });
         return slot;
+    }
+
+    void NamePass(u32 slot, PassKey pass) {
+        samples[slot].pass = pass;
     }
 
     void EndSample(Scheduler& scheduler, u32 slot) {
@@ -142,9 +154,19 @@ public:
                 break;
             }
             const u32 mode = u32(samples[sample_tail].work);
-            stats.work_ms[mode] += double((results[1] - results[0]) & timestamp_mask) *
-                                   period_ns / 1e6;
+            const double duration = double((results[1] - results[0]) & timestamp_mask) *
+                                    period_ns / 1e6;
+            stats.work_ms[mode] += duration;
             ++stats.work_samples[mode];
+            if (const auto& pass = samples[sample_tail].pass; pass) {
+                const auto it = std::ranges::find(pass_timings, *pass, &PassTiming::pass);
+                if (it != pass_timings.end()) {
+                    it->ms += duration;
+                    ++it->count;
+                } else if (pass_timings.size() < 256) {
+                    pass_timings.push_back({*pass, duration, 1});
+                }
+            }
             sample_tail = (sample_tail + 1) % Slots;
             --samples_pending;
         }
@@ -152,6 +174,23 @@ public:
         stats.submit_lock_ms = double(submit_lock_ns.load(std::memory_order_relaxed)) / 1e6;
         stats.query_cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
         return stats;
+    }
+
+    void ReportPasses(u32 frames) {
+        if (frames == 0) {
+            pass_timings.clear();
+            return;
+        }
+        std::ranges::sort(pass_timings, std::greater{}, &PassTiming::ms);
+        for (const auto& timing : std::span{pass_timings}.first(std::min<size_t>(8, pass_timings.size()))) {
+            const auto& pass = timing.pass;
+            std::printf("PERF_GPU_PASS_DETAIL frames=%u size=%ux%u colors=%u ps=%016llx "
+                        "sample_ms=%.3f samples=%u\n",
+                        frames, pass.width, pass.height, pass.colors,
+                        static_cast<unsigned long long>(pass.fragment_hash),
+                        timing.ms / timing.count, timing.count);
+        }
+        pass_timings.clear();
     }
 
     std::atomic<u64> waiting_ns{};
@@ -172,11 +211,18 @@ private:
     struct Sample {
         u64 tick;
         Scheduler::SampledWork work;
+        std::optional<PassKey> pass;
+    };
+    struct PassTiming {
+        PassKey pass;
+        double ms;
+        u32 count;
     };
     vk::UniqueQueryPool sample_pool;
     std::array<Sample, Slots> samples{};
     std::array<u32, Scheduler::SampledWorkCount> sample_sequence{};
     u32 sample_tail{}, samples_pending{};
+    std::vector<PassTiming> pass_timings;
 };
 
 void Scheduler::EnableQueueTiming() {
@@ -191,6 +237,12 @@ void Scheduler::EnableQueueTiming() {
 
 Scheduler::QueueTimingStats Scheduler::ReadQueueTiming() {
     return queue_timing ? queue_timing->Read(work_semaphore) : QueueTimingStats{};
+}
+
+void Scheduler::ReportSampledRenderPasses(u32 frames) {
+    if (queue_timing) {
+        queue_timing->ReportPasses(frames);
+    }
 }
 
 std::optional<u32> Scheduler::BeginDepthCopyTiming(bool reused_linear, bool visible_coverage) {
@@ -238,11 +290,22 @@ Scheduler::~Scheduler() {
 #endif
 }
 
-void Scheduler::BeginRendering(const RenderState& new_state) {
+void Scheduler::BeginRendering(const RenderState& new_state, [[maybe_unused]] u64 fragment_hash) {
     BB_PIPE_CHECK_OBJ("Scheduler::BeginRendering", static_cast<const void*>(this));
     if (is_rendering && render_state == new_state) {
         return;
     }
+#ifdef __ANDROID__
+    static const bool attachment_order = [] {
+        const char* value = std::getenv("BB_ANDROID_ATTACHMENT_BOUNDARIES");
+        return !value || value[0] != '0';
+    }();
+    if (attachment_order && is_rendering && render_state.CanContinueAfterClear(new_state)) {
+        render_state = new_state;
+        BbAndroidPerf::contiguous_clear_passes.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+#endif
     EndRendering();
     is_rendering = true;
     render_state = new_state;
@@ -293,14 +356,51 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
                                          vk::ClearDepthStencilValue{.stencil = db.clear_value[1]}},
     };
 
-    const auto boundary_barrier = RenderingBoundaryBarrier(
-        std::span<const vk::RenderingAttachmentInfo>{color_attachments.data(),
-                                                    render_state.num_color_attachments},
-        db.has_depth ? &depth_attachment : nullptr, db.has_stencil ? &stencil_attachment : nullptr);
+    auto colors = std::span<const vk::RenderingAttachmentInfo>{color_attachments.data(),
+                                                              render_state.num_color_attachments};
+    const auto* depth = db.has_depth ? &depth_attachment : nullptr;
+    const auto* stencil = db.has_stencil ? &stencil_attachment : nullptr;
+#ifdef __ANDROID__
+    bool depth_synchronized = false;
+    if (attachment_order && !is_out_of_band) {
+        std::array<vk::Image, 8> active_colors{};
+        u32 count = 0;
+        for (u32 i = 0; i < colors.size(); ++i) {
+            if (colors[i].imageView) {
+                active_colors[count++] = render_state.color_attachments[i].image;
+            }
+        }
+        const auto color_images = std::span{active_colors}.first(count);
+        const auto depth_images = std::span{&db.image, (depth || stencil) && db.image_view ? 1u : 0u};
+        const bool color_synchronized = color_history.NeedsDependency(color_images);
+        depth_synchronized = depth_stencil_history.NeedsDependency(depth_images);
+        color_history.Record(color_images, color_synchronized);
+        depth_stencil_history.Record(depth_images, depth_synchronized);
+        if (!color_synchronized) {
+            colors = {};
+        }
+        if (!depth_synchronized) {
+            depth = nullptr;
+            stencil = nullptr;
+        }
+        if ((!color_images.empty() || !depth_images.empty()) &&
+            !color_synchronized && !depth_synchronized) {
+            BbAndroidPerf::disjoint_render_boundaries.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+#endif
+    auto boundary_barrier = RenderingBoundaryBarrier(colors, depth, stencil);
+#ifdef __ANDROID__
+    // A dependency retires the entire history of this attachment class.
+    // Cover later writes as well, even if this pass only reads depth/stencil.
+    if (depth_synchronized) {
+        boundary_barrier.dstAccessMask |= vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
+    }
+#endif
     if (boundary_barrier.dstStageMask) {
         // The early return above keeps consecutive draws in the same instance.
-        // Every real reopening, including LOAD and color CLEAR, needs ordering
-        // even when image layout/access tracking still describes the same target.
+        // An overlapping reopening needs ordering even when layout/access
+        // tracking still describes the same target.
         if (!recording_threaded) {
             current_cmdbuf.pipelineBarrier2(
                 vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &boundary_barrier});
@@ -345,10 +445,15 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
 
 #ifdef __ANDROID__
     if (queue_timing && !is_out_of_band) {
-        const u32 colors = render_state.num_color_attachments;
-        const auto kind = colors == 0 ? SampledWork::NoColorPass :
-                          colors == 1 ? SampledWork::ColorPass : SampledWork::MultiColorPass;
+        const u32 color_count = render_state.num_color_attachments;
+        const auto kind = color_count == 0 ? SampledWork::NoColorPass :
+                          color_count == 1 ? SampledWork::ColorPass : SampledWork::MultiColorPass;
         render_timing_slot = queue_timing->BeginSample(*this, kind, 97);
+        if (render_timing_slot) {
+            queue_timing->NamePass(
+                *render_timing_slot, {fragment_hash, render_state.width, render_state.height,
+                                      color_count});
+        }
     }
 #endif
     if (!recording_threaded) {
@@ -381,6 +486,13 @@ void Scheduler::EndRendering() {
         queue_timing->EndSample(*this, *render_timing_slot);
         render_timing_slot.reset();
     }
+#endif
+}
+
+void Scheduler::NoteExternalRendering() {
+#ifdef __ANDROID__
+    color_history.RecordExternal();
+    depth_stencil_history.RecordExternal();
 #endif
 }
 

@@ -169,7 +169,8 @@ public:
 
     /// Stage A: waits until stage B has run everything before `position` (it keeps going after it).
     void WaitFor(u64 position, [[maybe_unused]] BbAndroidPerf::MemoryWait source =
-                                   BbAndroidPerf::MemoryWait::Graphics) {
+                                   BbAndroidPerf::MemoryWait::Graphics,
+                 [[maybe_unused]] bool label_producer = false) {
         if (Reached(position)) {
             return;
         }
@@ -179,8 +180,12 @@ public:
             const auto started = BbAndroidPerf::Clock::now();
             WaitForPosition(position, ReasonRasterizer);
             const auto elapsed = BbAndroidPerf::Clock::now() - started;
-            BbAndroidPerf::Add(BbAndroidPerf::pipe_waits[BbAndroidPerf::PipeMemory], elapsed);
-            BbAndroidPerf::Add(BbAndroidPerf::memory_waits[static_cast<unsigned>(source)], elapsed);
+            if (label_producer) {
+                BbAndroidPerf::Add(BbAndroidPerf::pm4_label_producer_waits, elapsed);
+            } else {
+                BbAndroidPerf::Add(BbAndroidPerf::pipe_waits[BbAndroidPerf::PipeMemory], elapsed);
+                BbAndroidPerf::Add(BbAndroidPerf::memory_waits[static_cast<unsigned>(source)], elapsed);
+            }
             return;
         }
 #endif

@@ -41,6 +41,8 @@ enum PipeReason { PipeConstRam, PipeCommands, PipeCompute, PipeSubmit, PipeDraw,
                   PipeRasterizer, PipePm4, PipeMemory, PipeSpace, PipeReasonCount };
 inline std::array<Counter, PipeReasonCount> pipe_waits;
 inline std::array<Counter, 256> pm4_drains;
+inline Counter pm4_label_producer_waits;
+inline std::atomic<std::uint64_t> disjoint_render_boundaries{}, contiguous_clear_passes{};
 inline std::array<Counter, static_cast<unsigned>(MemoryWait::Count)> memory_waits;
 struct ReadbackVolume {
     std::atomic<std::uint64_t> jobs{};

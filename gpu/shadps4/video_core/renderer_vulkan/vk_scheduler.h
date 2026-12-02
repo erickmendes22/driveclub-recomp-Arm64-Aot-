@@ -25,6 +25,7 @@
 #include "common/unique_function.h"
 #include "video_core/amdgpu/regs_color.h"
 #include "video_core/amdgpu/regs_primitive.h"
+#include "video_core/renderer_vulkan/rendering_boundary.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
 
@@ -41,6 +42,7 @@ class AndroidQueueTiming;
 
 struct RenderAttachment {
     vk::ImageView image_view;
+    vk::Image image{};
     vk::ImageLayout image_layout;
     std::array<u32, 4> clear_value;
     union {
@@ -65,6 +67,32 @@ struct RenderState {
 
     bool operator==(const RenderState& other) const noexcept {
         return Common::BytesEqual<sizeof(RenderState)>(this, &other);
+    }
+
+    bool CanContinueAfterClear(const RenderState& next) const {
+        if (width != next.width || height != next.height || num_layers != next.num_layers ||
+            num_color_attachments != next.num_color_attachments) {
+            return false;
+        }
+        // LOAD in the next draw can use the contents of a still-open render
+        // pass. A new clear or layout/view change must open a new instance.
+        auto loaded = *this;
+        for (auto& color : loaded.color_attachments) {
+            if (color.is_clear) {
+                color.is_clear = 0;
+                color.clear_value = {};
+            }
+        }
+        auto& depth = loaded.depth_stencil_attachment;
+        if (depth.depth_clear) {
+            depth.depth_clear = false;
+            depth.clear_value[0] = 0;
+        }
+        if (depth.stencil_clear) {
+            depth.stencil_clear = false;
+            depth.clear_value[1] = 0;
+        }
+        return loaded == next;
     }
 };
 static_assert(std::has_unique_object_representations_v<RenderState>);
@@ -716,10 +744,11 @@ public:
     void PopPendingOperations();
 
     /// Starts a new rendering scope with provided state.
-    void BeginRendering(const RenderState& new_state);
+    void BeginRendering(const RenderState& new_state, u64 fragment_hash = 0);
 
     /// Ends current rendering scope.
     void EndRendering();
+    void NoteExternalRendering();
 
     /// bbport: Reflex frame attribution associated with this scheduler / recording batch.
     void SetFrameId(u64 frame_id) {
@@ -936,6 +965,7 @@ public:
     };
     void EnableQueueTiming();
     QueueTimingStats ReadQueueTiming();
+    void ReportSampledRenderPasses(u32 frames);
     std::optional<u32> BeginDepthCopyTiming(bool reused_linear, bool visible_coverage);
     void EndDepthCopyTiming(u32 slot);
 #endif
@@ -997,6 +1027,7 @@ private:
 #ifdef __ANDROID__
     std::unique_ptr<AndroidQueueTiming> queue_timing;
     std::optional<u32> render_timing_slot;
+    RenderingAttachmentHistory color_history, depth_stencil_history;
 #endif
     CommandPool command_pool;
     DynamicState dynamic_state;

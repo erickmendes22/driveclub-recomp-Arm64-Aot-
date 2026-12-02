@@ -1,10 +1,51 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <span>
 #include <vulkan/vulkan.hpp>
 
 namespace Vulkan {
+
+// Keep each attachment stage's history until a dependency includes both its
+// reads and writes in the destination scope. A -> B -> A is still a hazard.
+// Native identities are VkImages rather than VkImageViews so alternate views
+// of a backing (including different aspects of D32S8) cannot bypass ordering.
+class RenderingAttachmentHistory {
+public:
+    bool NeedsDependency(std::span<const vk::Image> next) const {
+        if (next.empty()) {
+            return false;
+        }
+        return unknown || used + next.size() > images.size() ||
+               std::ranges::any_of(next, [&](vk::Image image) {
+                   return !image || std::ranges::find(Previous(), image) != Previous().end();
+               });
+    }
+
+    void Record(std::span<const vk::Image> next, bool synchronized) {
+        if (synchronized) {
+            used = 0;
+            unknown = false;
+        }
+        for (vk::Image image : next) {
+            if (!image || used == images.size()) {
+                unknown = true;
+            } else if (std::ranges::find(Previous(), image) == Previous().end()) {
+                images[used++] = image;
+            }
+        }
+    }
+
+    void RecordExternal() { unknown = true; }
+
+private:
+    std::span<const vk::Image> Previous() const { return {images.data(), used}; }
+    std::array<vk::Image, 64> images{};
+    std::size_t used = 0;
+    bool unknown = true;
+};
 
 // Dynamic rendering does not order attachment stores from an earlier instance
 // against loads/clears in a later one, even when both use the same views/layouts.
