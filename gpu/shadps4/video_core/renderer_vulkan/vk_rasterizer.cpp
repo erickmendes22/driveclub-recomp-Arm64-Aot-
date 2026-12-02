@@ -3177,7 +3177,8 @@ void Rasterizer::ApplySceneVrs(const GraphicsPipeline& pipeline, const RenderSta
     scheduler.Record([rate](vk::CommandBuffer command) {
         constexpr std::array keep{vk::FragmentShadingRateCombinerOpKHR::eKeep,
                                   vk::FragmentShadingRateCombinerOpKHR::eKeep};
-        command.setFragmentShadingRateKHR(vk::Extent2D{rate, rate}, keep.data());
+        const vk::Extent2D extent{rate, rate};
+        command.setFragmentShadingRateKHR(&extent, keep.data());
     });
 }
 
