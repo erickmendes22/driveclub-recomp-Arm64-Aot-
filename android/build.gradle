@@ -4,8 +4,10 @@ plugins {
 
 def targetAbi = providers.gradleProperty('launcherTestAbi').getOrElse('arm64-v8a')
 // ARM64 game builds default to local AOT; FEX is an explicit compatibility backend.
-def cpuBackend = providers.gradleProperty('driveclubCpu').getOrElse(targetAbi == 'arm64-v8a' ? 'aot' : 'fex')
-if (!(cpuBackend in ['fex', 'aot'])) throw new GradleException("Unknown Driveclub CPU backend: " + cpuBackend)
+def cpuBackend = providers.gradleProperty('driveclubCpu').getOrElse(targetAbi == 'arm64-v8a' ? 'aot' : 'launcher')
+if (!(cpuBackend in ['fex', 'aot', 'launcher'])) throw new GradleException("Unknown Driveclub CPU backend: " + cpuBackend)
+if (cpuBackend == 'launcher' && targetAbi == 'arm64-v8a')
+    throw new GradleException('Launcher-only mode is for the x86_64 emulator')
 def aotEnabled = cpuBackend == 'aot'
 if (aotEnabled && targetAbi != 'arm64-v8a')
     throw new GradleException("Driveclub AOT requires arm64-v8a")

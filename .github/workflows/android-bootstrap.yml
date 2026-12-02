@@ -1,4 +1,4 @@
-name: Android Bionic AOT build and FEX validation
+name: Android Bionic ARM64 AOT
 on:
   workflow_dispatch:
   push:
@@ -7,7 +7,8 @@ on:
       - 'cpu/**'
       - 'gpu/**'
       - 'src/**'
-      - 'tests/test_android_fex.cpp'
+      - 'tests/test_guest_exit_native.cpp'
+      - 'tests/test_android_aot.cpp'
       - 'tests/test_aot_masked_memory.c'
       - 'tests/test_android_runtime_io.c'
       - 'tests/test_runtime_memory.c'
@@ -164,12 +165,13 @@ jobs:
           for source in src/runtime_exit.c src/runtime_cpu.c src/runtime_low_memory.c src/runtime_memory.c; do
             cc -std=c11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections -I. -c "$source" -o "out/exit-regression/$(basename "${source%.c}").o"
           done
-          c++ -std=c++20 -O2 -ffunction-sections -fdata-sections -DDRIVECLUB_NATIVE_EXIT_TEST=1 tests/test_android_fex.cpp out/exit-regression/*.o -Wl,--gc-sections -Wl,--wrap=mmap -Wl,--wrap=guest_cpu_call -pthread -o out/exit-regression/test-exit
+          c++ -std=c++20 -O2 -ffunction-sections -fdata-sections tests/test_guest_exit_native.cpp out/exit-regression/*.o -Wl,--gc-sections -Wl,--wrap=guest_cpu_call -pthread -o out/exit-regression/test-exit
           out/exit-regression/test-exit
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+          cache: gradle
       - uses: android-actions/setup-android@v3
         with:
           packages: 'platforms;android-35 build-tools;35.0.0 ndk;29.0.14206865 cmake;3.31.6'
@@ -186,13 +188,12 @@ jobs:
         id: native-dependencies
         with:
           path: |
-            out/android-fex
             out/android-gpu/source
             out/android-gpu/prefix
             out/android-gpu/host
-          key: android-bionic-r29-${{ hashFiles('android/tools/fetch-gpu-deps.sh', 'android/tools/build-fex.sh', 'cpu/**') }}
+          key: android-bionic-aot-r29-${{ hashFiles('android/tools/fetch-gpu-deps.sh') }}
           restore-keys: |
-            android-bionic-r29-
+            android-bionic-aot-r29-
       - name: Cross-compile Driveclub loader and HLE for Bionic
         run: ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865" android/tools/build-runtime-core.sh
       - uses: actions/cache@v4
@@ -209,33 +210,22 @@ jobs:
           ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865" bash android/tools/build-pkg.sh --abi arm64-v8a
       - name: Bundle the pinned Turnip Gen8 V39-patched driver
         run: python3 android/tools/fetch-turnip.py
-      - name: Build CPU and renderer dependencies for Android Bionic
+      - name: Build renderer dependencies for Android Bionic
         run: |
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865"
           export CMAKE_BUILD_PARALLEL_LEVEL=2
           mkdir -p out/build-logs
-          android/tools/build-fex.sh >out/build-logs/fex.txt 2>&1 &
-          fex_build_pid=$!
-          android/tools/fetch-gpu-deps.sh >out/build-logs/gpu-dependencies.txt 2>&1 &
-          gpu_build_pid=$!
-          failed=0
-          wait "$fex_build_pid" || failed=1
-          wait "$gpu_build_pid" || failed=1
-          if [ "$failed" -ne 0 ]; then
-            tail -100 out/build-logs/fex.txt
-            tail -100 out/build-logs/gpu-dependencies.txt
-            exit 1
-          fi
+          set -o pipefail
+          android/tools/fetch-gpu-deps.sh 2>&1 | tee out/build-logs/gpu-dependencies.txt
       - name: Cache successful native dependencies before the APK link
         uses: actions/cache/save@v4
         if: steps.native-dependencies.outputs.cache-hit != 'true'
         with:
           path: |
-            out/android-fex
             out/android-gpu/source
             out/android-gpu/prefix
             out/android-gpu/host
-          key: android-bionic-r29-${{ hashFiles('android/tools/fetch-gpu-deps.sh', 'android/tools/build-fex.sh', 'cpu/**') }}
+          key: android-bionic-aot-r29-${{ hashFiles('android/tools/fetch-gpu-deps.sh') }}
       - name: Test selected Vulkan dispatch and driver switching
         run: bash android/tools/test-vulkan-dispatch.sh
       - name: Test driver RUNPATH compatibility and private installation
@@ -269,34 +259,6 @@ jobs:
       - name: Test production scheduler rendering boundaries
         run: |
           python3 tests/test_rendering_boundary.py --vulkan-headers out/android-gpu/prefix/include
-      - name: Build explicit FEX compatibility APK
-        run: ./gradlew assembleDebug -PdriveclubCpu=fex
-        working-directory: android
-      - name: Verify packaged FEX runtime and dependency closure
-        run: python3 android/tools/verify-apk.py android/build/outputs/apk/debug/*.apk --expect-cpu fex
-      - uses: actions/upload-artifact@v4
-        with:
-          name: driveclub-android-bionic-fex-arm64-debug
-          path: android/build/outputs/apk/debug/*.apk
-          if-no-files-found: error
-      - name: Extract the packaged FEX backend for the ARM64 execution test
-        run: |
-          mkdir -p out/fex-test
-          unzip -j android/build/outputs/apk/debug/*.apk 'lib/arm64-v8a/libbbcpu.so' 'lib/arm64-v8a/libc++_shared.so' 'lib/arm64-v8a/libdriveclub_game.so' 'lib/arm64-v8a/libdriveclub_vulkan.so' -d out/fex-test
-          runtime_archive="$(python3 -c 'from pathlib import Path; archives=list(Path("android/.cxx").glob("**/arm64-v8a/libdriveclub_runtime.a")); assert len(archives) == 1, archives; print(archives[0])')"
-          "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" tests/test_android_fex.cpp "$runtime_archive" -Wl,--gc-sections -Wl,--wrap=mmap -Wl,--wrap=guest_cpu_call -Lout/fex-test -lbbcpu -o out/fex-test/test-fex
-          "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 tests/test_android_imports.cpp -ldl -o out/fex-test/test-imports
-          "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror tests/test_android_offline_services.cpp -ldl -o out/fex-test/test-offline-services
-          "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror tests/test_android_performance_options.cpp -o out/fex-test/test-performance-options
-          "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror tests/test_gpu_performance.cpp gpu/shim/bbport_performance.cpp -pthread -o out/fex-test/test-gpu-performance
-          "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror tests/test_gpu_present_results.cpp gpu/shim/bbport_performance.cpp -pthread -o out/fex-test/test-gpu-present-results
-          "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror tests/test_tiling_dispatch.cpp -o out/fex-test/test-tiling-dispatch
-          "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror -pthread -Igpu/shim tests/test_hle_thread.cpp -o out/fex-test/test-hle-thread
-          "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Igpu/shadps4 -Iout/android-gpu/prefix/include tests/test_image_codecs.cpp gpu/bbnet/jpeg_dec.cpp gpu/bbnet/png_enc.cpp out/android-gpu/prefix/lib/libpng16.a -lz -o out/fex-test/test-image-codecs
-      - uses: actions/upload-artifact@v4
-        with:
-          name: bionic-fex-test
-          path: out/fex-test/
       - name: Stage the pinned local ARM64 AOT compiler
         run: bash android/tools/stage-aot-compiler.sh
       - name: Build the main Driveclub ARM64 AOT APK
@@ -314,6 +276,24 @@ jobs:
           name: driveclub-android-aot-arm64-ci
           path: out/android-apk/ci/Driveclub-Android-AOT-arm64-ci.apk
           if-no-files-found: error
+      - name: Extract the packaged AOT backend for the ARM64 execution test
+        run: |
+          mkdir -p out/aot-test
+          unzip -j android/build/outputs/apk/debug/*.apk 'lib/arm64-v8a/libbbcpu.so' 'lib/arm64-v8a/libc++_shared.so' 'lib/arm64-v8a/libdriveclub_game.so' 'lib/arm64-v8a/libdriveclub_vulkan.so' -d out/aot-test
+          "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror -shared -fPIC -DDRIVECLUB_AOT_TEST_UNIT=1 tests/test_android_aot.cpp -o out/aot-test/libtest-units.so
+          "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror tests/test_android_aot.cpp -Lout/aot-test -lbbcpu -ldl -o out/aot-test/test-aot
+          "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 tests/test_android_imports.cpp -ldl -o out/aot-test/test-imports
+          "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror tests/test_android_offline_services.cpp -ldl -o out/aot-test/test-offline-services
+          "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror tests/test_android_performance_options.cpp -o out/aot-test/test-performance-options
+          "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror tests/test_gpu_performance.cpp gpu/shim/bbport_performance.cpp -pthread -o out/aot-test/test-gpu-performance
+          "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror tests/test_gpu_present_results.cpp gpu/shim/bbport_performance.cpp -pthread -o out/aot-test/test-gpu-present-results
+          "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror tests/test_tiling_dispatch.cpp -o out/aot-test/test-tiling-dispatch
+          "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror -pthread -Igpu/shim tests/test_hle_thread.cpp -o out/aot-test/test-hle-thread
+          "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Igpu/shadps4 -Iout/android-gpu/prefix/include tests/test_image_codecs.cpp gpu/bbnet/jpeg_dec.cpp gpu/bbnet/png_enc.cpp out/android-gpu/prefix/lib/libpng16.a -lz -o out/aot-test/test-image-codecs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bionic-aot-test
+          path: out/aot-test/
       # The original release key must remain outside this public repository.
       # Configure these repository secrets only with the existing PKCS#12 key.
       - name: Sign AOT APK with the original Driveclub certificate when configured
@@ -404,6 +384,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+          cache: gradle
       - uses: android-actions/setup-android@v3
         with:
           packages: 'platforms;android-35 build-tools;35.0.0 ndk;29.0.14206865 cmake;3.31.6'
@@ -421,7 +402,7 @@ jobs:
           bash android/tools/build-pkg.sh --fixtures
           ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865" bash android/tools/build-pkg.sh --abi x86_64
       - name: Build emulator test APK
-        run: ./gradlew assembleDebug assembleDebugAndroidTest -PlauncherTestAbi=x86_64 -PdriveclubCpu=fex
+        run: ./gradlew assembleDebug assembleDebugAndroidTest -PlauncherTestAbi=x86_64
         working-directory: android
       - name: Enable emulator acceleration
         run: |
@@ -441,7 +422,7 @@ jobs:
           name: driveclub-launcher-preview
           path: out/launcher-preview/
 
-  fex:
+  aot-runtime:
     needs: apk
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
@@ -449,57 +430,57 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: bionic-fex-test
-          path: fex-test
+          name: bionic-aot-test
+          path: aot-test
       - name: Prepare official Android 11 Bionic runtime
         run: |
           sudo apt-get update
           sudo apt-get install -y e2fsprogs
           python3 android/tools/fetch-bionic-runtime.py --output out/android-bionic --platform-libraries
-      - name: Execute x86-64 instructions with the packaged ARM64 Bionic backend
+      - name: Execute synthetic AOT units with the actual packaged Bionic backend
         run: |
           set -o pipefail
-          chmod +x fex-test/test-fex
-          python3 android/tools/run-bionic-test.py --runtime out/android-bionic fex-test/test-fex | tee fex-test/validation.txt
+          chmod +x aot-test/test-aot
+          python3 android/tools/run-bionic-test.py --runtime out/android-bionic aot-test/test-aot "$PWD/aot-test/libtest-units.so" | tee aot-test/validation.txt
       - name: Check declared public providers against the linked APK library
         run: |
           set -o pipefail
-          chmod +x fex-test/test-imports
-          python3 android/tools/run-bionic-test.py --runtime out/android-bionic fex-test/test-imports | tee fex-test/import-validation.txt
+          chmod +x aot-test/test-imports
+          python3 android/tools/run-bionic-test.py --runtime out/android-bionic aot-test/test-imports | tee aot-test/import-validation.txt
       - name: Execute JPEG and PNG codec contracts on Bionic ARM64
         run: |
           set -o pipefail
-          chmod +x fex-test/test-image-codecs
-          python3 android/tools/run-bionic-test.py --runtime out/android-bionic fex-test/test-image-codecs | tee fex-test/codec-validation.txt
+          chmod +x aot-test/test-image-codecs
+          python3 android/tools/run-bionic-test.py --runtime out/android-bionic aot-test/test-image-codecs | tee aot-test/codec-validation.txt
       - name: Execute offline service contracts in the actual APK library
         run: |
           set -o pipefail
-          chmod +x fex-test/test-offline-services
-          python3 android/tools/run-bionic-test.py --runtime out/android-bionic fex-test/test-offline-services | tee fex-test/offline-service-validation.txt
+          chmod +x aot-test/test-offline-services
+          python3 android/tools/run-bionic-test.py --runtime out/android-bionic aot-test/test-offline-services | tee aot-test/offline-service-validation.txt
       - name: Execute performance configuration and frame measurements on Bionic ARM64
         run: |
           set -o pipefail
-          chmod +x fex-test/test-performance-options fex-test/test-gpu-performance
-          python3 android/tools/run-bionic-test.py --runtime out/android-bionic fex-test/test-performance-options | tee fex-test/performance-options-validation.txt
-          python3 android/tools/run-bionic-test.py --runtime out/android-bionic fex-test/test-gpu-performance | tee fex-test/performance-metrics-validation.txt
-          chmod +x fex-test/test-gpu-present-results
-          python3 android/tools/run-bionic-test.py --runtime out/android-bionic fex-test/test-gpu-present-results | tee fex-test/presentation-validation.txt
-          chmod +x fex-test/test-tiling-dispatch
-          python3 android/tools/run-bionic-test.py --runtime out/android-bionic fex-test/test-tiling-dispatch | tee fex-test/tiling-dispatch-validation.txt
+          chmod +x aot-test/test-performance-options aot-test/test-gpu-performance
+          python3 android/tools/run-bionic-test.py --runtime out/android-bionic aot-test/test-performance-options | tee aot-test/performance-options-validation.txt
+          python3 android/tools/run-bionic-test.py --runtime out/android-bionic aot-test/test-gpu-performance | tee aot-test/performance-metrics-validation.txt
+          chmod +x aot-test/test-gpu-present-results
+          python3 android/tools/run-bionic-test.py --runtime out/android-bionic aot-test/test-gpu-present-results | tee aot-test/presentation-validation.txt
+          chmod +x aot-test/test-tiling-dispatch
+          python3 android/tools/run-bionic-test.py --runtime out/android-bionic aot-test/test-tiling-dispatch | tee aot-test/tiling-dispatch-validation.txt
       - name: Exercise decoder self-join and concurrent player shutdown on Bionic ARM64
         run: |
           set -o pipefail
-          chmod +x fex-test/test-hle-thread
-          python3 android/tools/run-bionic-test.py --runtime out/android-bionic fex-test/test-hle-thread | tee fex-test/hle-thread-validation.txt
+          chmod +x aot-test/test-hle-thread
+          python3 android/tools/run-bionic-test.py --runtime out/android-bionic aot-test/test-hle-thread | tee aot-test/hle-thread-validation.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: bionic-fex-validation
+          name: bionic-aot-validation
           path: |
-            fex-test/validation.txt
-            fex-test/import-validation.txt
-            fex-test/codec-validation.txt
-            fex-test/offline-service-validation.txt
-            fex-test/performance-options-validation.txt
-            fex-test/performance-metrics-validation.txt
-            fex-test/hle-thread-validation.txt
+            aot-test/validation.txt
+            aot-test/import-validation.txt
+            aot-test/codec-validation.txt
+            aot-test/offline-service-validation.txt
+            aot-test/performance-options-validation.txt
+            aot-test/performance-metrics-validation.txt
+            aot-test/hle-thread-validation.txt
