@@ -530,6 +530,8 @@ public:
         return features.logicOp;
     }
 
+    bool IsSceneVrsEnabled() const { return scene_vrs; }
+
     /// Returns whether VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT is supported on compressed
     /// images.
     bool IsBlockTexelViewSupported() const {
@@ -649,6 +651,7 @@ private:
     bool shader_clock{};
     bool compute_shader_derivatives{};
     bool mixed_float_dot_product{}; // bbport: VK_VALVE_shader_mixed_float_dot_product (FSR 4.1.1)
+    bool scene_vrs{};
     bool anti_lag{};                // bbport: VK_AMD_anti_lag is enabled (Radeon; off with BB_ANTI_LAG=0)
     bool supports_memory_budget{};
     bool reflex_supported{};

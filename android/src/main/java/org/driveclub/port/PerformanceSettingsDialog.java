@@ -75,6 +75,9 @@ final class PerformanceSettingsDialog {
         label(form, "Imagem entregue pelo jogo. A superfície da tela pode ter outro tamanho.", false);
 
         CheckBox blur = checkbox(form, "Desativar desfoque de movimento e de profundidade", current.disableMotionBlur);
+        CheckBox vrs = checkbox(form, "VRS 2×2 na geometria da cena (Adreno)",
+                PerformanceSettings.readSceneVrs(activity));
+        label(form, "Reduz as amostras de sombreamento em superfícies opacas. Requer suporte do driver e vale na próxima abertura.", false);
         label(form, "Modo foto", true);
         label(form, "As duas opções abaixo afetam somente o modo foto.", false);
         CheckBox photoProcessing = checkbox(form, "Modo foto: desativar processamento adicional", current.disablePhotomodeProcessing);
@@ -85,6 +88,13 @@ final class PerformanceSettingsDialog {
         return new AlertDialog.Builder(activity).setTitle("Gráficos e desempenho").setView(scroll)
                 .setNegativeButton("Cancelar", null)
                 .setPositiveButton("Aplicar", (dialog, which) -> {
+                    try {
+                        PerformanceSettings.saveSceneVrs(activity, vrs.isChecked());
+                    } catch (java.io.IOException failure) {
+                        android.widget.Toast.makeText(activity, "Não foi possível salvar o VRS",
+                                android.widget.Toast.LENGTH_LONG).show();
+                        return;
+                    }
                     int mode = current.frameMode;
                     for (int i = 0; i < ids.length; ++i) if (modes.getCheckedRadioButtonId() == ids[i]) mode = i;
                     apply.apply(new PerformanceSettings(mode,

@@ -125,6 +125,22 @@ public final class DriverManagerTest extends InstrumentationTestCase {
         assertFalse(Files.exists(store.root.resolve("escape")));
     }
 
+    public void testQualcomm891VendorLayout() throws Exception {
+        String json = "{\"name\":\"Qualcomm v891.17\",\"vendor\":\"Qualcomm\",\"minApi\":28,"
+                + "\"libraryName\":\"vendor/lib64/hw/vulkan.adreno.so\"}";
+        byte[] metadata = json.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        DriverPackage.Info info = install(zip(new Part("meta.json", metadata),
+                new Part("vendor/lib64/hw/vulkan.adreno.so", elf("vulkan.adreno.so", "libgsl.so")),
+                new Part("vendor/lib64/libgsl.so", elf("libgsl.so", "libc.so"))));
+        assertEquals("vulkan.adreno.so", info.metadata.libraryName);
+        assertTrue(info.files.containsKey("libgsl.so"));
+        DriverPackage.verify(store.root.resolve(info.id), info);
+        reject(zip(new Part("meta.json", metadata),
+                new Part("vendor/lib64/hw/vulkan.adreno.so", elf("vulkan.adreno.so")),
+                new Part("vulkan.adreno.so", elf("vulkan.adreno.so"))), store.selected());
+        noStaging();
+    }
+
     public void testApiElfAndMissingDependencyValidationPreserveSelection() throws Exception {
         DriverPackage.Info good = install(basic("Existing", "driver.so")); store.select(good.id);
         reject(zip(new Part("meta.json", metadata("Future", "driver.so", Build.VERSION.SDK_INT + 1)),

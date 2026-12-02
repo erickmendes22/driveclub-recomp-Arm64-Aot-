@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <cstdio>
+#include <cstdlib>
 #include <boost/container/static_vector.hpp>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
@@ -301,6 +302,24 @@ bool Instance::CreateDevice() {
                "Required Vulkan extension unavailable: {}", VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     ASSERT_MSG(add_extension(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME),
                "Required Vulkan extension unavailable: {}", VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+#ifdef __ANDROID__
+    if (const char* setting = std::getenv("BB_ANDROID_SCENE_VRS"); setting && setting[0] == '1') {
+        constexpr auto extension = VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME;
+        if (properties.vendorID == 0x5143 &&
+            std::ranges::find(available_extensions, extension) != available_extensions.end()) {
+            auto vrs = physical_device.getFeatures2<
+                vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceFragmentShadingRateFeaturesKHR>();
+            if (vrs.get<vk::PhysicalDeviceFragmentShadingRateFeaturesKHR>().pipelineFragmentShadingRate) {
+                const auto [result, rates] = physical_device.getFragmentShadingRatesKHR();
+                scene_vrs = result == vk::Result::eSuccess && std::ranges::any_of(rates, [](const auto& rate) {
+                    return rate.fragmentSize == vk::Extent2D{2, 2} &&
+                           bool(rate.sampleCounts & vk::SampleCountFlagBits::e1);
+                }) && add_extension(extension);
+            }
+        }
+        std::printf("GPU_VRS requested=2x2 supported=%u\n", u32(scene_vrs));
+    }
+#endif
     ASSERT_MSG(add_extension(VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME),
                "Required Vulkan extension unavailable: {}",
                VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
@@ -749,6 +768,9 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceAntiLagFeaturesAMD{
             .antiLag = true,
         },
+        vk::PhysicalDeviceFragmentShadingRateFeaturesKHR{
+            .pipelineFragmentShadingRate = scene_vrs,
+        },
     };
 
     if (!custom_border_color) {
@@ -814,6 +836,9 @@ bool Instance::CreateDevice() {
     }
     if (!anti_lag) {
         device_chain.unlink<vk::PhysicalDeviceAntiLagFeaturesAMD>();
+    }
+    if (!scene_vrs) {
+        device_chain.unlink<vk::PhysicalDeviceFragmentShadingRateFeaturesKHR>();
     }
 
     auto [device_result, dev] = physical_device.createDeviceUnique(device_chain.get());

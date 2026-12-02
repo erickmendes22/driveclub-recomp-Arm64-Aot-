@@ -149,6 +149,29 @@ final class PerformanceSettings {
         return new AtomicFile(new File(context.getNoBackupFilesDir(), "performance-hud-mode"));
     }
 
+    private static AtomicFile sceneVrsFile(Context context) {
+        return new AtomicFile(new File(context.getNoBackupFilesDir(), "performance-scene-vrs"));
+    }
+
+    static boolean readSceneVrs(Context context) {
+        try {
+            return !"0".equals(new String(sceneVrsFile(context).readFully(), StandardCharsets.US_ASCII));
+        } catch (IOException | RuntimeException missing) { return true; }
+    }
+
+    static void saveSceneVrs(Context context, boolean enabled) throws IOException {
+        AtomicFile file = sceneVrsFile(context);
+        FileOutputStream output = null;
+        try {
+            output = file.startWrite();
+            output.write(enabled ? '1' : '0');
+            file.finishWrite(output);
+        } catch (IOException failure) {
+            if (output != null) file.failWrite(output);
+            throw failure;
+        }
+    }
+
     // The game lives in :runtime. AtomicFile is read fresh by both processes;
     // SharedPreferences would retain a stale in-memory copy in the garage.
     static int readHudMode(Context context) {

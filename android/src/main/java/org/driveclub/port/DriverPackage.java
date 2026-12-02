@@ -40,17 +40,23 @@ final class DriverPackage {
 
     static final class Metadata {
         final String name, description, author, packageVersion, vendor, driverVersion, libraryName;
+        final boolean qualcommPackage;
         final int minApi;
         Metadata(JSONObject json, int currentApi) throws IOException {
             try {
-                if (integer(json, "schemaVersion") != 1) throw new IOException("Versão de meta.json não suportada");
+                if (json.has("schemaVersion") && integer(json, "schemaVersion") != 1)
+                    throw new IOException("Versão de meta.json não suportada");
                 name = text(json, "name", 200, true);
                 description = text(json, "description", 2048, false);
                 author = text(json, "author", 200, false);
                 packageVersion = text(json, "packageVersion", 100, false);
                 vendor = text(json, "vendor", 100, false);
                 driverVersion = text(json, "driverVersion", 200, false);
-                libraryName = text(json, "libraryName", 200, true);
+                String library = text(json, "libraryName", 200, true);
+                String base = library.substring(library.lastIndexOf('/') + 1);
+                qualcommPackage = vendor.equalsIgnoreCase("Qualcomm") ||
+                        name.toLowerCase(Locale.ROOT).contains("qualcomm") || base.equals("vulkan.adreno.so");
+                libraryName = qualcommPackage ? qualcommLibraryPath(safePath(library, false)) : library;
                 if (!DriverElf.libraryName(libraryName) || !libraryName.endsWith(".so"))
                     throw new IOException("libraryName deve indicar uma biblioteca .so na raiz do pacote");
                 minApi = integer(json, "minApi");
@@ -62,6 +68,24 @@ final class DriverPackage {
             return new JSONObject().put("schemaVersion", 1).put("name", name).put("description", description)
                     .put("author", author).put("packageVersion", packageVersion).put("vendor", vendor)
                     .put("driverVersion", driverVersion).put("libraryName", libraryName).put("minApi", minApi);
+        }
+    }
+
+    private static String qualcommLibraryPath(String path) {
+        int slash = path.lastIndexOf('/');
+        if (slash < 0) return path;
+        String filename = path.substring(slash + 1);
+        if (!DriverElf.libraryName(filename)) return path;
+        switch (path.substring(0, slash)) {
+            case "lib64":
+            case "lib64/hw":
+            case "vendor/lib64":
+            case "vendor/lib64/hw":
+            case "arm64-v8a":
+            case "lib/arm64-v8a":
+                return filename;
+            default:
+                return path;
         }
     }
     static final class Info {
@@ -184,6 +208,9 @@ final class DriverPackage {
                 if (!prefix.isEmpty() && entry.isDirectory() && prefix.startsWith(raw + "/")) continue;
                 if (!raw.startsWith(prefix)) throw new IOException("Todos os arquivos devem estar na mesma raiz de meta.json");
                 String relative = safePath(raw.substring(prefix.length()), entry.isDirectory());
+                if (metadata.qualcommPackage && !entry.isDirectory()) {
+                    relative = qualcommLibraryPath(relative);
+                }
                 Path destination = stage.resolve(relative).normalize();
                 if (!destination.startsWith(stage)) throw new IOException("Caminho fora da instalação do driver");
                 if (entry.isDirectory()) { Files.createDirectories(destination); continue; }

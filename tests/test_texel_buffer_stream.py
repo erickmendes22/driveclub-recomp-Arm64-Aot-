@@ -200,7 +200,11 @@ struct Rasterizer {
     unsigned pending_writes = 0;
     bool MotionBlurConstants(const Shader::Info&, u32, u64) const { return false; }
     void CorrectMotionBlur(const Shader::Info&, u8*, u64) {}
-    void NotePendingGpuWrite(VAddr, u64) { ++pending_writes; }
+    static constexpr u64 UnresolvedWrite = ~u64{0};
+    void TrackPendingGpuWrite(VAddr, u64, u64 position) {
+        assert(position == UnresolvedWrite);
+        ++pending_writes;
+    }
     bool PendingWriteOverlaps(VAddr, u64) const { return false; }
     void CollectRingBindings(const Shader::Info&, const PreparedDraw*,
                              boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>&);

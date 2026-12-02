@@ -1130,7 +1130,7 @@ std::optional<BufferCache::EarlyReadback> BufferCache::TakeEarlyReadback(
     return result;
 }
 
-void BufferCache::RecordEarlyReadbacks() {
+void BufferCache::RecordEarlyReadbacks(u64 tick) {
     if (!early_readback || (early_pending.empty() && early_readbacks.empty())) {
         return;
     }
@@ -1140,8 +1140,6 @@ void BufferCache::RecordEarlyReadbacks() {
         !Vulkan::DrawPipe::OnStageB()) {
         return;
     }
-    // Called from inside the submission: its tick was taken already.
-    const u64 tick = scheduler.CurrentTick() - 1;
     // Copies nobody read for a while.
     std::erase_if(early_readbacks, [&](const EarlyReadback& e) {
         if (tick - e.tick < 128) {

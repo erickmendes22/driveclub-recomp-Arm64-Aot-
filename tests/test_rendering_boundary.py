@@ -87,6 +87,7 @@ struct FakeCommandBuffer {
 };
 struct Scheduler {
     bool is_rendering{},recording_threaded{};
+    u64 graphics_binding_epoch{};
     RenderState render_state{};
     std::vector<Event> events;
     std::vector<std::function<void(FakeCommandBuffer)>> queue;
@@ -154,7 +155,13 @@ void Run(const Case& c,bool threaded,bool fewer){
     s.BeginRendering(state);if(threaded)Check(s.events.empty(),"threaded recording defers commands");s.Drain();
     VerifyBoundary(s,c,fewer,0);
     auto at=s.events.size();s.BeginRendering(state);s.Drain();Check(s.events.size()==at,"same live pass has no extra barrier or restart");
-    s.EndRendering();s.Drain();at=s.events.size();s.BeginRendering(state);s.Drain();VerifyBoundary(s,c,fewer,at);
+    s.EndRendering();s.Drain();
+    if (s.graphics_binding_epoch) {
+        Check(s.graphics_binding_epoch==1,"ending the pass invalidates recorded graphics binds");
+        s.EndRendering();
+        Check(s.graphics_binding_epoch==1,"ending an idle pass leaves the epoch unchanged");
+    }
+    at=s.events.size();s.BeginRendering(state);s.Drain();VerifyBoundary(s,c,fewer,at);
     Check(std::count_if(s.events.begin()+at,s.events.end(),[](const auto& e){return e.kind==Event::Begin;})==1,
           "explicit end/reopen creates exactly one new rendering instance");
     at=s.events.size();state.width=48;s.BeginRendering(state);s.Drain();VerifyBoundary(s,c,fewer,at);

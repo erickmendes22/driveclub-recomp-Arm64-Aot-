@@ -10,6 +10,7 @@
 #include "shader_recompiler/backend/spirv/emit_spirv_quad_rect.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
+#include "video_core/renderer_vulkan/vk_graphics_forensics.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
@@ -156,6 +157,9 @@ GraphicsPipeline::GraphicsPipeline(
     if (instance.IsDynamicColorWriteMaskSupported()) {
         dynamic_states.push_back(vk::DynamicState::eColorWriteMaskEXT);
     }
+    if (instance.IsSceneVrsEnabled()) {
+        dynamic_states.push_back(vk::DynamicState::eFragmentShadingRateKHR);
+    }
     if (instance.IsVertexInputDynamicState()) {
         dynamic_states.push_back(vk::DynamicState::eVertexInputEXT);
     } else if (!sdata.vertex_bindings.empty()) {
@@ -224,13 +228,33 @@ GraphicsPipeline::GraphicsPipeline(
         });
     }
     stage = u32(Shader::SwStage::Fragment);
-    if (infos[stage]) {
+    const auto* fragment = infos[stage];
+    const bool clip_distance_emulation = runtime_infos[stage].hw.fs.clip_distance_emulation;
+    bool omit_depth_fragment = false;
+#ifdef __ANDROID__
+    // A depth-only raster pass can use fixed-function depth when the guest
+    // fragment shader has no observable output and performs no side effects.
+    omit_depth_fragment =
+        !preloading && fragment && key.num_color_attachments == 0 && key.mrt_mask == 0 &&
+        key.z_format != AmdGpu::DepthBuffer::ZFormat::Invalid && key.num_samples == 1 &&
+        key.depth_samples == 1 && !sdata.multisampling.alphaToCoverageEnable &&
+        !sdata.multisampling.sampleShadingEnable && !clip_distance_emulation &&
+        !fragment->has_discard && !fragment->has_storage_images && !fragment->uses_dma &&
+        !fragment->stores.GetAny(Shader::IR::Attribute::Depth) &&
+        !fragment->stores.GetAny(Shader::IR::Attribute::StencilRef) &&
+        !fragment->stores.GetAny(Shader::IR::Attribute::SampleMask) &&
+        std::ranges::none_of(fragment->buffers, [](const auto& buffer) { return buffer.is_written; });
+    if (omit_depth_fragment) {
+        GraphicsForensics::Note(GraphicsForensics::Event::DepthFragmentStageOmitted);
+    }
+#endif
+    if (fragment && !omit_depth_fragment) {
         shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
             .stage = vk::ShaderStageFlagBits::eFragment,
             .module = modules[stage],
             .pName = "main",
         });
-    } else if (runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs.clip_distance_emulation) {
+    } else if (clip_distance_emulation) {
         if (!preloading) {
             const auto& vs = runtime_infos[static_cast<u32>(Shader::SwStage::Vertex)].hw.vs;
 

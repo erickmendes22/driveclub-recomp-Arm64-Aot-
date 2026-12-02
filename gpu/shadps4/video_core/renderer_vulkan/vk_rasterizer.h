@@ -473,6 +473,11 @@ private:
     void EmitVertexBuffers();
     void ResolveIndexBuffer(u32 index_offset);
     void EmitIndexBuffer();
+    vk::Pipeline SelectGraphicsPipelineBind(vk::Pipeline pipeline);
+#ifdef __ANDROID__
+    void RefreshGraphicsBindingEpoch();
+    void ApplySceneVrs(const GraphicsPipeline& pipeline, const RenderState& state);
+#endif
 
     void ResetBindings(bool is_compute);
 
@@ -677,7 +682,19 @@ private:
         vk::Buffer handle;
         u64 offset;
         vk::IndexType type;
+        bool operator==(const IndexBind&) const = default;
     } index_bind{};
+#ifdef __ANDROID__
+    bool cache_graphics_bindings{};
+    bool vertex_layout_recorded{}, vertex_streams_recorded{};
+    bool index_buffer_recorded{};
+    u64 graphics_binding_epoch{};
+    u64 fragment_rate_epoch{};
+    u32 recorded_fragment_rate{};
+    vk::Pipeline recorded_graphics_pipeline{};
+    VertexBinds recorded_vertex_binds;
+    IndexBind recorded_index_bind{};
+#endif
     /// The direct draw whose vertex/index buffers BindResources may resolve early.
     struct DrawInputs {
         const GraphicsPipeline* pipeline;

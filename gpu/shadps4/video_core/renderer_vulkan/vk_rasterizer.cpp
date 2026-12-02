@@ -166,7 +166,9 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     compare_draw_batches = !batch_override && draw_batch_limit != GraphicsCompat::ReferenceDrawBatch;
     const char* batch_boundaries = std::getenv("BB_ANDROID_BATCH_BOUNDARIES");
     batch_at_render_boundary =
-        compare_draw_batches && (!batch_boundaries || batch_boundaries[0] != '0');
+        compare_draw_batches && batch_boundaries && batch_boundaries[0] == '1';
+    const char* reuse_draw_bindings = std::getenv("BB_ANDROID_REUSE_DRAW_BINDINGS");
+    cache_graphics_bindings = !reuse_draw_bindings || reuse_draw_bindings[0] != '0';
     android_material_sets = GraphicsCompat::AndroidMaterialTextureSets(
         std::getenv("BB_TEXTURE_SET_LOCAL"), instance.GetModelName());
 #endif
@@ -208,12 +210,13 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     }
     // bbport: this thread joins the texture binding helper before it changes image state.
     runtime.SetImageAccessHook(&JoinBindHelper, this);
-    scheduler.SetSubmitCallback([this](Vulkan::SubmitInfo& info) {
-        buffer_cache.ApplyQueuedStores();
-        buffer_cache.RecordEarlyReadbacks();
-        runtime.FlushBarriers();
-        buffer_cache.SubmitPendingArenaBinds(info);
-    });
+    scheduler.SetSubmitCallbacks(
+        [this](u64 tick) {
+            buffer_cache.ApplyQueuedStores();
+            buffer_cache.RecordEarlyReadbacks(tick);
+            runtime.FlushBarriers();
+        },
+        [this](Vulkan::SubmitInfo& info) { buffer_cache.SubmitPendingArenaBinds(info); });
 }
 
 Rasterizer::~Rasterizer() = default;
@@ -1779,12 +1782,15 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     MarkPass(pipeline, state);
     const auto* fragment = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
     scheduler.BeginRendering(state, fragment ? fragment->pgm_hash : 0);
+#ifdef __ANDROID__
+    ApplySceneVrs(*pipeline, state);
+#endif
 
     const auto& vs_info = pipeline->GetStage(Shader::SwStage::Vertex);
     const auto& fetch_shader = pipeline->GetFetchShader();
     const auto [vertex_offset, instance_offset] = GetDrawOffsets(regs, vs_info, fetch_shader);
 
-    const vk::Pipeline handle = pipeline->Handle();
+    const vk::Pipeline handle = SelectGraphicsPipelineBind(pipeline->Handle());
     const u32 num_indices = regs.num_indices;
     const u32 num_instances = regs.num_instances.NumInstances();
     const u32 first_vertex = vertex_offset;
@@ -1793,7 +1799,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const vk::Buffer crumb_handle = BB_DIAGNOSTICS && BbRecent::crumb ? crumb_buffer->Handle() : vk::Buffer{};
     const u32 crumb = BB_DIAGNOSTICS ? BbRecent::next.load(std::memory_order_relaxed) + 1 : 0;
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
-        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
+        if (handle) {
+            cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
+        }
         if (is_indexed) {
             cmdbuf.drawIndexed(num_indices, num_instances, 0, s32(first_vertex), first_instance);
         } else {
@@ -2455,16 +2463,21 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     MarkPass(pipeline, state);
     const auto* fragment = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
     scheduler.BeginRendering(state, fragment ? fragment->pgm_hash : 0);
+#ifdef __ANDROID__
+    ApplySceneVrs(*pipeline, state);
+#endif
 
     ASSERT(stride == (is_indexed ? sizeof(VkDrawIndexedIndirectCommand)
                                  : sizeof(VkDrawIndirectCommand)));
-    const vk::Pipeline handle = pipeline->Handle();
+    const vk::Pipeline handle = SelectGraphicsPipelineBind(pipeline->Handle());
     const vk::Buffer args = buffer->Handle();
     const u64 args_offset = base;
     const vk::Buffer counts = count_address != 0 ? count_buffer->Handle() : vk::Buffer{};
     const u64 counts_offset = count_address != 0 ? count_offset : 0;
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
-        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
+        if (handle) {
+            cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
+        }
         if (is_indexed) {
             if (counts) {
                 cmdbuf.drawIndexedIndirectCount(args, args_offset, counts, counts_offset, max_count,
@@ -3132,16 +3145,132 @@ void Rasterizer::BindVertexBuffers(const GraphicsPipeline* pipeline, const Prepa
     EmitVertexBuffers();
 }
 
+#ifdef __ANDROID__
+void Rasterizer::ApplySceneVrs(const GraphicsPipeline& pipeline, const RenderState& state) {
+    if (!instance.IsSceneVrsEnabled()) {
+        return;
+    }
+
+    const auto& key = pipeline.GetGraphicsKey();
+    const auto* ps = pipeline.GetStages()[u32(Shader::SwStage::Fragment)];
+    const auto& depth = Regs().depth_control;
+    // Use coarse shading on opaque scene geometry. The HUD, postprocessing,
+    // alpha-tested foliage, blended surfaces and shader side effects stay 1x1.
+    const bool eligible = ps && !attachment_feedback_loop && depth.depth_enable &&
+        depth.depth_write_enable && state.depth_stencil_attachment.has_depth &&
+        state.width >= 960 && state.height >= 540 && std::popcount(key.mrt_mask & 0x7f) >= 3 &&
+        key.num_samples == 1 && key.depth_samples == 1 &&
+        key.logic_op == AmdGpu::ColorControl::LogicOp::Copy &&
+        !ps->has_discard && !ps->has_storage_images && !ps->uses_dma &&
+        !ps->uses_group_quad && !ps->loads.GetAny(Shader::IR::Attribute::FragCoord) &&
+        !ps->stores.GetAny(Shader::IR::Attribute::Depth) &&
+        !ps->stores.GetAny(Shader::IR::Attribute::StencilRef) &&
+        !ps->stores.GetAny(Shader::IR::Attribute::SampleMask) &&
+        std::ranges::none_of(ps->buffers, [](const auto& buffer) { return buffer.is_written; }) &&
+        std::ranges::none_of(ps->fs_interpolation, [](const auto& interpolation) {
+            return interpolation.primary == Shader::Qualifier::Sample ||
+                   interpolation.auxiliary == Shader::Qualifier::Sample;
+        }) &&
+        std::ranges::none_of(std::span{key.blend_controls}.first(key.num_color_attachments),
+                             [](const auto& blend) { return bool(blend.enable); }) &&
+        std::ranges::none_of(key.color_samples, [](u8 samples) { return samples > 1; });
+
+    const u32 rate = eligible ? 2 : 1;
+    if (eligible) {
+        GraphicsForensics::Note(GraphicsForensics::Event::SceneVrsDraw);
+    }
+    const u64 epoch = scheduler.GraphicsBindingEpoch();
+    if (fragment_rate_epoch == epoch && recorded_fragment_rate == rate) {
+        return;
+    }
+    fragment_rate_epoch = epoch;
+    recorded_fragment_rate = rate;
+    scheduler.Record([rate](vk::CommandBuffer command) {
+        constexpr std::array keep{vk::FragmentShadingRateCombinerOpKHR::eKeep,
+                                  vk::FragmentShadingRateCombinerOpKHR::eKeep};
+        command.setFragmentShadingRateKHR(vk::Extent2D{rate, rate}, keep.data());
+    });
+}
+
+void Rasterizer::RefreshGraphicsBindingEpoch() {
+    const u64 epoch = scheduler.GraphicsBindingEpoch();
+    if (epoch != graphics_binding_epoch) {
+        graphics_binding_epoch = epoch;
+        recorded_graphics_pipeline = vk::Pipeline{};
+        vertex_layout_recorded = false;
+        vertex_streams_recorded = false;
+        index_buffer_recorded = false;
+    }
+}
+#endif
+
+vk::Pipeline Rasterizer::SelectGraphicsPipelineBind(vk::Pipeline pipeline) {
+#ifdef __ANDROID__
+    if (cache_graphics_bindings) {
+        RefreshGraphicsBindingEpoch();
+        if (pipeline == recorded_graphics_pipeline) {
+            GraphicsForensics::Note(GraphicsForensics::Event::DrawPipelineBindReused);
+            return {};
+        }
+        recorded_graphics_pipeline = pipeline;
+    }
+#endif
+    return pipeline;
+}
+
 void Rasterizer::EmitVertexBuffers() {
     // bbport: only the used entries go into the recording chunk (the static vectors hold 32 of
     // each: ~3 KiB copied per draw).
     auto& v = vertex_binds;
     const bool dynamic_input = instance.IsVertexInputDynamicState();
     const u32 num_buffers = v.num_buffers;
-    scheduler.ReserveRecordData(
-        v.bindings.size() * sizeof(v.bindings[0]) + v.attributes.size() * sizeof(v.attributes[0]) +
-        num_buffers * (sizeof(vk::Buffer) + 3 * sizeof(vk::DeviceSize)) + 128);
-    if (dynamic_input) {
+    bool record_layout = dynamic_input;
+    bool record_streams = num_buffers != 0;
+#ifdef __ANDROID__
+    if (cache_graphics_bindings) {
+        RefreshGraphicsBindingEpoch();
+        auto& previous = recorded_vertex_binds;
+        if (record_layout) {
+            if (vertex_layout_recorded && v.bindings == previous.bindings &&
+                v.attributes == previous.attributes) {
+                GraphicsForensics::Note(GraphicsForensics::Event::DrawVertexLayoutReused);
+                record_layout = false;
+            } else {
+                previous.bindings = v.bindings;
+                previous.attributes = v.attributes;
+                vertex_layout_recorded = true;
+            }
+        }
+        if (record_streams) {
+            if (vertex_streams_recorded && v.host_buffers == previous.host_buffers &&
+                v.host_offsets == previous.host_offsets &&
+                (dynamic_input || (v.host_sizes == previous.host_sizes &&
+                                   v.host_strides == previous.host_strides))) {
+                GraphicsForensics::Note(GraphicsForensics::Event::DrawVertexStreamsReused);
+                record_streams = false;
+            } else {
+                previous.host_buffers = v.host_buffers;
+                previous.host_offsets = v.host_offsets;
+                if (!dynamic_input) {
+                    previous.host_sizes = v.host_sizes;
+                    previous.host_strides = v.host_strides;
+                }
+                vertex_streams_recorded = true;
+            }
+        }
+    }
+#endif
+    if (!record_layout && !record_streams) {
+        return;
+    }
+    const size_t layout_bytes = record_layout
+        ? v.bindings.size() * sizeof(v.bindings[0]) + v.attributes.size() * sizeof(v.attributes[0])
+        : 0;
+    const size_t stream_bytes = record_streams
+        ? num_buffers * (sizeof(vk::Buffer) + (dynamic_input ? 1 : 3) * sizeof(vk::DeviceSize))
+        : 0;
+    scheduler.ReserveRecordData(layout_bytes + stream_bytes + 128);
+    if (record_layout) {
         scheduler.Record([bindings = scheduler.RecordData(std::span<const vk::VertexInputBindingDescription2EXT>{v.bindings.data(), v.bindings.size()}),
                           attributes = scheduler.RecordData(std::span<const vk::VertexInputAttributeDescription2EXT>{
                               v.attributes.data(), v.attributes.size()})](
@@ -3149,7 +3278,7 @@ void Rasterizer::EmitVertexBuffers() {
             cmdbuf.setVertexInputEXT(bindings, attributes);
         });
     }
-    if (num_buffers == 0) {
+    if (!record_streams) {
         return;
     }
     const auto buffers = scheduler.RecordData(std::span<const vk::Buffer>{v.host_buffers.data(), num_buffers});
@@ -3307,6 +3436,17 @@ void Rasterizer::BindIndexBuffer(u32 index_offset) {
 }
 
 void Rasterizer::EmitIndexBuffer() {
+#ifdef __ANDROID__
+    if (cache_graphics_bindings) {
+        RefreshGraphicsBindingEpoch();
+        if (index_buffer_recorded && recorded_index_bind == index_bind) {
+            GraphicsForensics::Note(GraphicsForensics::Event::DrawIndexBindReused);
+            return;
+        }
+        recorded_index_bind = index_bind;
+        index_buffer_recorded = true;
+    }
+#endif
     scheduler.Record([handle = index_bind.handle, offset = index_bind.offset,
                       type = index_bind.type](vk::CommandBuffer cmdbuf) {
         cmdbuf.bindIndexBuffer(handle, offset, type);

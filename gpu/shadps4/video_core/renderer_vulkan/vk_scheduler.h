@@ -624,6 +624,7 @@ struct DynamicState {
 };
 
 using SubmitFunc = Common::UniqueFunction<void, SubmitInfo&>;
+using PrepareSubmitFunc = Common::UniqueFunction<void, u64>;
 
 /// bbport: a block of deferred Vulkan commands. Commands are closures placed in
 /// fixed storage (no allocation per command) and run in order on the recording thread.
@@ -791,8 +792,9 @@ public:
         return is_out_of_band;
     }
 
-    /// Sets a function to be called on every scheduler submission.
-    void SetSubmitCallback(SubmitFunc&& on_submit) {
+    /// Prepare recorded work first, then perform any queue operations under the submit lock.
+    void SetSubmitCallbacks(PrepareSubmitFunc&& prepare, SubmitFunc&& on_submit) {
+        prepare_submit = std::move(prepare);
         this->on_submit = std::move(on_submit);
     }
 
@@ -811,6 +813,7 @@ public:
     /// records directly (Record() included, so callers may mix both) until the next
     /// KickRecording() or submission.
     [[gnu::noinline]] vk::CommandBuffer CommandBuffer() {
+        ++graphics_binding_epoch;
         if (recording_threaded && !direct_mode) {
             SyncRecording();
             direct_mode = true;
@@ -821,6 +824,10 @@ public:
         // over-approximating only keeps the Reflex boundary flush, never drops recorded work.
         has_recorded_work = true;
         return current_cmdbuf;
+    }
+
+    [[nodiscard]] u64 GraphicsBindingEpoch() const {
+        return graphics_binding_epoch;
     }
 
     /// BB_RECORDER_TRACE=1: prints the most frequent CommandBuffer() callers every 2000 calls.
@@ -1048,7 +1055,9 @@ private:
 #endif
     CommandPool command_pool;
     DynamicState dynamic_state;
+    PrepareSubmitFunc prepare_submit{};
     SubmitFunc on_submit{};
+    u64 graphics_binding_epoch = 0;
     vk::CommandBuffer current_cmdbuf;
     /// bbport: the recording identity state machine (see vk_reflex.h). It applies an accepted
     /// submission identity immediately and keeps it across every allocation of that submission.

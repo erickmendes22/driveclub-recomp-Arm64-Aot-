@@ -480,6 +480,7 @@ void Scheduler::EndRendering() {
         return;
     }
     is_rendering = false;
+    ++graphics_binding_epoch;
     Record([](vk::CommandBuffer cmdbuf) { cmdbuf.endRendering(); });
 #ifdef __ANDROID__
     if (render_timing_slot) {
@@ -490,6 +491,7 @@ void Scheduler::EndRendering() {
 }
 
 void Scheduler::NoteExternalRendering() {
+    ++graphics_binding_epoch;
 #ifdef __ANDROID__
     color_history.RecordExternal();
     depth_stencil_history.RecordExternal();
@@ -805,6 +807,7 @@ void Scheduler::AllocateWorkerCommandBuffers() {
 
     // Invalidate dynamic state so it gets applied to the new command buffer.
     dynamic_state.Invalidate();
+    ++graphics_binding_epoch;
 
 #if TRACY_GPU_ENABLED
     auto* profiler_ctx = instance.GetProfilerContext();
@@ -819,21 +822,11 @@ void Scheduler::AllocateWorkerCommandBuffers() {
 
 void Scheduler::SubmitExecution(SubmitInfo& info) {
 #ifdef __ANDROID__
-    std::unique_lock lk{submit_mutex, std::defer_lock};
-    if (!queue_timing) {
-        lk.lock();
-    } else if (!lk.try_lock()) {
-        const auto start = std::chrono::steady_clock::now();
-        lk.lock();
-        queue_timing->submit_lock_ns.fetch_add(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now() - start).count(),
-            std::memory_order_relaxed);
-    }
+    const u64 signal_value = work_semaphore.CurrentTick();
 #else
-    std::scoped_lock lk{submit_mutex};
-#endif
+    std::unique_lock lk{submit_mutex};
     const u64 signal_value = work_semaphore.NextTick();
+#endif
 
 #if TRACY_GPU_ENABLED
     auto* profiler_ctx = instance.GetProfilerContext();
@@ -843,9 +836,14 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     }
 #endif
 
+    if (prepare_submit) {
+        prepare_submit(signal_value);
+    }
+#ifndef __ANDROID__
     if (on_submit) {
         on_submit(info);
     }
+#endif
 
     EndRendering();
     if (auto* profiler = GpuProfiler::Get(); profiler && profiler->Records(this)) {
@@ -873,6 +871,27 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     }
 #endif
     Check(current_cmdbuf.end());
+
+#ifdef __ANDROID__
+    // Only queue operations share this lock with the presenter. Recorder joins,
+    // guest uploads and Vulkan command-buffer recording are local to this scheduler.
+    std::unique_lock lk{submit_mutex, std::defer_lock};
+    if (!queue_timing) {
+        lk.lock();
+    } else if (!lk.try_lock()) {
+        const auto start = std::chrono::steady_clock::now();
+        lk.lock();
+        queue_timing->submit_lock_ns.fetch_add(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - start).count(),
+            std::memory_order_relaxed);
+    }
+    const u64 reserved_tick = work_semaphore.NextTick();
+    ASSERT(reserved_tick == signal_value);
+    if (on_submit) {
+        on_submit(info);
+    }
+#endif
 
     const vk::Semaphore timeline = work_semaphore.Handle();
     info.AddSignal(timeline, signal_value);
@@ -927,6 +946,9 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     }
     ASSERT_MSG(submit_result != vk::Result::eErrorDeviceLost, "Device lost during submit");
 
+#ifdef __ANDROID__
+    lk.unlock();
+#endif
     work_semaphore.Refresh();
     AllocateWorkerCommandBuffers();
 
