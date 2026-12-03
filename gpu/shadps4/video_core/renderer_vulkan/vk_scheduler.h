@@ -25,6 +25,7 @@
 #include "common/unique_function.h"
 #include "video_core/amdgpu/regs_color.h"
 #include "video_core/amdgpu/regs_primitive.h"
+#include "video_core/renderer_vulkan/rendering_boundary.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
 
@@ -35,9 +36,13 @@ class VkCtxScope;
 namespace Vulkan {
 
 class Instance;
+#ifdef __ANDROID__
+class AndroidQueueTiming;
+#endif
 
 struct RenderAttachment {
     vk::ImageView image_view;
+    vk::Image image{};
     vk::ImageLayout image_layout;
     std::array<u32, 4> clear_value;
     union {
@@ -63,20 +68,62 @@ struct RenderState {
     bool operator==(const RenderState& other) const noexcept {
         return Common::BytesEqual<sizeof(RenderState)>(this, &other);
     }
+
+    bool MatchesAttachmentSlots(u32 color_count, u32 active_colors, bool depth_stencil) const {
+        if (num_color_attachments != color_count ||
+            bool(depth_stencil_attachment.image_view) != depth_stencil) {
+            return false;
+        }
+        for (u32 slot = 0; slot < color_count; ++slot) {
+            if (bool(color_attachments[slot].image_view) != bool(active_colors & (1u << slot))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool CanContinueAfterClear(const RenderState& next) const {
+        if (width != next.width || height != next.height || num_layers != next.num_layers ||
+            num_color_attachments != next.num_color_attachments) {
+            return false;
+        }
+        // LOAD in the next draw can use the contents of a still-open render
+        // pass. A new clear or layout/view change must open a new instance.
+        auto loaded = *this;
+        for (auto& color : loaded.color_attachments) {
+            if (color.is_clear) {
+                color.is_clear = 0;
+                color.clear_value = {};
+            }
+        }
+        auto& depth = loaded.depth_stencil_attachment;
+        if (depth.depth_clear) {
+            depth.depth_clear = false;
+            depth.clear_value[0] = 0;
+        }
+        if (depth.stencil_clear) {
+            depth.stencil_clear = false;
+            depth.clear_value[1] = 0;
+        }
+        return loaded == next;
+    }
 };
 static_assert(std::has_unique_object_representations_v<RenderState>);
 
 struct SubmitInfo {
     std::array<vk::Semaphore, 4> wait_semas;
     std::array<u64, 4> wait_ticks;
+    std::array<vk::PipelineStageFlags, 4> wait_stages;
     std::array<vk::Semaphore, 4> signal_semas;
     std::array<u64, 4> signal_ticks;
     vk::Fence fence;
     u32 num_wait_semas;
     u32 num_signal_semas;
 
-    void AddWait(vk::Semaphore semaphore, u64 tick = 1) {
+    void AddWait(vk::Semaphore semaphore, u64 tick = 1,
+                 vk::PipelineStageFlags stage = vk::PipelineStageFlagBits::eAllCommands) {
         wait_semas[num_wait_semas] = semaphore;
+        wait_stages[num_wait_semas] = stage;
         wait_ticks[num_wait_semas++] = tick;
     }
 
@@ -577,6 +624,7 @@ struct DynamicState {
 };
 
 using SubmitFunc = Common::UniqueFunction<void, SubmitInfo&>;
+using PrepareSubmitFunc = Common::UniqueFunction<void, u64>;
 
 /// bbport: a block of deferred Vulkan commands. Commands are closures placed in
 /// fixed storage (no allocation per command) and run in order on the recording thread.
@@ -710,10 +758,11 @@ public:
     void PopPendingOperations();
 
     /// Starts a new rendering scope with provided state.
-    void BeginRendering(const RenderState& new_state);
+    void BeginRendering(const RenderState& new_state, u64 fragment_hash = 0);
 
     /// Ends current rendering scope.
     void EndRendering();
+    void NoteExternalRendering();
 
     /// bbport: Reflex frame attribution associated with this scheduler / recording batch.
     void SetFrameId(u64 frame_id) {
@@ -743,8 +792,9 @@ public:
         return is_out_of_band;
     }
 
-    /// Sets a function to be called on every scheduler submission.
-    void SetSubmitCallback(SubmitFunc&& on_submit) {
+    /// Prepare recorded work first, then perform any queue operations under the submit lock.
+    void SetSubmitCallbacks(PrepareSubmitFunc&& prepare, SubmitFunc&& on_submit) {
+        prepare_submit = std::move(prepare);
         this->on_submit = std::move(on_submit);
     }
 
@@ -763,6 +813,7 @@ public:
     /// records directly (Record() included, so callers may mix both) until the next
     /// KickRecording() or submission.
     [[gnu::noinline]] vk::CommandBuffer CommandBuffer() {
+        ++graphics_binding_epoch;
         if (recording_threaded && !direct_mode) {
             SyncRecording();
             direct_mode = true;
@@ -773,6 +824,10 @@ public:
         // over-approximating only keeps the Reflex boundary flush, never drops recorded work.
         has_recorded_work = true;
         return current_cmdbuf;
+    }
+
+    [[nodiscard]] u64 GraphicsBindingEpoch() const {
+        return graphics_binding_epoch;
     }
 
     /// BB_RECORDER_TRACE=1: prints the most frequent CommandBuffer() callers every 2000 calls.
@@ -880,6 +935,14 @@ public:
         return is_rendering && render_state == state;
     }
 
+    [[nodiscard]] bool HasOpenRendering() const {
+        return is_rendering;
+    }
+
+    [[nodiscard]] const RenderState* OpenRenderState() const {
+        return is_rendering ? &render_state : nullptr;
+    }
+
     /// Whether BeginRendering(state) would start a new render pass.
     [[nodiscard]] bool WillBeginRendering(const RenderState& state) const {
         return !(is_rendering && render_state == state);
@@ -898,6 +961,9 @@ public:
         if (work_semaphore.IsFree(tick)) {
             return true;
         }
+        if (tick >= CurrentTick()) {
+            return false;
+        }
         work_semaphore.Refresh();
         return work_semaphore.IsFree(tick);
     }
@@ -906,6 +972,34 @@ public:
     [[nodiscard]] Semaphore* GetWorkSemaphore() noexcept {
         return &work_semaphore;
     }
+
+#ifdef __ANDROID__
+    enum class SampledWork : u32 {
+        DepthCopy, ReusedDepthCopy, VisibleDepthCopy, NoColorPass, ColorPass, MultiColorPass,
+        Fsr31Dispatch, Count
+    };
+    static constexpr u32 SampledWorkCount = u32(SampledWork::Count);
+    struct QueueTimingStats {
+        double gpu_span_ms{};
+        double waiting_ms{};
+        double submit_lock_ms{};
+        double submit_driver_ms{};
+        double query_cpu_ms{};
+        std::array<double, SampledWorkCount> work_ms{};
+        std::array<u64, SampledWorkCount> work_samples{};
+        u64 completed{};
+        u64 skipped{};
+        u32 pending{};
+        bool available{};
+    };
+    void EnableQueueTiming();
+    QueueTimingStats ReadQueueTiming();
+    void ReportSampledRenderPasses(u32 frames);
+    std::optional<u32> BeginDepthCopyTiming(bool reused_linear, bool visible_coverage);
+    void EndDepthCopyTiming(u32 slot);
+    std::optional<u32> BeginFsr31Timing();
+    void EndFsr31Timing(u32 slot);
+#endif
 
     /// Defers an operation until the gpu has reached the current cpu tick.
     /// Will be run when submitting or calling PopPendingOperations.
@@ -931,6 +1025,7 @@ private:
     void AllocateWorkerCommandBuffers();
 
     std::unique_ptr<RecordChunk> AcquireChunk();
+    std::unique_ptr<RecordChunk> AcquireChunkLocked();
 
     /// Moves the full current chunk aside; a new one takes its place, swapped in first so the
     /// current chunk is never null, not even for a fault handler that records on this thread
@@ -961,9 +1056,16 @@ private:
 private:
     const Instance& instance;
     Semaphore work_semaphore;
+#ifdef __ANDROID__
+    std::unique_ptr<AndroidQueueTiming> queue_timing;
+    std::optional<u32> render_timing_slot;
+    RenderingAttachmentHistory color_history, depth_stencil_history;
+#endif
     CommandPool command_pool;
     DynamicState dynamic_state;
+    PrepareSubmitFunc prepare_submit{};
     SubmitFunc on_submit{};
+    u64 graphics_binding_epoch = 0;
     vk::CommandBuffer current_cmdbuf;
     /// bbport: the recording identity state machine (see vk_reflex.h). It applies an accepted
     /// submission identity immediately and keeps it across every allocation of that submission.

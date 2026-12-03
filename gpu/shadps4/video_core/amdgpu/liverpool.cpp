@@ -67,6 +67,15 @@ std::array<u8, 48_KB> Liverpool::ConstantEngine::constants_heap;
 
 extern "C" int runtime_memory_read_backing(uintptr_t address, void* data, uint64_t size);
 
+static bool ExactPm4Waits() {
+#ifdef __ANDROID__
+    static const bool enabled = EmulatorSettingsImpl::Flag("BB_ANDROID_EXACT_PM4_WAITS", true);
+    return enabled;
+#else
+    return false;
+#endif
+}
+
 // A wait on a memory label reads the value from the backing store, not through the guest view: a view
 // page the GPU has written is read-protected, and each read of it was a synchronous GPU download. A
 // label the CPU or the fence handlers wrote is already in the backing; one written by a shader is
@@ -264,16 +273,22 @@ void Liverpool::Process(std::stop_token stoken) {
     gpu_tid = gettid();
 #endif
 
+#ifdef __ANDROID__
+    constexpr bool track_idle = true;
+#else
+    constexpr bool track_idle = BB_DIAGNOSTICS;
+#endif
     while (!stoken.stop_requested()) {
         {
-            const auto idle_start = BB_DIAGNOSTICS ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            const auto idle_start = track_idle ? std::chrono::steady_clock::now()
+                                               : std::chrono::steady_clock::time_point{};
             std::unique_lock lk{submit_mutex};
             Common::CondvarWait(submit_cv, lk, stoken,
                                 [this] { return num_commands || num_submits || submit_done; });
-            const auto idle_ns = !BB_DIAGNOSTICS ? 0 : std::chrono::duration_cast<std::chrono::nanoseconds>(
+            const auto idle_ns = !track_idle ? 0 : std::chrono::duration_cast<std::chrono::nanoseconds>(
                                      std::chrono::steady_clock::now() - idle_start)
                                      .count();
-            if constexpr (BB_DIAGNOSTICS) BbStats::gpu_idle_ns.fetch_add(idle_ns, std::memory_order_relaxed);
+            if constexpr (track_idle) BbStats::gpu_idle_ns.fetch_add(idle_ns, std::memory_order_relaxed);
             if constexpr (BB_DIAGNOSTICS) BbTrace::gpu_idle_ns.fetch_add(idle_ns, std::memory_order_relaxed);
         }
         if (stoken.stop_requested()) {
@@ -367,6 +382,7 @@ bool PipelinedOpcode(PM4ItOpcode opcode) {
     case PM4ItOpcode::IndirectBuffer:
     case PM4ItOpcode::AcquireMem:
     case PM4ItOpcode::PfpSyncMe:
+    case PM4ItOpcode::Rewind:         // polls a guest flag and yields without accessing renderer state
     case PM4ItOpcode::IncrementDeCounter:
     case PM4ItOpcode::WaitOnCeCounter:
     case PM4ItOpcode::EventWrite:     // occlusion results only, no rasterizer state
@@ -516,10 +532,19 @@ void RunWriteData(Vulkan::Rasterizer& rasterizer, const u8* data) {
     // precede writes the guest sees.
     rasterizer.WaitHostCopies();
     rasterizer.WaitDeferredSignals();
-    BbWriteLog::Note(write_data->Address<u64>(), write_data->data,
-                     (header->type3.count.Value() - 2) * sizeof(u32), BbWriteLog::WriteData);
-    std::memcpy(write_data->Address<u64*>(), write_data->data,
-                (header->type3.count.Value() - 2) * sizeof(u32));
+    const u32 size = (header->type3.count.Value() - 2) * sizeof(u32);
+    BbWriteLog::Note(write_data->Address<u64>(), write_data->data, size, BbWriteLog::WriteData);
+#ifdef __ANDROID__
+    // A label can share a protected page with GPU results without touching
+    // those bytes. The cache can update the backing and queue the exact dwords
+    // for subsequent GPU reads, keeping the rest of the page protected.
+    if (size != 0 && rasterizer.StoreUntracked(write_data->Address<VAddr>(),
+                                               write_data->data, size)) {
+        BbAndroidPerf::pm4_write_faults_avoided.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+#endif
+    std::memcpy(write_data->Address<u64*>(), write_data->data, size);
 }
 
 void RunEventWriteEos(Vulkan::Rasterizer& rasterizer, const u8* data) {
@@ -546,47 +571,88 @@ void RunEventWriteEos(Vulkan::Rasterizer& rasterizer, const u8* data) {
 }
 } // namespace
 
-void Liverpool::NotePendingFences(const auto& event) {
-    const u64 position = rasterizer->DrawPipeHead();
+void Liverpool::NotePendingLabel(VAddr address, u64 data, u32 bytes, bool value_known) {
+    if (!bytes) {
+        return;
+    }
     while (!pending_fences.empty() && rasterizer->DrawPipeReached(pending_fences.front().position)) {
         pending_fences.pop_front();
     }
+    pending_fences.push_back({address, data, bytes, rasterizer->DrawPipeHead(), value_known});
+}
+
+void Liverpool::NotePendingFences(const auto& event) {
     constexpr bool is_eop = requires { event.SignalFence([](void*, u64, u32) {}, [] {}); };
     const auto note = [&](void* address, u64 data, u32 num_bytes) {
         BbWriteLog::NoteIntent(reinterpret_cast<u64>(address), &data, num_bytes,
                                is_eop ? BbWriteLog::FenceIntent : BbWriteLog::EosIntent);
-        pending_fences.push_back({reinterpret_cast<VAddr>(address), data, num_bytes, position});
+        bool value_known = true;
+        if constexpr (is_eop) {
+            value_known = event.data_sel.Value() == DataSelect::Data32Low ||
+                          event.data_sel.Value() == DataSelect::Data64;
+        }
+        NotePendingLabel(reinterpret_cast<VAddr>(address), data, num_bytes, value_known);
         rasterizer->NotePendingGpuWrite(reinterpret_cast<VAddr>(address), num_bytes);
     };
     if constexpr (requires { event.SignalFence(note, [] {}); }) {
         event.SignalFence(note, [] {});
     } else {
         event.SignalFence(note);
+        if (event.command.Value() == PM4CmdEventWriteEos::Command::GdsStore) {
+            NotePendingLabel(event.template Address<VAddr>(), 0, event.size.Value() * sizeof(u32),
+                             false);
+        }
     }
 }
 
 void Liverpool::NotePendingWrite(const PM4CmdWriteData& write_data, u32 num_bytes) {
-    if (num_bytes > sizeof(u64)) {
-        return; // labels are small; larger writes are not waited on
-    }
     u64 data = 0;
-    std::memcpy(&data, write_data.data, num_bytes);
-    pending_fences.push_back(
-        {write_data.Address<VAddr>(), data, num_bytes, rasterizer->DrawPipeHead()});
+    const bool value_known = num_bytes <= sizeof(data);
+    if (value_known) {
+        std::memcpy(&data, write_data.data, num_bytes);
+    }
+    NotePendingLabel(write_data.Address<VAddr>(), data, num_bytes, value_known);
 }
 
-bool Liverpool::PendingFenceValue(VAddr address, u32& value) {
+const Liverpool::PendingFence* Liverpool::FindPendingLabel(VAddr address) const {
     for (auto it = pending_fences.rbegin(); it != pending_fences.rend(); ++it) {
         if (rasterizer->DrawPipeReached(it->position)) {
             break; // written already: memory holds it (or a later write)
         }
-        if (address >= it->address && address + sizeof(u32) <= it->address + it->num_bytes) {
-            u64 data = it->data;
-            value = static_cast<u32>(data >> ((address - it->address) * 8));
-            return true;
+        if (address < it->address + it->num_bytes && it->address < address + sizeof(u32)) {
+            return &*it;
         }
     }
-    return false;
+    return nullptr;
+}
+
+bool Liverpool::PendingFenceValue(VAddr address, u32& value) {
+    const auto* label = FindPendingLabel(address);
+    // A later partial or unknown write supersedes the earlier value.
+    if (!label || !label->value_known || address < label->address ||
+        address + sizeof(u32) > label->address + label->num_bytes ||
+        rasterizer->LatestDrawWrite(address, sizeof(value)) > label->position) {
+        return false;
+    }
+    value = static_cast<u32>(label->data >> ((address - label->address) * 8));
+    return true;
+}
+
+bool Liverpool::PendingFenceSatisfies(const PM4CmdWaitRegMem& wait) {
+    u32 value;
+    return wait.mem_space.Value() == PM4CmdWaitRegMem::MemSpace::Memory &&
+           !BbToggle::Disabled(BbToggle::PendingFenceWaits) &&
+           PendingFenceValue(wait.Address<VAddr>(), value) && wait.TestValue(value);
+}
+
+bool Liverpool::WaitForLabelProducer(const PM4CmdWaitRegMem& wait) {
+    if (!rasterizer || wait.mem_space.Value() != PM4CmdWaitRegMem::MemSpace::Memory) {
+        return false;
+    }
+    const auto address = wait.Address<VAddr>();
+    const auto* label = FindPendingLabel(address);
+    const u64 writer = rasterizer->LatestDrawWrite(address, sizeof(u32));
+    return rasterizer->WaitForLabelProducer(label ? std::max(label->position, writer) : writer);
 }
 
 Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
@@ -634,8 +700,8 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
                     // Without the drain: a WriteData/DMA still queued for the recording thread must not land
                     // over this dump later (write order), and the range is recorded so that any resource read
                     // live that overlaps it turns the drain back on (BbStats::CheckCeConflict).
-                    rasterizer->WaitQueuedMemoryWrites();
                     const u64 dst = dump_const->Address<u64>();
+                    rasterizer->OrderConstantDump(dst, dump_const->Size());
                     BbStats::NoteCeDump(dst, dump_const->Size());
                 }
             }
@@ -1388,8 +1454,11 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 const bool to_memory = dma_data->dst_sel == DmaDataDst::Memory ||
                                        dma_data->dst_sel == DmaDataDst::MemoryUsingL2;
                 if (rasterizer->RunInOrder(&RunDmaData, dma_data, sizeof(PM4DmaData),
-                                           BbToggle::PipelinedMemoryWrites, to_memory) &&
+                                           BbToggle::PipelinedMemoryWrites, to_memory,
+                                           Vulkan::Rasterizer::GuestWriteRange{
+                                               dma_data->DstAddress<VAddr>(), dma_data->NumBytes()}) &&
                     to_memory) {
+                    NotePendingLabel(dma_data->DstAddress<VAddr>(), 0, dma_data->NumBytes(), false);
                     rasterizer->NotePendingGpuWrite(dma_data->DstAddress<VAddr>(),
                                                     dma_data->NumBytes());
                 }
@@ -1405,7 +1474,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                            (count - 2) * sizeof(u32),
                                            BbWriteLog::WriteDataIntent);
                     if (rasterizer->RunInOrder(&RunWriteData, header, (count + 1) * sizeof(u32),
-                                               BbToggle::PipelinedMemoryWrites)) {
+                                               BbToggle::PipelinedMemoryWrites, true,
+                                               Vulkan::Rasterizer::GuestWriteRange{
+                                                   write_data->Address<VAddr>(), (count - 2) * sizeof(u32)})) {
                         NotePendingWrite(*write_data, (count - 2) * sizeof(u32));
                         rasterizer->NotePendingGpuWrite(write_data->Address<VAddr>(),
                                                         (count - 2) * sizeof(u32));
@@ -1459,8 +1530,15 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 // there are no other submits to yield to we can sleep the thread
                 // instead and allow other tasks to run.
                 const u64* wait_addr = wait_reg_mem->Address<u64*>();
-                if (vo_port->IsVoLabel(wait_addr) &&
+                if (wait_reg_mem->mem_space.Value() == PM4CmdWaitRegMem::MemSpace::Memory &&
+                    vo_port->IsVoLabel(wait_addr) &&
                     num_submits == mapped_queues[GfxQueueId].submits.size()) {
+                    if (ExactPm4Waits()) {
+                        WaitForLabelProducer(*wait_reg_mem);
+                        if (wait_reg_mem->Test(regs.reg_array)) {
+                            break;
+                        }
+                    }
                     if (rasterizer) {
                         rasterizer->DrainDrawPipe(static_cast<u32>(opcode));
                     }
@@ -1469,22 +1547,32 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 }
                 // bbport: a fence handed to the draw recording thread counts as written: that
                 // thread runs everything in stream order.
-                if (u32 value; wait_reg_mem->mem_space.Value() ==
-                                   PM4CmdWaitRegMem::MemSpace::Memory &&
-                               !BbToggle::Disabled(BbToggle::PendingFenceWaits) &&
-                               PendingFenceValue(wait_reg_mem->Address<VAddr>(), value) &&
-                               wait_reg_mem->TestValue(value)) {
+                if (PendingFenceSatisfies(*wait_reg_mem)) {
                     break;
                 }
                 // Else the value may come from a fence that thread has yet to write: let it
                 // catch up before yielding to other queues.
                 u32 polls = 0;
                 WaitRegMemTimer timer{0};
-                while (!TestWaitRegMem(wait_reg_mem, regs.reg_array, polls, rasterizer)) {
+                for (;;) {
+                    if (ExactPm4Waits() && WaitForLabelProducer(*wait_reg_mem)) {
+                        continue;
+                    }
+                    if (TestWaitRegMem(wait_reg_mem, regs.reg_array, polls, rasterizer)) {
+                        break;
+                    }
                     timer.Begin();
                     if (rasterizer && !rasterizer->DrawPipeIdle()) {
-                        rasterizer->DrainDrawPipe(static_cast<u32>(opcode));
-                        continue;
+                        // Let other PM4 queues run while an untracked producer
+                        // is outstanding. Keep a periodic fallback for GPU
+                        // labels whose address was not visible to the decoder.
+                        const bool fallback = wait_reg_mem->mem_space.Value() ==
+                                                  PM4CmdWaitRegMem::MemSpace::Memory &&
+                                              (polls & 63) == 0;
+                        if (!ExactPm4Waits() || fallback) {
+                            rasterizer->DrainDrawPipe(static_cast<u32>(opcode));
+                            continue;
+                        }
                     }
                     YIELD_GFX();
                 }
@@ -1650,9 +1738,13 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                         acb.size_bytes() < sizeof(PM4CmdWaitRegMem)) {
                         return false;
                     }
+                    if (ExactPm4Waits()) {
+                        return true; // the opcode itself tests and waits for its producer
+                    }
                     u32 polls = 0;
-                    return TestWaitRegMem(reinterpret_cast<const PM4CmdWaitRegMem*>(peek), regs.reg_array, polls,
-                                          rasterizer);
+                    const auto& wait = *reinterpret_cast<const PM4CmdWaitRegMem*>(peek);
+                    return PendingFenceSatisfies(wait) ||
+                           TestWaitRegMem(&wait, regs.reg_array, polls, rasterizer);
                 }
                 default:
                     return false;
@@ -1749,8 +1841,11 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                     }
                 }
                 if (rasterizer->RunInOrder(&RunDmaData, dma_data, sizeof(PM4DmaData),
-                                           BbToggle::PipelinedMemoryWrites, to_memory) &&
+                                           BbToggle::PipelinedMemoryWrites, to_memory,
+                                           Vulkan::Rasterizer::GuestWriteRange{
+                                               dma_data->DstAddress<VAddr>(), dma_data->NumBytes()}) &&
                     to_memory) {
+                    NotePendingLabel(dma_data->DstAddress<VAddr>(), 0, dma_data->NumBytes(), false);
                     rasterizer->NotePendingGpuWrite(dma_data->DstAddress<VAddr>(), dma_data->NumBytes());
                 }
                 break;
@@ -1888,7 +1983,9 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                 const u32 data_size = (header->type3.count.Value() - 2) * 4;
                 if (rasterizer->RunInOrder(&RunWriteData, header,
                                            (header->type3.NumWords() + 1) * sizeof(u32),
-                                           BbToggle::PipelinedMemoryWrites)) {
+                                           BbToggle::PipelinedMemoryWrites, true,
+                                           Vulkan::Rasterizer::GuestWriteRange{
+                                               write_data->Address<VAddr>(), data_size})) {
                     NotePendingWrite(*write_data, data_size);
                     rasterizer->NotePendingGpuWrite(write_data->Address<VAddr>(), data_size);
                 }
@@ -1925,10 +2022,30 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         case PM4ItOpcode::WaitRegMem: {
             const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
             ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);
+            if (PendingFenceSatisfies(*wait_reg_mem)) {
+#ifdef __ANDROID__
+                BbAndroidPerf::compute_fence_waits_avoided.fetch_add(1, std::memory_order_relaxed);
+#endif
+                break;
+            }
             u32 polls = 0;
             WaitRegMemTimer timer{1};
-            while (!TestWaitRegMem(wait_reg_mem, regs.reg_array, polls, rasterizer)) {
+            for (;;) {
+                if (ExactPm4Waits() && WaitForLabelProducer(*wait_reg_mem)) {
+                    continue;
+                }
+                if (TestWaitRegMem(wait_reg_mem, regs.reg_array, polls, rasterizer)) {
+                    break;
+                }
                 timer.Begin();
+                if (ExactPm4Waits()) {
+                    if (rasterizer &&
+                        wait_reg_mem->mem_space.Value() == PM4CmdWaitRegMem::MemSpace::Memory &&
+                        (polls & 63) == 0 && !rasterizer->DrawPipeIdle()) {
+                        rasterizer->DrainDrawPipe(static_cast<u32>(PM4ItOpcode::WaitRegMem));
+                        continue;
+                    }
+                }
                 YIELD_ASC(vqid);
             }
             break;
@@ -1936,17 +2053,21 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         case PM4ItOpcode::ReleaseMem: {
             if (rasterizer && ComputeInOrder()) {
                 ComputeReleaseMem task{*reinterpret_cast<const PM4CmdReleaseMem*>(header), queue.pipe_id};
+                const auto& release = task.packet;
+                const u32 bytes = release.data_sel.Value() == DataSelect::GdsMemStore
+                                      ? release.num_dw * sizeof(u32)
+                                      : release.data_sel.Value() == DataSelect::Data32Low
+                                            ? sizeof(u32)
+                                            : sizeof(u64);
                 if (rasterizer->RunInOrder(&RunComputeReleaseMem, &task, sizeof(task),
-                                           BbToggle::PipelinedMemoryWrites)) {
+                                           BbToggle::PipelinedMemoryWrites, true,
+                                           Vulkan::Rasterizer::GuestWriteRange{
+                                               release.Address<VAddr>(), bytes})) {
                     // Waits on the label before the recording thread writes it see the value to come.
-                    const auto& release = task.packet;
-                    if (release.data_sel.Value() == DataSelect::Data32Low ||
-                        release.data_sel.Value() == DataSelect::Data64) {
-                        const bool wide = release.data_sel.Value() == DataSelect::Data64;
-                        pending_fences.push_back({release.Address<VAddr>(),
-                                                  wide ? release.DataQWord() : u64{release.DataDWord()},
-                                                  wide ? 8u : 4u, rasterizer->DrawPipeHead()});
-                    }
+                    const bool wide = release.data_sel.Value() == DataSelect::Data64;
+                    const bool value_known = release.data_sel.Value() == DataSelect::Data32Low || wide;
+                    const u64 data = wide ? release.DataQWord() : release.DataDWord();
+                    NotePendingLabel(release.Address<VAddr>(), data, bytes, value_known);
                 }
                 break;
             }

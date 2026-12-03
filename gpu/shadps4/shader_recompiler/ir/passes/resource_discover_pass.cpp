@@ -4,6 +4,8 @@
 #include "common/assert.h"
 #include "shader_recompiler/ir/passes/ir_passes.h"
 #include "shader_recompiler/ir/passes/resource_pass.h"
+#include "video_core/renderer_vulkan/vk_graphics_forensics.h"
+#include <cstdio>
 #include "shader_recompiler/ir/program.h"
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/resource.h"
@@ -37,6 +39,27 @@ StridePatchResult CheckStridePatchPattern(IR::Value value) {
         return {value, 0, false};
     }
     return {inst->Arg(0), inst->Arg(1).U32(), true};
+}
+
+// shadPS4 #5352 (The Order): recover descriptors with a cleared stride
+// and record count shifted by a constant before a buffer load/store.
+struct ClearStrideAndPatchRecordsResult {
+    IR::Value vsharp_dw1;
+    IR::Value vsharp_dw2;
+    u32 records_shift;
+    bool found;
+};
+ClearStrideAndPatchRecordsResult CheckClearStrideAndPatchRecordsPattern(IR::Value dword1,
+                                                                        IR::Value dword2) {
+    auto* dw1 = dword1.TryInst();
+    auto* dw2 = dword2.TryInst();
+    if (!dw1 || !dw2 || dw1->GetOpcode() != IR::Opcode::BitwiseAnd32 ||
+        !dw1->Arg(1).IsImmediate() || dw1->Arg(1).U32() != 0xffffu ||
+        dw2->GetOpcode() != IR::Opcode::ShiftLeftLogical32 ||
+        !dw2->Arg(1).IsImmediate()) {
+        return {dword1, dword2, 0, false};
+    }
+    return {dw1->Arg(0), dw2->Arg(0), dw2->Arg(1).U32(), true};
 }
 
 struct InlineCbufResult {
@@ -307,6 +330,22 @@ void DiscoverBufferSharp(IR::Block& block, IR::Inst& inst, ResourceDiscoveryList
         vsharp.post_op = SharpFetchPostOp::BitwiseOrDw1WithImm;
         vsharp.post_op_data.dw1_mask = mask;
         vsharp.dwords[1] = dword1;
+    } else if (vsharp.num_dwords >= 3) {
+        const auto [dw1, dw2, shift, found] =
+            CheckClearStrideAndPatchRecordsPattern(handle->Arg(1), handle->Arg(2));
+        if (found) {
+            vsharp.post_op = SharpFetchPostOp::ClearStrideAndBitshiftDw2WithImm;
+            vsharp.post_op_data.dw2_shift = shift;
+            const u64 recovered = Vulkan::GraphicsForensics::Note(
+                Vulkan::GraphicsForensics::Event::ShaderSharpRecovered);
+            if (Vulkan::GraphicsForensics::Enabled() && recovered <= 16) {
+                std::printf("GPU_FORENSICS shader buffer V# cleared-stride shifted-records "
+                            "pattern shift=%u occurrence=%llu (shadPS4 #5352 / The Order)\n",
+                            shift, static_cast<unsigned long long>(recovered));
+            }
+            vsharp.dwords[1] = dw1;
+            vsharp.dwords[2] = dw2;
+        }
     }
 
     MarkReadConstBufferSharpSources(vsharp);

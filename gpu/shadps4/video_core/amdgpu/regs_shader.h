@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "common/ordered_guest_reads.h"
+
 #include "common/assert.h"
 #include "common/types.h"
 #include "shader_recompiler/params.h"
@@ -223,14 +225,23 @@ struct ComputeProgram {
 
 static constexpr const BinaryInfo& SearchBinaryInfo(const u32* code) {
     constexpr u32 token_mov_vcchi = 0xBEEB03FF;
+    if (!std::is_constant_evaluated()) {
+        Common::OrderedGuestReads::Before(code, 2 * sizeof(u32));
+    }
     if (code[0] == token_mov_vcchi) {
         const auto* info = std::bit_cast<const BinaryInfo*>(code + (code[1] + 1) * 2);
+        if (!std::is_constant_evaluated()) {
+            Common::OrderedGuestReads::Before(info, sizeof(BinaryInfo));
+        }
         if (info->Valid()) {
             return *info;
         }
     }
     constexpr u32 signature_size = sizeof(BinaryInfo::signature_ref) / sizeof(u8);
     constexpr u32 search_limit = 0x4000;
+    if (!std::is_constant_evaluated()) {
+        Common::OrderedGuestReads::Before(code, search_limit * sizeof(u32) + sizeof(BinaryInfo));
+    }
     const u32* end = code + search_limit;
     for (const u32* it = code; it < end; ++it) {
         if (const BinaryInfo* info = std::bit_cast<const BinaryInfo*>(it); info->Valid()) {
@@ -243,6 +254,9 @@ static constexpr const BinaryInfo& SearchBinaryInfo(const u32* code) {
 static constexpr Shader::ShaderParams GetParams(const auto& sh) {
     const auto* code = sh.template Address<u32*>();
     const auto& bininfo = SearchBinaryInfo(code);
+    if (!std::is_constant_evaluated()) {
+        Common::OrderedGuestReads::Before(code, bininfo.length);
+    }
     return {
         .user_data = sh.user_data,
         .code = std::span{code, bininfo.length / sizeof(u32)},

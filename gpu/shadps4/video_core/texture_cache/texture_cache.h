@@ -92,12 +92,12 @@ public:
                  PageManager& tracker);
     ~TextureCache();
 
-    /// bbport: changes whenever an image is registered or unregistered.
+    /// bbport: changes when registration, a depth/color form, or stencil ownership changes.
     [[nodiscard]] u64 RegistryGeneration() const noexcept {
         return registry_generation.load(std::memory_order_acquire);
     }
-    /// bbport: changes only when an image is registered or unregistered, not on a depth/color form switch (which
-    /// changes the image's backing: memos that check each entry's backing can use this one). Equal to
+    /// bbport: invalidates cached image sets on registration and stencil ownership changes,
+    /// including depth/color form switches that move a stencil owner to its twin. Equal to
     /// RegistryGeneration with BB_MEMO_MEMBERSHIP=0.
     [[nodiscard]] u64 MembershipGeneration() const noexcept {
         static const bool on = [] {
@@ -132,8 +132,15 @@ public:
     /// Retrieves the image handle of the image with the provided attributes.
     [[nodiscard]] ImageId FindImage(ImageDesc& desc, bool exact_fmt = false);
 
-    /// Retrieves image whose address matches provided
-    [[nodiscard]] ImageId FindImageFromRange(VAddr address, size_t size, bool ensure_valid = true);
+    /// Retrieves image whose address matches provided. `has_registered_image`
+    /// distinguishes absence from a temporarily dirty or ambiguous image: only
+    /// absence can be cached using RegistryGeneration alone.
+    [[nodiscard]] ImageId FindImageFromRange(VAddr address, size_t size, bool ensure_valid = true,
+                                             bool* has_registered_image = nullptr,
+                                             const char* purpose = "image range lookup");
+
+    /// Materializes a separate stencil plane in a raw/texel buffer from its host depth image.
+    bool ReadStencilMemory(VAddr address, u32 size, const Buffer* buffer, u64 offset);
 
     /// bbport: a FindView result remembered by the caller for the same image and view info.
     struct ViewMemo {
@@ -154,12 +161,15 @@ public:
     /// Retrieves the depth target with specified properties
     [[nodiscard]] ImageView& FindDepthTarget(ImageId image_id, const ImageDesc& desc);
 
+    /// Links and tracks the separate guest stencil allocation, also for copy destinations.
+    void AssociateStencil(ImageId depth_id, const ImageInfo& depth_info);
+
     /// bbport: whether UpdateImage has nothing to do for this image (its fast path).
     [[nodiscard]] bool IsUpToDate(ImageId image_id) const {
         const Image& image = slot_images[image_id];
         const u32 flags = std::atomic_ref<u32>(const_cast<u32&>(reinterpret_cast<const u32&>(image.flags)))
                               .load(std::memory_order_acquire);
-        constexpr u32 Dirty = static_cast<u32>(ImageFlagBits::Dirty);
+        constexpr u32 Dirty = static_cast<u32>(ImageFlagBits::Dirty | ImageFlagBits::StencilDirty);
         constexpr u32 Registered = static_cast<u32>(ImageFlagBits::Registered);
         return (flags & (Dirty | Registered)) == Registered &&
                image.track_addr == image.guest_begin && image.track_addr_end == image.guest_end &&
@@ -176,7 +186,7 @@ public:
             const Image& image = slot_images[image_id];
             const u32 flags = std::atomic_ref<u32>(const_cast<u32&>(reinterpret_cast<const u32&>(image.flags)))
                                   .load(std::memory_order_acquire);
-            constexpr u32 Dirty = static_cast<u32>(ImageFlagBits::Dirty);
+            constexpr u32 Dirty = static_cast<u32>(ImageFlagBits::Dirty | ImageFlagBits::StencilDirty);
             constexpr u32 Registered = static_cast<u32>(ImageFlagBits::Registered);
             if ((flags & (Dirty | Registered)) == Registered &&
                 image.track_addr == image.guest_begin && image.track_addr_end == image.guest_end &&
@@ -186,9 +196,17 @@ public:
         }
         std::scoped_lock lock{mutex};
         Image& image = slot_images[image_id];
+        if (image.registered_parent_id && False(image.flags & ImageFlagBits::Registered)) {
+            // This kept form is reached only for its stencil aspect. Depth is
+            // currently owned by the registered color form, not by guest RAM.
+            TouchImage(image);
+            RefreshStencil(image);
+            return;
+        }
         TrackImage(image_id);
         TouchImage(image);
         RefreshImage(image);
+        RefreshStencil(image);
     }
 
     /// Resolves overlap between existing cache image and pending merged image
@@ -206,6 +224,13 @@ public:
 
     /// Reuploads image contents.
     void RefreshImage(Image& image);
+
+    /// Guest stencil writes have their own dirty state; depth-only writes must not replace it.
+    void RefreshStencil(Image& image);
+    void MarkStencilDirty(Image& stencil_image);
+    bool MaterializeStencil(Image& image);
+    void CopyStencilToBuffer(Image& image, const ImageInfo& plane, const Buffer* buffer, u64 offset);
+    void PreserveStencilForRetirement(ImageId image_id);
 
     /// Retrieves the sampler that matches the provided S# descriptor.
     /// extra_lod_bias: bbport, added to the S#'s bias (reduced scene rendering).
@@ -238,8 +263,15 @@ public:
         }
         if (slot_images.is_allocated(image.depth_id)) {
             auto& depth_image = slot_images[image.depth_id];
-            if (depth_image.image_uid == image.depth_uid &&
-                depth_image.flags & ImageFlagBits::Registered) {
+            bool live = True(depth_image.flags & ImageFlagBits::Registered);
+            if (!live && depth_image.registered_parent_id &&
+                slot_images.is_allocated(depth_image.registered_parent_id)) {
+                const auto it = depth_twins.find(depth_image.registered_parent_id.index);
+                live = it != depth_twins.end() && it->second == image.depth_id &&
+                       True(slot_images[depth_image.registered_parent_id].flags & ImageFlagBits::Registered);
+            }
+            if (depth_image.image_uid == image.depth_uid && live &&
+                depth_image.info.props.has_stencil) {
                 return image.depth_id;
             }
         }
@@ -357,9 +389,12 @@ private:
     /// Touch the image in the LRU cache.
     void TouchImage(const Image& image);
 
-    [[gnu::always_inline]] void FreeImage(ImageId image_id) {
+    [[gnu::always_inline]] void FreeImage(ImageId image_id, bool preserve_stencil = true) {
+        if (preserve_stencil) {
+            PreserveStencilForRetirement(image_id);
+        }
         if (!depth_twins.empty()) [[unlikely]] {
-            FreeDepthTwin(image_id);
+            FreeDepthTwin(image_id, preserve_stencil);
         }
         UntrackImage(image_id);
         UnregisterImage(image_id);
@@ -406,6 +441,14 @@ private:
         Extent3D extent{};
         vk::Format format{};
         AmdGpu::ImageType type{};
+        u32 pitch = 0;
+        u32 num_bits = 0;
+        u32 num_samples = 0;
+        u32 micro_tiled_mips = 0;
+        u8 bank_swizzle = 0;
+        AmdGpu::TileMode tile_mode = AmdGpu::TileMode::DisplayLinearAligned;
+        AmdGpu::ArrayMode array_mode = AmdGpu::ArrayMode::ArrayLinearAligned;
+        bool alt_tile = false;
         bool exact_fmt = false;
         BindingType binding{};
         u32 levels = 0;
@@ -431,7 +474,7 @@ private:
     /// Turns registered image `image_id` into `new_info` (same memory, other form) in place: its
     /// registration and page tracking stay; the Vulkan image comes from its twin.
     void SwapDepthForm(ImageId image_id, const ImageInfo& new_info);
-    void FreeDepthTwin(ImageId image_id);
+    void FreeDepthTwin(ImageId image_id, bool preserve_stencil = true);
 };
 
 } // namespace VideoCore

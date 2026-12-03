@@ -34,6 +34,7 @@ struct VideoOutPort;
 namespace AmdGpu {
 
 union PM4Header;
+struct PM4CmdWaitRegMem;
 
 struct Liverpool {
     static constexpr u32 GfxQueueId = 0u;
@@ -77,10 +78,15 @@ struct Liverpool {
         u64 data;
         u32 num_bytes;
         u64 position;
+        bool value_known;
     };
     std::deque<PendingFence> pending_fences;
     void NotePendingFences(const auto& event);
+    void NotePendingLabel(VAddr address, u64 data, u32 bytes, bool value_known);
+    const PendingFence* FindPendingLabel(VAddr address) const;
     bool PendingFenceValue(VAddr address, u32& value);
+    bool PendingFenceSatisfies(const PM4CmdWaitRegMem& wait);
+    bool WaitForLabelProducer(const PM4CmdWaitRegMem& wait);
     void NotePendingWrite(const struct PM4CmdWriteData& write_data, u32 num_bytes);
     /// bbport: running checksum of graphics-register packets (see ApplyGraphicsRegisterPacket).
     u64 gfx_reg_checksum{};

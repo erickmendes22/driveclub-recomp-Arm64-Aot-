@@ -11,6 +11,7 @@
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/recompiler.h"
 #include "shader_recompiler/specialization.h"
+#include "shader_recompiler/specialization_memo.h"
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
@@ -55,6 +56,7 @@ struct Program {
     /// bbport (BB_SPEC_MEMO): the specialization inputs of the lookup that chose `last_used`.
     Shader::StageSpecializationKey memo_key;
     bool memo_valid = false;
+    Shader::SpecializationMemoValidation memo_validation;
     /// bbport: `info` as translated, for draw-preparation workers (they must not read `info`,
     /// whose user data the GPU thread rewrites every draw). Guarded by programs_mutex.
     std::unique_ptr<Shader::Info> info_template;
@@ -78,6 +80,7 @@ struct DrawIndirectParams {
 
 namespace AmdGpu {
 union Regs;
+struct ComputeProgram;
 }
 
 namespace Vulkan {
@@ -86,14 +89,26 @@ namespace Vulkan {
 /// (PipelineCache::sel); draw-preparation workers use their own with their register copies.
 struct PipelineSelection {
     const AmdGpu::Regs* regs{};
+    const AmdGpu::ComputeProgram* compute_program{};
     std::array<Shader::RuntimeInfo, MaxShaderStages> runtime_infos{};
     std::array<const Shader::Info*, MaxShaderStages> infos{};
     std::array<vk::ShaderModule, MaxShaderStages> modules{};
-    std::optional<Shader::Gcn::FetchShaderData> fetch_shader{};
+    PipelineImageBindingCounts image_binding_counts{};
+    // The render thread keeps a program and permutation index. Adding a
+    // permutation can move the module list, so don't retain a pointer into it.
+    const Program* fetch_program{};
+    size_t fetch_permutation{};
+    // Workers and disk preload own their snapshots.
+    std::optional<Shader::Gcn::FetchShaderData> owned_fetch_shader{};
     GraphicsPipelineKey graphics_key{};
     bool motion = false;
     DrawIndirectParams draw_indirect_params{};
     struct PrepWorker* worker{}; ///< set: read-only selection for a draw-preparation worker
+
+    const std::optional<Shader::Gcn::FetchShaderData>& FetchShader() const {
+        return fetch_program ? fetch_program->modules[fetch_permutation].spec.fetch_shader_data
+                             : owned_fetch_shader;
+    }
 };
 
 /// bbport: a draw-preparation worker's own program state (see vk_draw_prep.h).
@@ -142,10 +157,9 @@ public:
         return used_prepared;
     }
 
-    const ComputePipeline* GetComputePipeline();
+    const ComputePipeline* GetComputePipeline(const AmdGpu::ComputeProgram& program);
 
-    using Result = std::tuple<const Shader::Info*, vk::ShaderModule,
-                              std::optional<Shader::Gcn::FetchShaderData>, u64>;
+    using Result = std::tuple<const Shader::Info*, vk::ShaderModule, u64>;
     Result GetProgram(PipelineSelection& sel, Shader::HwStage stage, Shader::SwStage l_stage,
                       const Shader::ShaderParams& params, Shader::Backend::Bindings& binding);
 

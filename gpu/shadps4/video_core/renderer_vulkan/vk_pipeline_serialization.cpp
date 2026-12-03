@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <cstdlib>
+#ifdef __ANDROID__
+#include <cstdio>
+#include <fmt/ranges.h>
+#endif
 #include <xxhash.h>
 #include "common/serdes.h"
 #include "common/scope_exit.h"
@@ -26,7 +30,11 @@ static u32 ShaderBinaryVersion() {
         const char* motion_log = std::getenv("BB_MOTION_SELECT_LOG");
         // 82: four-phase convex repeat sampling without the coarsest-mip mean/gain.
         // 83: vehicle motion vectors for DLSS (the motion shaders changed).
-        return (83u << 16) +
+        // 84: floating-point atomic fallback branches before modifying memory.
+        // 86: atomically record BDA faults without losing concurrent page requests.
+        // 87: specialize lane/coherent buffers and preserve mip-array bindings on cache hits.
+        // 88: recover GCN descriptors with cleared stride/shifted record count (#5352).
+        return (88u << 16) +
                (BbSettings::Get().startup_texture_repetition ? 1024u : 0u) +
                (nan && std::atoi(nan) != 0 ? 1u : 0u) +
                (undef && std::atoi(undef) != 0 ? 2u : 0u) +
@@ -39,7 +47,7 @@ static u32 ShaderBinaryVersion() {
 }
 // Each translator generation and switch combination keeps its own cache.
 u32 ShaderCacheVersion() { return ShaderBinaryVersion(); }
-static constexpr u32 ShaderMetaVersion = 10u;
+static constexpr u32 ShaderMetaVersion = 13u; // preserve fragment shading safety after preload
 static constexpr u32 PipelineKeyVersion = 9u;
 
 } // namespace Serialization
@@ -192,7 +200,8 @@ bool PipelineCache::LoadComputePipeline(Serialization::Archive& ar) {
 
     it.value() =
         std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile, *pipeline_cache,
-                                          compute_key, *sel.infos[0], sel.modules[0], sdata, true);
+                                          compute_key, *sel.infos[0], sel.modules[0], sdata, true,
+                                          sel.image_binding_counts[0]);
 
     return true;
 }
@@ -270,7 +279,7 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
 
     it.value() = std::make_unique<GraphicsPipeline>(
         instance, scheduler, desc_heap, profile, sel.graphics_key, *pipeline_cache, sel.infos,
-        sel.runtime_infos, sel.fetch_shader, sel.modules, sdata, true);
+        sel.runtime_infos, sel.FetchShader(), sel.modules, sdata, true, &sel.image_binding_counts);
 
     return true;
 }
@@ -283,6 +292,23 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
     std::optional<Shader::Gcn::FetchShaderData> fetch_shader;
     if (!LoadShaderMeta(ar, program->info, fetch_shader, spec, binary_hash)) {
         return false;
+    }
+    if (spec.images.size() != program->info.images.size()) {
+        return false;
+    }
+    // Snapshot the selected permutation before merging it into program_cache.
+    // That cache retains one Info per guest shader hash; its flattened user data
+    // may describe the first permutation loaded, with a different mip count.
+    auto& image_counts = sel.image_binding_counts[stage];
+    image_counts.clear();
+    for (u32 i = 0; i < spec.images.size(); ++i) {
+        const u32 count = spec.images[i].num_bindings != 0
+                              ? spec.images[i].num_bindings
+                              : program->info.images[i].NumBindings(program->info);
+        if (count == 0 || count > 16) {
+            return false;
+        }
+        image_counts.push_back(count);
     }
     const bool motion = sel.graphics_key.motion_vectors != 0;
     if ((program->info.hw_stage == Shader::HwStage::Fragment &&
@@ -317,7 +343,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
             sel.infos[stage] = &it_pgm.value()->info;
             sel.modules[stage] = it->module;
             if (fetch_shader) {
-                sel.fetch_shader = std::move(fetch_shader);
+                sel.owned_fetch_shader = std::move(fetch_shader);
             }
             return true;
         }
@@ -330,7 +356,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
     sel.infos[stage] = &it_pgm.value()->info;
     sel.modules[stage] = module;
     if (fetch_shader) {
-        sel.fetch_shader = std::move(fetch_shader);
+        sel.owned_fetch_shader = std::move(fetch_shader);
     }
 
     return true;
@@ -341,7 +367,18 @@ void PipelineCache::WarmUp() {
         return;
     }
 
+#ifdef __ANDROID__
+    // A different ICD can require a different shader profile for the same GPU.
+    // Keep both caches so a driver switch does not discard either one's warm-up.
+    const auto uuid = instance.GetPipelineCacheUUID();
+    const auto driver_suffix = fmt::format("-vk{:04x}-{:08x}-{}-{:08x}-{:02x}",
+        instance.GetVendorID(), instance.GetDeviceID(), u32(instance.GetDriverID()),
+        instance.GetDriverVersion(), fmt::join(uuid.begin(), uuid.end(), ""));
+    std::printf("GPU: Android pipeline cache driver key %s\n", driver_suffix.c_str());
+    Storage::DataBase::Instance().Open(driver_suffix);
+#else
     Storage::DataBase::Instance().Open();
+#endif
 
     // Check if cache is compatible
     std::vector<u8> profile_data{};
@@ -444,6 +481,7 @@ void Info::Serialize(Serialization::Archive& ar) const {
 
     info.Write(this, sizeof(InfoPersistent));
     info.Write(flattened_ud_buf);
+    info.Write(FragmentFlags());
     srt_info.Serialize(ar);
 }
 
@@ -452,6 +490,10 @@ bool Info::Deserialize(Serialization::Archive& ar) {
 
     info.Read(this, sizeof(Shader::InfoPersistent));
     info.Read(flattened_ud_buf);
+    info.Read(cached_fragment_flags);
+    if (cached_fragment_flags > (NoFragmentSideEffects | CoarseFragmentShading)) {
+        cached_fragment_flags = 0;
+    }
 
     return srt_info.Deserialize(ar);
 }
@@ -492,7 +534,7 @@ bool PersistentSrtInfo::Deserialize(Serialization::Archive& ar) {
     srt.Read(this, sizeof(*this));
 
     if (walker_func_size) {
-        walker_func = RegisterWalkerCode(ar.CurrPtr(), walker_func_size);
+        walker_func = RegisterWalkerCode(ar.CurrPtr(), walker_func_size, flattened_bufsize_dw);
         ar.Advance(walker_func_size);
         if (!walker_func) {
             return false;

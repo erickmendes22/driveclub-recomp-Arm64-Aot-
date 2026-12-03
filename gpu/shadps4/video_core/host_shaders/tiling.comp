@@ -104,6 +104,10 @@ layout (set = 0, binding = 2, scalar) uniform TilingInfo {
     uint micro_tiled_mips;
     uint num_mips;
     MipInfo mips[16];
+#if VISIBLE_D32
+    uint visible_width;
+    uint visible_height;
+#endif
 } info;
 
 uint32_t ComputePixelIndexWithinMicroTile(uint32_t x, uint32_t y, uint32_t z, uint32_t thickness) {
@@ -415,20 +419,39 @@ uint32_t ComputeSurfaceAddrFromCoordMacroTiled(uint32_t x, uint32_t y, uint32_t 
 
 uint GetMipLevel(inout uint texel) {
     uint mip = 0;
-    uint mip_size = info.mips[mip].size / BYTES_PER_PIXEL;
-    while (texel >= mip_size && mip < info.num_mips) {
+    // A partial mip download and a rounded-up final workgroup must not index
+    // the following descriptor (or divide by its zero pitch/height).
+    while (mip < info.num_mips && mip < 16) {
+        uint mip_size = info.mips[mip].size / BYTES_PER_PIXEL;
+        if (texel < mip_size) {
+            break;
+        }
         texel -= mip_size;
         ++mip;
-        mip_size = info.mips[mip].size / BYTES_PER_PIXEL;
     }
     return mip;
 }
 
 void main() {
+#if VISIBLE_D32
+    uint lane = gl_GlobalInvocationID.x;
+    if (lane >= info.visible_width * info.visible_height) {
+        return;
+    }
+    uint texel = (lane / info.visible_width) * info.mips[0].pitch + lane % info.visible_width;
+    const uint mip = 0u;
+#else
     uint texel = gl_GlobalInvocationID.x;
     uint mip = GetMipLevel(texel);
+    if (mip >= info.num_mips || mip >= 16) {
+        return;
+    }
+#endif
     uint pitch = info.mips[mip].pitch;
     uint height = info.mips[mip].height;
+    if (pitch == 0 || height == 0) {
+        return;
+    }
     uint tiled_offset = info.mips[mip].offset;
     uint x = texel % pitch;
     uint y = (texel / pitch) % height;
@@ -444,9 +467,17 @@ void main() {
     tiled_offset += ComputeSurfaceAddrFromCoordMicroTiled(x, y, slice, pitch, height, MICRO_TILE_THICKNESS, 0);
 #endif
 
+#if VISIBLE_D32
+    // The download populated only visible texels. Update these words in
+    // place so the guest's original tiled padding stays untouched.
+    if (tiled_offset / BYTES_PER_PIXEL < info.mips[0].size / BYTES_PER_PIXEL) {
+        tiled_data[tiled_offset / BYTES_PER_PIXEL] = linear_data[texel];
+    }
+#else
     if (IS_TILER != 0) {
         tiled_data[tiled_offset / BYTES_PER_PIXEL] = linear_data[gl_GlobalInvocationID.x];
     } else {
         linear_data[gl_GlobalInvocationID.x] = tiled_data[tiled_offset / BYTES_PER_PIXEL];
     }
+#endif
 }

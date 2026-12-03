@@ -53,6 +53,8 @@ foreach(BPP IN ITEMS 8 16 32 64 96 128)
     add_host_shader(tiling.comp tiling_micro_${BPP}_comp BITS_PER_PIXEL=${BPP} IS_MACRO_TILED=0)
     add_host_shader(tiling.comp tiling_macro_${BPP}_comp BITS_PER_PIXEL=${BPP} IS_MACRO_TILED=1)
 endforeach()
+add_host_shader(tiling.comp tiling_visible_micro_32_comp BITS_PER_PIXEL=32 IS_MACRO_TILED=0 VISIBLE_D32=1)
+add_host_shader(tiling.comp tiling_visible_macro_32_comp BITS_PER_PIXEL=32 IS_MACRO_TILED=1 VISIBLE_D32=1)
 
 list(REMOVE_DUPLICATES SHADER_FILES)
 add_custom_target(host_shaders DEPENDS ${SHADER_HEADERS} SOURCES ${SHADER_FILES})

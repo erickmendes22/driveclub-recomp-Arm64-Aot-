@@ -73,6 +73,17 @@ static ABI void resource_enter(unsigned char *m) {
         return;
     }
 }
+#ifdef DRIVECLUB_ANDROID_AOT
+static uint32_t aot_resource_enter(void *unused, GuestRegsEx *regs) {
+    (void)unused;
+    const uintptr_t manager = (uintptr_t)regs->gpr[GUEST_R13];
+    resource_enter((unsigned char *)manager);
+    regs->gpr[GUEST_R12] = manager + 0x104;
+    regs->rip = (uintptr_t)(image + 0x77e8ce);
+    return GUEST_HOOK_JUMP;
+}
+#endif
+
 static void resource_entry_install(void) {
     const char *enabled=getenv("BB_RESOURCE_ENTRY_FIX");
     if (enabled && atoi(enabled)==0) return;
@@ -98,6 +109,11 @@ static void resource_entry_install(void) {
     resource_lock_fn=(uintptr_t)(image+0x12402f0);      /* the mutex lock and unlock the entry uses */
     resource_unlock_fn=(uintptr_t)(image+0x12402d0);
     resource_sleep_fn=(uintptr_t)(image+0x664860);      /* its usleep */
+#ifdef DRIVECLUB_ANDROID_AOT
+    (void)resume;
+    if (!guest_cpu_hook_slot((uintptr_t)(image+patch), 7, aot_resource_enter, NULL))
+        puts("AOT: resource-manager slot missing or unavailable");
+#else
     /* mov rdi,r13; movabs rax,resource_enter; call rax; lea r12,[r13+0x104]; jmp +0x77e8ce; the rest int3 */
     unsigned char *c=image+patch;
     memset(c,0xcc,resume-patch);
@@ -109,6 +125,7 @@ static void resource_entry_install(void) {
     const int32_t rel=(int32_t)((image+resume)-(c+4)); memcpy(c,&rel,4);
 #ifdef _WIN32
     FlushInstructionCache(GetCurrentProcess(),image+patch,resume-patch);
+#endif
 #endif
     puts("ResourceEntry: resource manager entry waits out a cleanup that starts as it enters (car select freeze)");
 }

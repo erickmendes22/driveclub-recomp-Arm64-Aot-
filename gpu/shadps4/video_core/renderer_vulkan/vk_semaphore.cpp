@@ -2,8 +2,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <limits>
+#ifdef __ANDROID__
+#include <chrono>
+#endif
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
+#include "video_core/renderer_vulkan/vk_timeline_reuse.h"
 
 #include "common/assert.h"
 
@@ -29,20 +33,37 @@ Semaphore::Semaphore(const Instance& instance_) : instance{instance_} {
 Semaphore::~Semaphore() = default;
 
 void Semaphore::Refresh() {
-    u64 this_tick{};
-    u64 counter{};
-    do {
-        this_tick = gpu_tick.load(std::memory_order_acquire);
-        auto [counter_result, cntr] = instance.GetDevice().getSemaphoreCounterValue(*semaphore);
-        ASSERT_MSG(counter_result == vk::Result::eSuccess,
-                   "Failed to get master semaphore value: {}", vk::to_string(counter_result));
-        counter = cntr;
-        if (counter < this_tick) {
-            return;
-        }
-    } while (!gpu_tick.compare_exchange_weak(this_tick, counter, std::memory_order_release,
-                                             std::memory_order_relaxed));
+    // The current recording tick has no submitted signal yet. Once the earlier
+    // ticks are known complete, a new query cannot advance this snapshot.
+    if (KnownGpuTick() >= CurrentTick() - 1) {
+#ifdef __ANDROID__
+        refreshes_skipped.fetch_add(1, std::memory_order_relaxed);
+#endif
+        return;
+    }
+#ifdef __ANDROID__
+    const auto start = std::chrono::steady_clock::now();
+#endif
+    const auto [result, counter] = instance.GetDevice().getSemaphoreCounterValue(*semaphore);
+#ifdef __ANDROID__
+    driver_queries.fetch_add(1, std::memory_order_relaxed);
+    driver_query_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  std::chrono::steady_clock::now() - start).count(),
+                              std::memory_order_relaxed);
+#endif
+    ASSERT_MSG(result == vk::Result::eSuccess, "Failed to get master semaphore value: {}",
+               vk::to_string(result));
+    PublishCompletedTick(gpu_tick, counter);
 }
+
+#ifdef __ANDROID__
+Semaphore::DriverStats Semaphore::ReadDriverStats() const noexcept {
+    return {driver_queries.load(std::memory_order_relaxed),
+            driver_query_ns.load(std::memory_order_relaxed),
+            refreshes_skipped.load(std::memory_order_relaxed),
+            pool_growths.load(std::memory_order_relaxed)};
+}
+#endif
 
 void Semaphore::Wait(u64 tick) {
     // No need to wait if the GPU is ahead of the tick
@@ -64,7 +85,8 @@ void Semaphore::Wait(u64 tick) {
 
     while (instance.GetDevice().waitSemaphores(&wait_info, WAIT_TIMEOUT) != vk::Result::eSuccess) {
     }
-    Refresh();
+    // The successful wait itself proves completion of this value.
+    PublishCompletedTick(gpu_tick, tick);
 }
 
 bool Semaphore::WaitFor(u64 tick, u64 timeout_ns) {
@@ -80,9 +102,12 @@ bool Semaphore::WaitFor(u64 tick, u64 timeout_ns) {
         .pSemaphores = &semaphore.get(),
         .pValues = &tick,
     };
-    const bool done = instance.GetDevice().waitSemaphores(&wait_info, timeout_ns) == vk::Result::eSuccess;
+    if (instance.GetDevice().waitSemaphores(&wait_info, timeout_ns) == vk::Result::eSuccess) {
+        PublishCompletedTick(gpu_tick, tick);
+        return true;
+    }
     Refresh();
-    return done;
+    return false;
 }
 
 } // namespace Vulkan

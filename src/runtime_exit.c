@@ -3,6 +3,9 @@
 #include "runtime.h"
 #include "runtime_exit.h"
 #include "guest_cpu.h"
+#ifdef DRIVECLUB_ANDROID_AOT
+#include "guest_cpu_aot_slots.h"
+#endif
 #include "exit_dialog.h"
 #include <pthread.h>
 #include <stdio.h>
@@ -38,7 +41,7 @@ static bool copy_guest(uintptr_t p, void *out, size_t n) {
 #endif
 }
 static uintptr_t ptr(uintptr_t p) { uintptr_t v=0; copy_guest(p,&v,sizeof(v)); return v; }
-/* The game's functions are guest code: called through the guest CPU (directly on x86-64, FEXCore on ARM64). */
+/* The game's functions are guest code: called through the guest CPU (directly on x86-64, through the selected backend on ARM64). */
 static uint64_t game_call(uintptr_t offset, uint64_t argument) {
     return guest_cpu_call(runtime_image_base+offset,1,&argument);
 }
@@ -126,8 +129,9 @@ uint32_t runtime_exit_confirm_button(void) { return atomic_load(&confirm_button)
  * game's title-region state, not the host language or controller model. */
 static void update_button_layout(void) {
     if (!regional_input_ready) return;
-    typedef bool (ABI *CircleConfirm)(void);
-    uint32_t button=((CircleConfirm)(runtime_image_base+0x5008f0))() ? 0x2000 : 0x4000;
+    /* The predicate returns a SysV bool in AL; the other bits of RAX are not
+     * part of its result. On ARM64 the selected CPU backend executes the predicate. */
+    uint32_t button=(guest_cpu_call(runtime_image_base+0x5008f0,0,NULL)&0xff) ? 0x2000 : 0x4000;
     if (atomic_exchange(&confirm_button,button)!=button)
         printf("Exit dialog: regional Confirm=%s, Back=%s\n",
                button==0x2000 ? "Circle" : "Cross", button==0x2000 ? "Cross" : "Circle");
@@ -138,18 +142,19 @@ static void update_button_layout(void) {
  * leaves the main thread waiting forever in its join (+0x7d6d78).
  * Preserve cleanup/initialization verbatim during play. When its owner asks
  * it to stop, leave the retry loop so its original outer loop can exit. */
+#ifndef DRIVECLUB_ANDROID_AOT
 static ABI bool webapi_retry(unsigned char *manager) {
     game_call(0x7d7420,(uintptr_t)manager);
     if (*(volatile unsigned char *)(manager+0x21)) return true;
     return (game_call(0x7d6810,(uintptr_t)manager)&0xff)!=0;   /* a bool: AL */
 }
+#endif
 /* Cached Lua file wrappers may outlive their source signals after a race.
  * Disconnecting from an already destroyed subscription table enters the native
  * lazy-bucket initializer recursively with index zero. During confirmed shutdown,
  * expire only those dead connections before running the original destructor;
  * live connections, owned buffers and every other cleanup remain native. */
-static void (ABI *stream_destructor)(void *);
-static ABI void close_stream(void *object) {
+static void expire_stream_connections(void *object) {
     if (atomic_load(&quit_dispatched)) {
         unsigned expired=0;
         for (unsigned offset=0x20;offset<=0x30;offset+=0x10) {
@@ -167,8 +172,32 @@ static ABI void close_stream(void *object) {
         if (expired && !atomic_exchange(&reported,true))
             puts("Exit dialog: expired file-stream subscriptions skipped during shutdown");
     }
-    stream_destructor(object);
 }
+#ifdef DRIVECLUB_ANDROID_AOT
+/* AOT hook slots run before the instruction. Keep the original destructor,
+ * including its first push, and never rewrite the already compiled image. */
+static uint32_t aot_stream_guard(void *context, GuestRegsEx *regs) {
+    (void)context;
+    expire_stream_connections((void *)(uintptr_t)regs->gpr[GUEST_RDI]);
+    return GUEST_HOOK_CONTINUE;
+}
+/* The preceding cleanup call has already run. Replace only the second CALL
+ * (after mov rdi,r15) with the original initialization or its stop result. */
+static uint32_t aot_webapi_retry(void *context, GuestRegsEx *regs) {
+    (void)context;
+    const uintptr_t manager=(uintptr_t)regs->gpr[GUEST_R15];
+    regs->gpr[GUEST_RAX]=*(volatile unsigned char *)(manager+0x21) ? 1 : game_call(0x7d6810,manager);
+    regs->rip=runtime_image_base+0x7d6e80;
+    return GUEST_HOOK_JUMP;
+}
+#else
+static uintptr_t stream_destructor;
+static ABI void close_stream(void *object) {
+    expire_stream_connections(object);
+    uint64_t argument=(uintptr_t)object;
+    guest_cpu_call(stream_destructor,1,&argument);
+}
+#endif
 static bool install_stream_shutdown_guard(void) {
     unsigned char *site=(unsigned char *)(runtime_image_base+0xea24d0);
     /* Complete, RIP-independent prologue. Keep it in the trampoline verbatim. */
@@ -179,11 +208,17 @@ static bool install_stream_shutdown_guard(void) {
     if (memcmp(site,prologue,sizeof(prologue)) ||
         memcmp((const void *)(runtime_image_base+0xea24f3),first_connection,sizeof(first_connection)) ||
         memcmp((const void *)(runtime_image_base+0xea2537),second_connection,sizeof(second_connection))) return false;
+#ifdef DRIVECLUB_ANDROID_AOT
+    return guest_cpu_has_hook_slot((uintptr_t)site) &&
+        guest_cpu_hook_slot((uintptr_t)site,1,aot_stream_guard,NULL);
+#else
 #ifdef _WIN32
     unsigned char *trampoline=VirtualAlloc(NULL,4096,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
 #else
-    unsigned char *trampoline=mmap(NULL,4096,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
-    if (trampoline==MAP_FAILED) trampoline=NULL;
+    const size_t page=(size_t)sysconf(_SC_PAGESIZE);
+    /* This is guest code, including its return address. Keep it within the
+     * same low-address contract as the image and the other guest trampolines. */
+    unsigned char *trampoline=runtime_low_map(page,PROT_READ|PROT_WRITE);
 #endif
     if (!trampoline) return false;
     memcpy(trampoline,prologue,sizeof(prologue));
@@ -192,7 +227,15 @@ static bool install_stream_shutdown_guard(void) {
     memcpy(jump+2,&resume,8);jump[10]=0xff;jump[11]=0xe0;
     memcpy(trampoline+sizeof(prologue),jump,sizeof(jump));
     unsigned char patch[sizeof(prologue)];memset(patch,0x90,sizeof(patch));
-    uintptr_t target=(uintptr_t)close_stream;
+    uintptr_t target=guest_cpu_host_function((void *)close_stream);
+    if (!target) {
+#ifdef _WIN32
+        VirtualFree(trampoline,0,MEM_RELEASE);
+#else
+        runtime_low_unmap(trampoline,page);
+#endif
+        return false;
+    }
     memcpy(jump+2,&target,8);memcpy(patch,jump,sizeof(jump));
 #ifdef _WIN32
     DWORD old,ignored;
@@ -200,24 +243,26 @@ static bool install_stream_shutdown_guard(void) {
         !VirtualProtect(site,sizeof(patch),PAGE_EXECUTE_READWRITE,&old)) {
         VirtualFree(trampoline,0,MEM_RELEASE);return false;
     }
-    stream_destructor=(void (ABI *)(void *))trampoline;
+    stream_destructor=(uintptr_t)trampoline;
     memcpy(site,patch,sizeof(patch));
     VirtualProtect(site,sizeof(patch),old,&ignored);
     FlushInstructionCache(GetCurrentProcess(),trampoline,sizeof(prologue)+sizeof(jump));
     FlushInstructionCache(GetCurrentProcess(),site,sizeof(patch));
 #else
-    const size_t page=(size_t)sysconf(_SC_PAGESIZE);
     void *start=(void *)((uintptr_t)site&~(uintptr_t)(page-1));
-    if (mprotect(trampoline,4096,PROT_READ|PROT_EXEC) ||
+    if (mprotect(trampoline,page,PROT_READ|PROT_EXEC) ||
         mprotect(start,page,PROT_READ|PROT_WRITE|PROT_EXEC)) {
-        munmap(trampoline,4096);return false;
+        runtime_low_unmap(trampoline,page);return false;
     }
-    stream_destructor=(void (ABI *)(void *))trampoline;
+    stream_destructor=(uintptr_t)trampoline;
     memcpy(site,patch,sizeof(patch));mprotect(start,page,PROT_READ|PROT_EXEC);
     __builtin___clear_cache((char *)trampoline,(char *)trampoline+sizeof(prologue)+sizeof(jump));
     __builtin___clear_cache((char *)site,(char *)site+sizeof(patch));
 #endif
+    guest_cpu_code((uintptr_t)trampoline,sizeof(prologue)+sizeof(jump));
+    guest_cpu_code_changed((uintptr_t)site,sizeof(patch));
     return true;
+#endif
 }
 void runtime_exit_initialize(void) {
     if (!runtime_image_base || runtime_image_size<0x189f8d0) return;
@@ -234,9 +279,23 @@ void runtime_exit_initialize(void) {
     if (memcmp(site,expected,sizeof(expected))) {
         puts("Exit dialog: unsupported WebAPI shutdown code; dialog disabled"); return;
     }
+
+#ifdef DRIVECLUB_ANDROID_AOT
+    if (!guest_cpu_has_hook_slot(runtime_image_base+0x7d6e7b)) {
+        puts("Exit dialog: AOT WebAPI slot unavailable; exit dialog disabled without modifying guest code"); return;
+    }
+#endif
     if (!install_stream_shutdown_guard()) {
         puts("Exit dialog: unsupported file-stream destructor; dialog disabled");return;
     }
+#ifdef DRIVECLUB_ANDROID_AOT
+    if (!guest_cpu_hook_slot(runtime_image_base+0x7d6e7b,5,aot_webapi_retry,NULL)) {
+        guest_cpu_hook_slot_clear(runtime_image_base+0xea24d0);
+        puts("Exit dialog: AOT WebAPI slot installation failed; exit dialog disabled without modifying guest code"); return;
+    }
+    shutdown_retry_ready=true;
+    puts("Exit dialog: native AOT stream and WebAPI hooks installed (guest code unchanged)");
+#else
 #ifdef _WIN32
     DWORD old;
     if (!VirtualProtect(site,sizeof(expected),PAGE_EXECUTE_READWRITE,&old)) return;
@@ -249,6 +308,14 @@ void runtime_exit_initialize(void) {
      * ARM64 the guest cannot run host code, FEXCore enters it through a thunk. */
     unsigned char patch[16]={0x4c,0x89,0xff,0x48,0xb8};
     uintptr_t target=guest_cpu_host_function((void *)webapi_retry);
+    if (!target) {
+#ifdef _WIN32
+        DWORD ignored; VirtualProtect(site,sizeof(expected),old,&ignored);
+#else
+        mprotect(start,page,PROT_READ|PROT_EXEC);
+#endif
+        return;
+    }
     memcpy(patch+5,&target,8); patch[13]=0xff; patch[14]=0xd0; patch[15]=0x90;
     memcpy(site,patch,sizeof(patch));
 #ifdef _WIN32
@@ -261,6 +328,7 @@ void runtime_exit_initialize(void) {
     guest_cpu_code_changed((uintptr_t)site,sizeof(patch));
     shutdown_retry_ready=true;
     puts("Exit dialog: WebAPI offline retry now observes the game's stop request");
+#endif
 }
 
 static bool supported_layout(void) {

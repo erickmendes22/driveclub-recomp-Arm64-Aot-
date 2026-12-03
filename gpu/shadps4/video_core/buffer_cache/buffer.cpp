@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <string_view>
@@ -425,15 +426,29 @@ bool StreamBuffer::WaitPendingOperations(u64 requested_upper_bound, bool allow_w
     if (!invalidation_mark) {
         return true;
     }
-    while (requested_upper_bound > wait_bound && wait_cursor < *invalidation_mark) {
-        auto& watch = previous_watches[wait_cursor];
-        if (!scheduler.IsFree(watch.tick) && !allow_wait) {
+    if (requested_upper_bound <= wait_bound || wait_cursor == *invalidation_mark) {
+        return true;
+    }
+    // Watch bounds and submission ticks increase together. Waiting for the
+    // last overlapping watch also retires every earlier watch in one call.
+    const auto first = previous_watches.begin() + wait_cursor;
+    const auto end = previous_watches.begin() + *invalidation_mark;
+    auto last = std::lower_bound(first, end, requested_upper_bound,
+                                 [](const Watch& watch, u64 bound) {
+                                     return watch.upper_bound < bound;
+                                 });
+    if (last == end) {
+        --last;
+    }
+    if (!scheduler.GetWorkSemaphore()->IsFree(last->tick)) {
+        if (allow_wait) {
+            scheduler.Wait(last->tick, 9); // transient buffer recycle
+        } else if (!scheduler.IsFree(last->tick)) {
             return false;
         }
-        scheduler.Wait(watch.tick, 1);
-        wait_bound = watch.upper_bound;
-        ++wait_cursor;
     }
+    wait_bound = last->upper_bound;
+    wait_cursor = static_cast<size_t>(last - previous_watches.begin()) + 1;
     return true;
 }
 

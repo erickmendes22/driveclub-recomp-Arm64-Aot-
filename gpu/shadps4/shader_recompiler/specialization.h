@@ -30,12 +30,18 @@ struct BufferSpecialization {
     u32 num_format : 4;
     u32 index_stride : 2;
     u32 element_size : 2;
+    // Both choices are baked into translated code, independently of format:
+    // lane addressing changes buffer offsets and coherent writes carry a
+    // SPIR-V decoration. They must survive normal permutation lookup too.
+    bool add_tid_enable{};
+    bool is_coherent{};
     AmdGpu::CompMapping dst_select{};
     AmdGpu::NumberConversion num_conversion{};
 
     bool operator==(const BufferSpecialization& other) const {
         return stride == other.stride && is_formatted == other.is_formatted &&
                swizzle_enable == other.swizzle_enable &&
+               add_tid_enable == other.add_tid_enable && is_coherent == other.is_coherent &&
                (!is_formatted ||
                 (data_format == other.data_format && num_format == other.num_format &&
                  dst_select == other.dst_select && num_conversion == other.num_conversion)) &&
@@ -131,6 +137,9 @@ struct StageSpecialization {
                          spec.stride = sharp.GetStride();
                          spec.is_formatted = desc.is_formatted;
                          spec.swizzle_enable = sharp.swizzle_enable;
+                         spec.add_tid_enable = sharp.add_tid_enable;
+                         spec.is_coherent = desc.is_written &&
+                             (desc.buffer_type == BufferType::SharedMemory || sharp.mtype == 3);
                          if (spec.is_formatted) {
                              spec.data_format = static_cast<u32>(sharp.GetDataFmt());
                              spec.num_format = static_cast<u32>(sharp.GetNumberFmt());
@@ -308,8 +317,8 @@ struct StageSpecializationKey {
             put(sharp);
             put(valid);
         };
-        const auto fetch = Gcn::ParseFetchShader(info);
-        put(u8(fetch.has_value()));
+        const auto* fetch = Gcn::ViewFetchShader(info);
+        put(u8(fetch != nullptr));
         if (fetch) {
             put(fetch->size);
             put(fetch->vertex_offset_sgpr);

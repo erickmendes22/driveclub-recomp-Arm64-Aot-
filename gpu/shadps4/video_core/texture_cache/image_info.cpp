@@ -103,7 +103,6 @@ ImageInfo::ImageInfo(const AmdGpu::DepthBuffer& buffer, u32 num_slices, VAddr ht
     meta_info.htile_addr = buffer.z_info.tile_surface_enable ? htile_address : 0;
 
     stencil_addr = write_buffer ? buffer.StencilWriteAddress() : buffer.StencilAddress();
-    stencil_size = pitch * size.height * sizeof(u8);
 
     guest_address = write_buffer ? buffer.DepthWriteAddress() : buffer.DepthAddress();
     if (props.is_tiled) {
@@ -115,6 +114,39 @@ ImageInfo::ImageInfo(const AmdGpu::DepthBuffer& buffer, u32 num_slices, VAddr ht
         guest_size *= resources.layers;
         mips_layout[0] = MipInfo(guest_size, pitch, size.height, 0);
     }
+    if (props.has_stencil) {
+        // DB_DEPTH_SLICE counts tiles, not visible pixels. Stencil has one byte
+        // per sample and the same padded slice geometry as depth. In particular,
+        // a 1280x720 target can have 768 physical rows; pitch*720 loses its tail.
+        if (props.is_tiled) {
+            stencil_size = guest_size / (num_bits / 8);
+            stencil_mip = MipInfo(stencil_size, pitch, mips_layout[0].height, 0);
+        } else {
+            std::tie(stencil_mip.pitch, stencil_mip.height, stencil_size) =
+                ImageSizeLinearAligned(pitch, size.height, 8, num_samples);
+            stencil_size *= resources.layers;
+            stencil_mip.size = stencil_size;
+        }
+    }
+}
+
+ImageInfo ImageInfo::StencilPlane() const {
+    ImageInfo plane = *this;
+    plane.props.is_depth = false;
+    plane.props.has_stencil = false;
+    plane.pixel_format = vk::Format::eS8Uint;
+    plane.num_bits = 8;
+    plane.pitch = stencil_mip.pitch;
+    plane.resources.levels = 1;
+    plane.guest_address = stencil_addr;
+    plane.guest_size = stencil_size;
+    plane.mips_layout = {};
+    plane.mips_layout[0] = stencil_mip;
+    plane.meta_info = {};
+    plane.stencil_addr = 0;
+    plane.stencil_size = 0;
+    plane.stencil_mip = {};
+    return plane;
 }
 
 ImageInfo::ImageInfo(const AmdGpu::Image& image, const Shader::ImageResource& desc) noexcept {

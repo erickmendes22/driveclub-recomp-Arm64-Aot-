@@ -13,6 +13,12 @@
 #include <cstring>
 #include <vector>
 #include "bbport_toggles.h"
+#include "shader_recompiler/ir/passes/srt_arm64.h"
+#if defined(__ANDROID__) && defined(ARCH_ARM64)
+#include <chrono>
+#include <cstdlib>
+#include <sys/mman.h>
+#endif
 #endif
 #include "common/decoder.h"
 #include "common/io_file.h"
@@ -39,7 +45,7 @@ static const u8* g_srt_codegen_start = nullptr;
 
 namespace Shader {
 
-PFN_SrtWalker RegisterWalkerCode(const u8* ptr, size_t size) {
+PFN_SrtWalker RegisterWalkerCode(const u8* ptr, size_t size, u32) {
     const auto func_addr = (PFN_SrtWalker)g_srt_codegen.getCurr();
     g_srt_codegen.db(ptr, size);
     g_srt_codegen.ready();
@@ -128,53 +134,158 @@ static bool SrtWalkerSignalHandler(void* context, void* fault_address) {
 }
 #else
 
-namespace {
-/// The SRT program (hosts other than x86-64): the walk the x86-64 code generator emits, as
-/// words. Expression ops push a value; PushDyn and CopyDyn take one (a dword offset).
-enum SrtOp : u32 {
-    OpEnd,
-    OpPushImm, ///< offset: push the pointer, load the next one at pointer + offset
-    OpPushDyn,
-    OpPop,
-    OpCopyImm, ///< source, destination: flat[destination] = pointer[source]
-    OpCopyDyn, ///< destination
-    OpUserData, ///< register: flat[register]
-    OpFlat,     ///< offset: flat[offset]
-    OpImm,      ///< value
-    OpAdd,
-    OpSub,
-    OpMul,
-    OpShl,
-    OpShr,
-    OpAnd,
-    OpOr,
-    OpXor,
-    OpNot,
-    OpUMin,
-    OpUMax,
-    OpBitFieldUExtract,
-};
-/// A load that faulted reads zero from then on (the x86-64 walker patches it to a xor).
-constexpr u32 OpZeroed = 0x80000000u;
-constexpr u32 SrtMagic = 0x42545253u; // "SRTB"
-constexpr u32 MaxDepth = 64, MaxValues = 32;
-} // namespace
+using namespace Shader::Arm64Srt;
 
 namespace Shader {
 
-PFN_SrtWalker RegisterWalkerCode(const u8* ptr, size_t size) {
+struct SrtProgramData {
+    std::vector<u32> words;
+#if defined(__ANDROID__) && defined(ARCH_ARM64)
+    using Function = void (*)(const u32*, u32*);
+    struct GuestRange {
+        u32 root_offset, first, end;
+    };
+    // Straight-line walkers can validate their read ranges without
+    // interpreting each dword or chasing any guest pointers.
+    std::optional<std::vector<GuestRange>> guest_ranges;
+    Function native{};
+    u32 flat_dwords{};
+    mutable std::atomic<bool> native_enabled{};
+    mutable std::atomic<bool> checked{};
+#endif
+};
+
+#if defined(__ANDROID__) && defined(ARCH_ARM64)
+namespace {
+std::atomic<u64> native_calls{}, interpreted_calls{}, checks{}, fallbacks{};
+std::atomic<u64> native_check_ns{}, interpreter_check_ns{};
+
+auto StaticGuestRanges(std::span<const u32> words)
+    -> decltype(SrtProgramData::guest_ranges) {
+    std::vector<SrtProgramData::GuestRange> ranges;
+    bool in_root = false;
+    u32 root_offset = 0;
+    for (size_t pc = 1; pc < words.size();) {
+        switch (words[pc++]) {
+        case OpEnd:
+            if (!in_root) {
+                return ranges;
+            }
+            return std::nullopt;
+        case OpPushImm:
+            if (in_root || pc == words.size() || words[pc] >= 15) {
+                return std::nullopt;
+            }
+            in_root = true;
+            root_offset = words[pc++] * sizeof(u32);
+            break;
+        case OpPop:
+            if (!in_root) {
+                return std::nullopt;
+            }
+            in_root = false;
+            break;
+        case OpCopyImm: {
+            if (words.size() - pc < 2 || words[pc] >= (1u << 30) - 1) {
+                return std::nullopt;
+            }
+            const u32 offset = words[pc] * sizeof(u32);
+            pc += 2;
+            if (in_root) {
+                const auto it = std::ranges::find(
+                    ranges, root_offset, &SrtProgramData::GuestRange::root_offset);
+                if (it == ranges.end()) {
+                    ranges.push_back({root_offset, offset, offset + u32(sizeof(u32))});
+                } else {
+                    it->first = std::min(it->first, offset);
+                    it->end = std::max(it->end, offset + u32(sizeof(u32)));
+                }
+            }
+            break;
+        }
+        default:
+            // Nested and dynamic reads are checked as they execute.
+            return std::nullopt;
+        }
+    }
+    return std::nullopt;
+}
+
+SrtProgramData::Function CompileNativeWalker(const SrtProgramData& program) {
+    static const bool enabled = [] {
+        const char* setting = std::getenv("BB_ANDROID_SRT_NATIVE");
+        return !setting || std::strcmp(setting, "0") != 0;
+    }();
+    if (!enabled) {
+        return nullptr;
+    }
+    const auto code = Arm64Srt::Compile(program.words, program.flat_dwords);
+    if (code.empty()) {
+        return nullptr;
+    }
+    const size_t bytes = code.size() * sizeof(u32);
+    void* storage = mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (storage == MAP_FAILED) {
+        return nullptr;
+    }
+    std::memcpy(storage, code.data(), bytes);
+    auto* begin = static_cast<char*>(storage);
+    __builtin___clear_cache(begin, begin + bytes);
+    if (mprotect(storage, bytes, PROT_READ | PROT_EXEC) != 0) {
+        munmap(storage, bytes);
+        return nullptr;
+    }
+    return reinterpret_cast<SrtProgramData::Function>(storage);
+}
+
+bool TryRunNative(SrtProgramData::Function walker, const u32* user_data, u32* flat) {
+    sigjmp_buf* const previous = runtime_fault_recover;
+    sigjmp_buf recover;
+    if (sigsetjmp(recover, 0)) {
+        runtime_fault_recover = previous;
+        return false;
+    }
+    runtime_fault_recover = &recover;
+    walker(user_data, flat);
+    runtime_fault_recover = previous;
+    return true;
+}
+} // namespace
+
+SrtWalkerStats ReadSrtWalkerStats() {
+    constexpr auto order = std::memory_order_relaxed;
+    return {native_calls.load(order), interpreted_calls.load(order), checks.load(order),
+            fallbacks.load(order), native_check_ns.load(order), interpreter_check_ns.load(order)};
+}
+#endif
+
+PFN_SrtWalker RegisterWalkerCode(const u8* ptr, size_t size, [[maybe_unused]] u32 flat_dwords) {
     u32 magic = 0;
     if (size < 8 || size % 4 != 0 || (std::memcpy(&magic, ptr, 4), magic != SrtMagic)) {
         LOG_ERROR(Render_Recompiler, "SRT walker in the shader cache is not an SRT program");
         return {};
     }
-    // Kept for the process: pipelines refer to their walker for as long as they exist.
-    auto* program = new u32[size / 4];
-    std::memcpy(program, ptr, size);
+    // Walkers live as long as the process. The disk cache still stores portable words.
+    auto* program = new SrtProgramData;
+    program->words.resize(size / sizeof(u32));
+    std::memcpy(program->words.data(), ptr, size);
+#if defined(__ANDROID__) && defined(ARCH_ARM64)
+    program->flat_dwords = flat_dwords;
+    program->native = CompileNativeWalker(*program);
+    program->native_enabled.store(program->native != nullptr, std::memory_order_relaxed);
+    if (program->native) {
+        program->guest_ranges = StaticGuestRanges(program->words);
+    }
+#endif
     return SrtWalker{program};
 }
 
-void RunSrtProgram(const u32* program, const u32* user_data, u32* flat) {
+const void* SrtProgramCode(const SrtProgramData* program) {
+    return program ? program->words.data() : nullptr;
+}
+
+static void RunSrtProgram(const u32* program, const u32* user_data, u32* flat) {
     u32* const code = const_cast<u32*>(program);
     sigjmp_buf* const previous = runtime_fault_recover;
     sigjmp_buf recover;
@@ -202,6 +313,7 @@ void RunSrtProgram(const u32* program, const u32* user_data, u32* flat) {
             const u32 offset = ((word & ~OpZeroed) == OpPushImm ? code[pc++] : values[--count]) << 2;
             u64 next = 0;
             if (!zeroed) {
+                if (depth != 0) Common::OrderedGuestReads::Before(pointer + offset, sizeof(next));
                 faulted = at;
                 std::memcpy(&next, pointer + offset, sizeof(next));
             }
@@ -218,6 +330,7 @@ void RunSrtProgram(const u32* program, const u32* user_data, u32* flat) {
             const u32 offset = (imm ? code[pc++] : values[--count]) << 2;
             u32 value = 0;
             if (!zeroed) {
+                if (depth != 0) Common::OrderedGuestReads::Before(pointer + offset, sizeof(value));
                 faulted = at;
                 std::memcpy(&value, pointer + offset, sizeof(value));
             }
@@ -259,6 +372,67 @@ void RunSrtProgram(const u32* program, const u32* user_data, u32* flat) {
         }
         }
     }
+}
+
+
+void RunSrtWalker(const SrtProgramData* program, const u32* user_data, u32* flat) {
+#if defined(__ANDROID__) && defined(ARCH_ARM64)
+    constexpr auto order = std::memory_order_relaxed;
+    if (program->native_enabled.load(order)) {
+        if (Common::OrderedGuestReads::Active()) {
+            if (!program->guest_ranges) {
+                interpreted_calls.fetch_add(1, order);
+                RunSrtProgram(program->words.data(), user_data, flat);
+                return;
+            }
+            for (const auto& range : *program->guest_ranges) {
+                u64 address;
+                std::memcpy(&address,
+                            reinterpret_cast<const u8*>(user_data) + range.root_offset,
+                            sizeof(address));
+                const VAddr base = address & 0xFFFFFFFFFFFFULL;
+                Common::OrderedGuestReads::Before(
+                    reinterpret_cast<const void*>(base + range.first), range.end - range.first);
+            }
+        }
+        static thread_local u32 sequence{};
+        // Compare each walker on its first use and sample it thereafter. The check's
+        // result always comes from the existing interpreter, including on a mismatch.
+        if (!program->checked.load(std::memory_order_acquire) || (++sequence & 2047u) == 0) {
+            using Clock = std::chrono::steady_clock;
+            static thread_local std::vector<u32> comparison;
+            comparison.assign(flat, flat + program->flat_dwords);
+            const auto begin = Clock::now();
+            RunSrtProgram(program->words.data(), user_data, flat);
+            const auto interpreted = Clock::now();
+            const bool ran = TryRunNative(program->native, user_data, comparison.data());
+            const auto native = Clock::now();
+            using std::chrono::duration_cast;
+            using std::chrono::nanoseconds;
+            interpreter_check_ns.fetch_add(duration_cast<nanoseconds>(interpreted - begin).count(), order);
+            native_check_ns.fetch_add(duration_cast<nanoseconds>(native - interpreted).count(), order);
+            interpreted_calls.fetch_add(1, order);
+            checks.fetch_add(1, order);
+            if (ran && std::equal(comparison.begin(), comparison.end(), flat)) {
+                program->checked.store(true, std::memory_order_release);
+            } else if (program->native_enabled.exchange(false, order)) {
+                fallbacks.fetch_add(1, order);
+                LOG_WARNING(Render_Recompiler, "GPU_SRT_ARM64 parity fallback (native fault: {})", !ran);
+            }
+            return;
+        }
+        if (TryRunNative(program->native, user_data, flat)) {
+            native_calls.fetch_add(1, order);
+            return;
+        }
+        if (program->native_enabled.exchange(false, order)) {
+            fallbacks.fetch_add(1, order);
+            LOG_WARNING(Render_Recompiler, "GPU_SRT_ARM64 load fault, returning to interpreter");
+        }
+    }
+    interpreted_calls.fetch_add(1, order);
+#endif
+    RunSrtProgram(program->words.data(), user_data, flat);
 }
 
 } // namespace Shader
@@ -947,7 +1121,8 @@ static void GenerateSrtProgram(Info& info, PassInfo& pass_info) {
     p.push_back(OpEnd);
 
     const size_t size = p.size() * sizeof(u32);
-    info.srt_info.walker_func = RegisterWalkerCode(reinterpret_cast<const u8*>(p.data()), size);
+    info.srt_info.walker_func = RegisterWalkerCode(
+        reinterpret_cast<const u8*>(p.data()), size, pass_info.dst_off_dw);
     info.srt_info.walker_func_size = size;
     info.srt_info.flattened_bufsize_dw = pass_info.dst_off_dw;
 }

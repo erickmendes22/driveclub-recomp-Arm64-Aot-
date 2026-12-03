@@ -16,6 +16,7 @@
 #include <cstring>
 #include <string>
 #include <magic_enum/magic_enum.hpp>
+#include "bbport_android_perf.h"
 #include "bbport_copy.h"
 #include "bbport_toggles.h"
 #include "bbport_frametrace.h"
@@ -31,6 +32,7 @@ extern "C" int runtime_memory_write_backing(uintptr_t address, const void* data,
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
+#include "video_core/renderer_vulkan/vk_graphics_forensics.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_draw_pipe.h"
 #include "video_core/texture_cache/texture_cache.h"
@@ -173,7 +175,16 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
                     arena_host_visible ? "yes" : "no");
         // bbport: copies of hot readback windows at the end of the submission that wrote them (BB_READBACK_EARLY=0: off).
         const char* early = std::getenv("BB_READBACK_EARLY");
+#ifdef __ANDROID__
+        early_readback = !early || early[0] != '0';
+#else
         early_readback = !(early && early[0] == '0') && !arena_host_visible;
+#endif
+        if (early_readback) {
+            runtime.SetSparseWriteHook([](void* context, VAddr addr, u64 size) {
+                static_cast<BufferCache*>(context)->InvalidateEarlyReadbacks(addr, size);
+            }, this);
+        }
         std::printf("GPU: early readback copies at submission end: %s\n", early_readback ? "on" : "off");
         // bbport: BB_EARLY_BINDING_GUARD=0: early copies may be taken by a submission made inside a binding.
         const char* guard = std::getenv("BB_EARLY_BINDING_GUARD");
@@ -228,6 +239,11 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
                 if (map.result == vk::Result::eSuccess) {
                     std::memset(map.value, 0, block_size);
                     instance.GetDevice().unmapMemory(guard_memory);
+                } else {
+                    // A guard is usable only after it has actually been zeroed.
+                    // Do not bind uninitialized memory to every sparse hole.
+                    instance.GetDevice().freeMemory(guard_memory);
+                    guard_memory = nullptr;
                 }
             }
         }
@@ -238,6 +254,7 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
 
 BufferCache::~BufferCache() {
     g_bb_cache = nullptr;
+    runtime.SetSparseWriteHook(nullptr, nullptr);
     if (guard_memory) {
         instance.GetDevice().freeMemory(guard_memory);
     }
@@ -285,13 +302,18 @@ void BufferCache::ExtendWriteFault(VAddr device_addr) {
     memory_tracker->ExtendWriteFault(Common::AlignDown(device_addr, window), window);
 }
 
-// bbport: BB_READBACK_WINDOW_KB (power of two, 16-4096, default 512): the unit of an offloaded readback, of its wait
+// bbport: BB_READBACK_WINDOW_KB (power of two, 16-4096): the unit of an offloaded readback, of its wait
 // and of the early copies. A read waits for every GPU write recorded in its window, and an early copy is dropped when
 // anything else in the window is written: DriveClub reads a 4-byte count 8 KB below a compute shader's output that
 // is rewritten every frame. The GPU write sequence that validates early copies is per 16 KB (region_manager.h).
 static const u64 READBACK_WINDOW_SIZE = [] {
     const char* env = std::getenv("BB_READBACK_WINDOW_KB");
-    const u64 kib = env ? std::strtoull(env, nullptr, 10) : 512;
+#ifdef __ANDROID__
+    constexpr u64 default_kib = 64;
+#else
+    constexpr u64 default_kib = 512;
+#endif
+    const u64 kib = env ? std::strtoull(env, nullptr, 10) : default_kib;
     return std::bit_ceil(std::clamp<u64>(kib, 16, 4096)) * 1024;
 }();
 
@@ -338,11 +360,15 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
         // so the download is widened to a window around the request
         const u64 WindowSize = READBACK_WINDOW_SIZE;
         const VAddr arena_end = arena->cpu_addr + arena->size_bytes;
-        // Every sync with the GPU costs a full frame of waiting, so one read downloads all the
-        // GPU-modified data of the arena at once instead of one window per fault.
+        // Android's coherent arena can serve a small read directly. Avoid pulling
+        // unrelated dirty pages into that read. Preserve the explicit override.
         static const bool whole_arena = [] {
             const char* env = std::getenv("BB_READBACK_WINDOW");
+#ifdef __ANDROID__
+            return env && env[0] == '0';
+#else
             return !(env && env[0] == '1');
+#endif
         }();
         const VAddr window_start =
             whole_arena ? arena->cpu_addr
@@ -398,20 +424,16 @@ u64 BufferCache::CollectDownloads(const Buffer* arena, VAddr device_addr, u64 si
 }
 
 void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size) {
-    if (lazy_readback_tick >= scheduler.CurrentTick()) {
-        scheduler.Flush(); // a lazy readback in the range would otherwise wait for this thread to submit
-    }
     {
         // A pending offloaded readback owns the GPU modified pages of its window until it finishes.
         std::unique_lock lk{readback_mutex};
+        if (IsReadbackPending(device_addr, size) && lazy_readback_tick >= scheduler.CurrentTick()) {
+            lk.unlock();
+            scheduler.Flush();
+            lk.lock();
+        }
         readback_cv.wait(lk, [&] { return !IsReadbackPending(device_addr, size); });
         MergeReadbackReturns();
-    }
-    if (!early_readbacks.empty()) {
-        for (VAddr w = Common::AlignDown(device_addr, READBACK_WINDOW_SIZE); w < device_addr + size;
-             w += READBACK_WINDOW_SIZE) {
-            DropEarlyReadback(w);
-        }
     }
     ApplyQueuedStores();
     DownloadCopies copies;
@@ -420,23 +442,130 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
     if (total_size_bytes == 0) {
         return;
     }
-    const auto download = staging_pool.Request(total_size_bytes, VideoCore::MemoryType::HostCached);
-    for (auto& copy : copies) {
-        copy.dstOffset += download.offset;
+    if (early_readback && size == READBACK_WINDOW_SIZE && device_addr % READBACK_WINDOW_SIZE == 0) {
+        NoteReadbackDemand(device_addr);
+        if (auto early = TakeEarlyReadback(device_addr, arena_base, copies)) {
+            // The copy already belongs to an earlier submission. It never forces
+            // submission of the recording thread's current work.
+            if (!scheduler.IsFree(early->tick)) {
+#ifdef __ANDROID__
+                BbAndroidPerf::prefetched_readback_waits.fetch_add(1, std::memory_order_relaxed);
+#endif
+                scheduler.Wait(early->tick, 1);
+            }
+            early->staging.Invalidate();
+            for (const auto& copy : early->copies) {
+                const VAddr address = arena_base + copy.srcOffset;
+                memory->TryWriteBacking(std::bit_cast<u8*>(address),
+                                        early->staging.mapped + (copy.dstOffset - early->staging.offset),
+                                        copy.size);
+                gpu_byte_map.Clear(address, copy.size);
+            }
+            memory_tracker->UnmarkRegionAsGpuModified(device_addr, size);
+            staging_pool.FreeDeferred(early->staging);
+            return;
+        }
+    } else {
+        InvalidateEarlyReadbacks(device_addr, size);
     }
-    runtime.CopyBuffer(arena, download.buffer, copies);
-    scheduler.Finish(1); // "buffer watch" bucket of BB_FRAME_STATS tick waits: synchronous guest downloads
-
-    download.buffer->Invalidate(download.offset, download.size);
+#ifdef __ANDROID__
+    // Bionic faults on the recording thread must run here. They cannot enqueue
+    // an offloaded job and wait for the command thread, which is waiting for us.
+    // Once the same GPU work is complete, the coherent mapping already contains
+    // the bytes. A missing mapping or a disabled direct path uses staging.
+    std::vector<MappedReadbackSpan> spans;
+    bool mapped = total_size_bytes <= 1_MB && arena_host_visible &&
+                  direct_readback.load(std::memory_order_relaxed) &&
+                  MapReadbackSpans(arena_base, copies, spans);
+    // Confirm the first synchronous mapped read against the transfer path on
+    // this driver. Keep using the transfer if the bytes ever disagree here.
+    const bool verify = mapped && !sync_direct_checked;
+    if (mapped) {
+        scheduler.RequestHostReadBarrier();
+    }
+#else
+    constexpr bool mapped = false, verify = false;
+#endif
+    Vulkan::StagingBufferRef download{};
+    if (!mapped || verify) {
+        download = staging_pool.Request(total_size_bytes, VideoCore::MemoryType::HostCached);
+        for (auto& copy : copies) {
+            copy.dstOffset += download.offset;
+        }
+        runtime.CopyBuffer(arena, download.buffer, copies);
+    }
+    scheduler.Finish(1);
+    if (download.buffer) {
+        download.Invalidate();
+    }
+#ifdef __ANDROID__
+    if (verify) {
+        sync_direct_checked = true;
+        mapped = std::ranges::all_of(spans, [&](const MappedReadbackSpan& span) {
+            return std::memcmp(span.source, download.mapped + span.packed_offset, span.size) == 0;
+        });
+        if (!mapped) {
+            direct_readback.store(false, std::memory_order_relaxed);
+            std::puts("GPU: synchronous mapped readback differs from transfer; using staging");
+        }
+    }
+    // Count actual GPU transfer bytes, including the validation transfer.
+    u64 payload_bytes = 0;
     for (const auto& copy : copies) {
-        auto* dst_addr = std::bit_cast<u8*>(arena_base + copy.srcOffset);
-        memory->TryWriteBacking(dst_addr, download.mapped + (copy.dstOffset - download.offset),
-                                copy.size);
+        payload_bytes += copy.size;
+    }
+    if (download.buffer) {
+        BbAndroidPerf::sync_readback_staging.jobs.fetch_add(1, std::memory_order_relaxed);
+        BbAndroidPerf::sync_readback_staging.bytes.fetch_add(payload_bytes, std::memory_order_relaxed);
+    }
+    if (mapped) {
+        BbAndroidPerf::sync_readback_direct.jobs.fetch_add(1, std::memory_order_relaxed);
+        BbAndroidPerf::sync_readback_direct.bytes.fetch_add(payload_bytes, std::memory_order_relaxed);
+        for (const auto& span : spans) {
+            memory->TryWriteBacking(std::bit_cast<u8*>(span.address), span.source, span.size);
+        }
+    } else
+#endif
+    {
+        for (const auto& copy : copies) {
+            auto* dst_addr = std::bit_cast<u8*>(arena_base + copy.srcOffset);
+            memory->TryWriteBacking(dst_addr, download.mapped + (copy.dstOffset - download.offset),
+                                    copy.size);
+        }
     }
     memory_tracker->UnmarkRegionAsGpuModified(device_addr, size);
     for (const auto& copy : copies) {
         gpu_byte_map.Clear(arena_base + copy.srcOffset, copy.size); // delivered to guest memory
     }
+}
+
+bool BufferCache::MapReadbackSpans(VAddr arena_base, const DownloadCopies& copies,
+                                   std::vector<MappedReadbackSpan>& spans) {
+    for (const auto& copy : copies) {
+        const VAddr begin = arena_base + copy.srcOffset;
+        const VAddr end = begin + copy.size;
+        const u64 first = begin >> block_shift;
+        const u64 last = (end - 1) >> block_shift;
+        u64 covered = 0;
+        resident_ranges.ForEachInRange(first, last + 1, [&](const Backing& backing) {
+            if (!backing.base) {
+                return;
+            }
+            const VAddr lo = std::max(begin, backing.start << block_shift);
+            const VAddr hi = std::min(end, backing.end << block_shift);
+            if (lo < hi) {
+                const auto* source = backing.base + (backing.offset << block_shift) +
+                                     (lo - (backing.start << block_shift));
+                spans.push_back({source, lo, hi - lo, copy.dstOffset + (lo - begin)});
+                covered += hi - lo;
+            }
+        });
+        if (covered != copy.size) {
+            spans.clear();
+            return false;
+        }
+    }
+    return true;
 }
 
 namespace {
@@ -477,10 +606,11 @@ void BufferCache::StampGpuWrite(VAddr device_addr, u64 size) {
         for (u64 w = device_addr / READBACK_WINDOW_SIZE; w <= (device_addr + size - 1) / READBACK_WINDOW_SIZE; ++w) {
             const VAddr window = w * READBACK_WINDOW_SIZE;
             // Hot: read back lately.
-            if (hot_window[w & 4095] == window && tick - hot_tick[w & 4095] < 64) {
-                if (std::ranges::find(early_pending, window) == early_pending.end()) {
-                    early_pending.push_back(window);
-                }
+            if (hot_window[w & 4095] != window || tick - hot_tick[w & 4095] >= 64) {
+                continue;
+            }
+            if (std::ranges::find(early_pending, window) == early_pending.end()) {
+                early_pending.push_back(window);
             }
             if (early_binding_guard && std::ranges::find(unrecorded_windows, window) == unrecorded_windows.end()) {
                 unrecorded_windows.push_back(window);
@@ -502,12 +632,6 @@ void BufferCache::StampGpuWrite(VAddr device_addr, u64 size) {
     }
 }
 
-struct DirectSpan {
-    const u8* src;
-    VAddr dst;
-    u64 size;
-};
-
 struct BufferCache::Readback {
     VAddr window{};
     /// BB_READBACK_LOG: the faulting address; the downloaded GPU-modified range holding it (0, 0: none).
@@ -524,7 +648,7 @@ struct BufferCache::Readback {
     /// Read from the arena mapping once the tick has passed; verify: the usual copy is made too and compared.
     bool direct{};
     bool verify{};
-    std::vector<DirectSpan> spans;
+    std::vector<MappedReadbackSpan> spans;
     /// BB_READBACK_LOG: ticks when recorded (the window's last GPU write, the open one, the GPU's), its writer.
     u64 log_stamped{}, log_current{}, log_gpu{}, log_bytes{}, log_writer{};
     s64 log_write_ns{};
@@ -661,55 +785,40 @@ void BufferCache::RecordReadback(Readback& job) {
     job.arena_base = arena->cpu_addr;
     job.write_seq = memory_tracker->GpuWriteSeq(job.window, READBACK_WINDOW_SIZE);
     if (early_readback) {
-        const u64 slot = (job.window / READBACK_WINDOW_SIZE) & 4095;
-        hot_window[slot] = job.window;
-        hot_tick[slot] = scheduler.CurrentTick();
-        // The copy made at the end of the submission that wrote the window holds what is downloaded now when no GPU
-        // write was marked in the window since and the ranges are the same.
-        const auto it = std::ranges::find(early_readbacks, job.window, &EarlyReadback::window);
-        if (it != early_readbacks.end()) {
-            bool same = it->write_seq == job.write_seq && it->arena_base == job.arena_base &&
-                        it->copies.size() == job.copies.size();
-            for (size_t i = 0; same && i < job.copies.size(); ++i) {
-                same = it->copies[i].srcOffset == job.copies[i].srcOffset && it->copies[i].size == job.copies[i].size;
-            }
-            if (same) {
-                // BB_READBACK_EARLY_VERIFY=N: every Nth use also makes the usual copy; FinishReadback compares.
-                static const int verify_every = [] {
-                    const char* env = BB_DIAGNOSTIC_ENV("BB_READBACK_EARLY_VERIFY");
-                    return env ? std::atoi(env) : 0;
-                }();
-                static u64 uses = 0;
-                if (verify_every > 0 && (++uses % u64(verify_every)) == 0) {
-                    job.early_verify =
-                        staging_pool.Request(total_size_bytes, VideoCore::MemoryType::HostCached, 0, true);
-                    DownloadCopies verify_copies = job.copies;
-                    for (auto& copy : verify_copies) {
-                        copy.dstOffset += job.early_verify.offset;
-                    }
-                    runtime.CopyBuffer(arena, job.early_verify.buffer, verify_copies);
+        NoteReadbackDemand(job.window);
+        if (auto early = TakeEarlyReadback(job.window, job.arena_base, job.copies)) {
+            // BB_READBACK_EARLY_VERIFY=N: every Nth use also makes the usual copy; FinishReadback compares.
+            static const int verify_every = [] {
+                const char* env = BB_DIAGNOSTIC_ENV("BB_READBACK_EARLY_VERIFY");
+                return env ? std::atoi(env) : 0;
+            }();
+            static u64 uses = 0;
+            if (verify_every > 0 && (++uses % u64(verify_every)) == 0) {
+                job.early_verify =
+                    staging_pool.Request(total_size_bytes, VideoCore::MemoryType::HostCached, 0, true);
+                DownloadCopies verify_copies = job.copies;
+                for (auto& copy : verify_copies) {
+                    copy.dstOffset += job.early_verify.offset;
                 }
-                const DownloadCopies packed = job.copies;
-                job.copies = it->copies;
-                job.staging = it->staging;
-                job.tick = it->tick;
-                early_readbacks.erase(it);
-                if constexpr (BB_DIAGNOSTICS) BbStats::readback_paths[7].fetch_add(1, std::memory_order_relaxed);
-                if (job.early_verify.buffer) {
-                    // Packed offsets of the verify copy, in the same order as job.copies.
-                    job.spans.clear();
-                    for (size_t i = 0; i < packed.size(); ++i) {
-                        job.spans.push_back({job.early_verify.mapped + packed[i].dstOffset, 0, packed[i].size});
-                    }
-                    job.tick = scheduler.CurrentTick();
-                    scheduler.Flush();
-                }
-                std::scoped_lock lk{readback_mutex};
-                pending_readbacks.push_back(job.window);
-                return;
+                runtime.CopyBuffer(arena, job.early_verify.buffer, verify_copies);
             }
-            staging_pool.FreeDeferred(it->staging);
-            early_readbacks.erase(it);
+            DownloadCopies packed = std::move(job.copies);
+            job.copies = std::move(early->copies);
+            job.staging = early->staging;
+            job.tick = early->tick;
+            if constexpr (BB_DIAGNOSTICS) BbStats::readback_paths[7].fetch_add(1, std::memory_order_relaxed);
+            if (job.early_verify.buffer) {
+                // Packed offsets of the verify copy, in the same order as job.copies.
+                job.spans.clear();
+                for (size_t i = 0; i < packed.size(); ++i) {
+                    job.spans.push_back({job.early_verify.mapped + packed[i].dstOffset, 0, packed[i].size});
+                }
+                job.tick = scheduler.CurrentTick();
+                scheduler.Flush();
+            }
+            std::scoped_lock lk{readback_mutex};
+            pending_readbacks.push_back(job.window);
+            return;
         }
     }
 
@@ -717,29 +826,7 @@ void BufferCache::RecordReadback(Readback& job) {
     // is recorded. Small requests only (reads of video memory through the mapping are slow), and only when every
     // piece can be found in a mapped allocation.
     if (arena_host_visible && direct_readback.load(std::memory_order_relaxed) && total_size_bytes <= 1_MB) {
-        bool ok = true;
-        for (const auto& copy : job.copies) {
-            const u64 first = (job.arena_base + copy.srcOffset) >> block_shift;
-            const u64 last = (job.arena_base + copy.srcOffset + copy.size - 1) >> block_shift;
-            u64 covered = 0;
-            resident_ranges.ForEachInRange(first, last + 1, [&](const Backing& backing) {
-                if (!backing.base) {
-                    return;
-                }
-                const u64 from = std::max<u64>(first, backing.start);
-                const u64 to = std::min<u64>(last + 1, backing.end);
-                const VAddr range_begin = std::max<VAddr>(job.arena_base + copy.srcOffset, from << block_shift);
-                const VAddr range_end = std::min<VAddr>(job.arena_base + copy.srcOffset + copy.size, to << block_shift);
-                if (range_end <= range_begin) {
-                    return;
-                }
-                job.spans.push_back({backing.base + (backing.offset << block_shift) + (range_begin - (u64{backing.start} << block_shift)),
-                                     range_begin, range_end - range_begin});
-                covered += range_end - range_begin;
-            });
-            ok = ok && covered == copy.size;
-        }
-        if (ok) {
+        if (MapReadbackSpans(job.arena_base, job.copies, job.spans)) {
             job.direct = true;
             // A tenth of the early direct reads (then one in a hundred and twenty-eight) also make the usual copy
             // and compare the two: a driver or memory type that behaves differently switches the direct path off.
@@ -751,8 +838,6 @@ void BufferCache::RecordReadback(Readback& job) {
             const u64 stamped = window_write_tick[(job.window / READBACK_WINDOW_SIZE) & 4095];
             job.tick = stamped ? stamped : scheduler.CurrentTick();
             scheduler.RequestHostReadBarrier();
-        } else {
-            job.spans.clear();
         }
     }
     if (!job.direct || job.verify) {
@@ -911,10 +996,10 @@ void BufferCache::FinishReadback(const Readback& job) {
         u64 differing = 0;
         for (size_t i = 0; i < job.copies.size() && i < job.spans.size(); ++i) {
             const u8* early = job.staging.mapped + (job.copies[i].dstOffset - job.staging.offset);
-            if (std::memcmp(early, job.spans[i].src, job.copies[i].size) != 0) {
+            if (std::memcmp(early, job.spans[i].source, job.copies[i].size) != 0) {
                 ++differing;
                 // The usual copy is the reference.
-                std::memcpy(const_cast<u8*>(early), job.spans[i].src, job.copies[i].size);
+                std::memcpy(const_cast<u8*>(early), job.spans[i].source, job.copies[i].size);
             }
         }
         if constexpr (BB_DIAGNOSTICS) BbStats::readback_paths[9].fetch_add(1, std::memory_order_relaxed);
@@ -935,8 +1020,11 @@ void BufferCache::FinishReadback(const Readback& job) {
             const u8* staged = job.staging.mapped + (copy.dstOffset - job.staging.offset);
             u64 done = 0;
             for (const auto& span : job.spans) {
-                if (span.dst >= job.arena_base + copy.srcOffset && span.dst < job.arena_base + copy.srcOffset + copy.size) {
-                    same = same && std::memcmp(span.src, staged + (span.dst - (job.arena_base + copy.srcOffset)), span.size) == 0;
+                if (span.address >= job.arena_base + copy.srcOffset &&
+                    span.address < job.arena_base + copy.srcOffset + copy.size) {
+                    same = same && std::memcmp(span.source,
+                                              staged + (span.address - (job.arena_base + copy.srcOffset)),
+                                              span.size) == 0;
                     done += span.size;
                 }
             }
@@ -955,7 +1043,7 @@ void BufferCache::FinishReadback(const Readback& job) {
     if (use_direct) {
         if constexpr (BB_DIAGNOSTICS) BbStats::readback_paths[5].fetch_add(1, std::memory_order_relaxed);
         for (const auto& span : job.spans) {
-            memory->TryWriteBacking(std::bit_cast<u8*>(span.dst), span.src, span.size);
+            memory->TryWriteBacking(std::bit_cast<u8*>(span.address), span.source, span.size);
         }
     } else {
         for (const auto& copy : job.copies) {
@@ -970,7 +1058,7 @@ void BufferCache::FinishReadback(const Readback& job) {
         job.window, READBACK_WINDOW_SIZE, job.write_seq, [&] {
             if (use_direct) {
                 for (const auto& span : job.spans) {
-                    gpu_byte_map.Clear(span.dst, span.size);
+                    gpu_byte_map.Clear(span.address, span.size);
                 }
             } else {
                 for (const auto& copy : job.copies) {
@@ -1002,7 +1090,47 @@ void BufferCache::DropEarlyReadback(VAddr window) {
     }
 }
 
-void BufferCache::RecordEarlyReadbacks() {
+void BufferCache::InvalidateEarlyReadbacks(VAddr address, u64 size) {
+    std::erase_if(early_readbacks, [&](const EarlyReadback& early) {
+        if (address >= early.window + READBACK_WINDOW_SIZE || early.window >= address + size) {
+            return false;
+        }
+        staging_pool.FreeDeferred(early.staging);
+        return true;
+    });
+}
+
+void BufferCache::NoteReadbackDemand(VAddr window) {
+    const u64 slot = (window / READBACK_WINDOW_SIZE) & 4095;
+    hot_window[slot] = window;
+    hot_tick[slot] = scheduler.CurrentTick();
+}
+
+std::optional<BufferCache::EarlyReadback> BufferCache::TakeEarlyReadback(
+    VAddr window, VAddr arena_base, const DownloadCopies& copies) {
+    const auto it = std::ranges::find(early_readbacks, window, &EarlyReadback::window);
+    if (it == early_readbacks.end()) {
+        return std::nullopt;
+    }
+    const bool same = it->tick < scheduler.CurrentTick() && it->arena_base == arena_base &&
+                      it->write_seq == memory_tracker->GpuWriteSeq(window, READBACK_WINDOW_SIZE) &&
+                      std::ranges::equal(it->copies, copies, [](const auto& a, const auto& b) {
+                          return a.srcOffset == b.srcOffset && a.size == b.size;
+                      });
+    if (!same) {
+        staging_pool.FreeDeferred(it->staging);
+        early_readbacks.erase(it);
+        return std::nullopt;
+    }
+    EarlyReadback result = std::move(*it);
+    early_readbacks.erase(it);
+#ifdef __ANDROID__
+    BbAndroidPerf::prefetched_readback_hits.fetch_add(1, std::memory_order_relaxed);
+#endif
+    return result;
+}
+
+void BufferCache::RecordEarlyReadbacks(u64 tick) {
     if (!early_readback || (early_pending.empty() && early_readbacks.empty())) {
         return;
     }
@@ -1012,8 +1140,6 @@ void BufferCache::RecordEarlyReadbacks() {
         !Vulkan::DrawPipe::OnStageB()) {
         return;
     }
-    // Called from inside the submission: its tick was taken already.
-    const u64 tick = scheduler.CurrentTick() - 1;
     // Copies nobody read for a while.
     std::erase_if(early_readbacks, [&](const EarlyReadback& e) {
         if (tick - e.tick < 128) {
@@ -1023,7 +1149,20 @@ void BufferCache::RecordEarlyReadbacks() {
         return true;
     });
     std::vector<VAddr> keep_pending;
+#ifdef __ANDROID__
+    u32 scheduled = 0;
+#endif
     for (const VAddr window : early_pending) {
+#ifdef __ANDROID__
+        const u64 slot = (window / READBACK_WINDOW_SIZE) & 4095;
+        if (hot_window[slot] != window || tick + 1 - hot_tick[slot] >= 64) {
+            continue;
+        }
+        if (scheduled == 4 || early_readbacks.size() >= 16) {
+            keep_pending.push_back(window);
+            continue;
+        }
+#endif
         if (std::ranges::find(unrecorded_windows, window) != unrecorded_windows.end()) {
             keep_pending.push_back(window); // the draw that writes it is not recorded yet: copy at a later submission
             if constexpr (BB_DIAGNOSTICS) BbStats::readback_paths[10].fetch_add(1, std::memory_order_relaxed);
@@ -1052,6 +1191,15 @@ void BufferCache::RecordEarlyReadbacks() {
             copy.dstOffset += early.staging.offset;
         }
         runtime.CopyBuffer(arena, early.staging.buffer, early.copies);
+#ifdef __ANDROID__
+        ++scheduled;
+        u64 payload_bytes = 0;
+        for (const auto& copy : early.copies) {
+            payload_bytes += copy.size;
+        }
+        BbAndroidPerf::prefetched_readback.jobs.fetch_add(1, std::memory_order_relaxed);
+        BbAndroidPerf::prefetched_readback.bytes.fetch_add(payload_bytes, std::memory_order_relaxed);
+#endif
         early.write_seq = memory_tracker->GpuWriteSeq(window, READBACK_WINDOW_SIZE);
         early.tick = tick;
         early_readbacks.push_back(std::move(early));
@@ -1289,12 +1437,64 @@ void BufferCache::ApplyQueuedStores() {
     stores.clear();
 }
 
+BufferCache::StreamMapping BufferCache::MapStream(u64 size, u64 alignment) {
+#ifdef __ANDROID__
+    static const bool spill_enabled = [] {
+        const char* setting = std::getenv("BB_ANDROID_STREAM_SPILL");
+        return !(setting && setting[0] == '0');
+    }();
+    constexpr u64 spill_size = 8_MB;
+    if (spill_enabled && size <= spill_size) {
+        if (const auto [data, offset] = stream_buffer.Map(size, alignment, false); data) {
+            return {&stream_buffer, data, offset};
+        }
+        for (size_t i = 0; i < spill_buffers.size(); ++i) {
+            auto& spill = spill_buffers[i];
+            if (!spill && !(unavailable_spills & (size_t{1} << i))) {
+                auto candidate = std::make_unique<StreamBuffer>(
+                    instance, scheduler, MemoryType::Stream, spill_size);
+                if (candidate->mapped_data.empty()) {
+                    unavailable_spills |= size_t{1} << i;
+                    break;
+                }
+                spill = std::move(candidate);
+            }
+            if (spill) {
+                if (const auto [data, offset] = spill->Map(size, alignment, false); data) {
+                    BbAndroidPerf::stream_spill_bytes.fetch_add(size, std::memory_order_relaxed);
+                    BbAndroidPerf::stream_spills.fetch_add(1, std::memory_order_relaxed);
+                    return {spill.get(), data, offset};
+                }
+            }
+        }
+    }
+#endif
+    const auto [data, offset] = stream_buffer.Map(size, alignment);
+    ASSERT_MSG(data, "Failed to map {:#x} bytes in the stream buffer", size);
+    return {&stream_buffer, data, offset};
+}
+
+std::pair<const Buffer*, u64> BufferCache::CopyToStream(const void* source, u64 size,
+                                                       u64 alignment) {
+    const auto [buffer, data, offset] = MapStream(size, alignment);
+    std::memcpy(data, source, size);
+    buffer->Commit();
+    return {buffer, offset};
+}
+
 bool BufferCache::IsHostWrittenBuffer(const Buffer* buffer) const noexcept {
+#ifdef __ANDROID__
+    for (const auto& spill : spill_buffers) {
+        if (spill && buffer == spill.get()) {
+            return true;
+        }
+    }
+#endif
     return buffer == &stream_buffer;
 }
 
-std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 size,
-                                                        bool is_written, bool is_texel_buffer) {
+std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 size, bool is_written,
+                                                    bool is_texel_buffer, BufferRequest request) {
     BB_PIPE_CHECK("BufferCache::ObtainBuffer");
     BbStats::CheckCeConflict(device_addr, size, "a buffer binding");
     const bool stats = BufferStatsEnabled();
@@ -1302,8 +1502,13 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         PrintBufferStats();
         NoteHotUse(device_addr, size);
     }
-    // For read-only buffers use device local stream buffer to reduce renderpass breaks.
-    if (!is_written && size <= STREAM_THRESHOLD && !IsRegionGpuModified(device_addr, size)) {
+    // Small ordinary buffers can be copied from guest memory. Formatted buffers
+    // may instead read GPU-owned image texels or compression metadata: image
+    // writes are not reflected by the buffer memory tracker. They must reach
+    // SynchronizeMemoryFromImage even when the buffer range has no GPU writes.
+    if (request == BufferRequest::AllowStream && !is_written && !is_texel_buffer &&
+        size <= STREAM_THRESHOLD &&
+        !IsRegionGpuModified(device_addr, size)) {
         if (stats) {
             auto& region = Stats().regions[RegionKey(device_addr)];
             ++region.stream_count;
@@ -1311,24 +1516,22 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         }
         // bbport: the guest data is copied on a copy thread, started now; submission and
         // guest-visible fences wait for it (Scheduler::WaitHostCopies).
-        if (!stream_buffer.mapped_data.empty() &&
-            !BbToggle::Disabled(BbToggle::DeferredStreamCopies)) {
-            if (const auto offset = stream_buffer.Reserve(size, instance.UniformMinAlignment())) {
-                SmallGuestCopy({
-                    .run = &RunGuestCopy,
-                    .context = this,
-                    .source = device_addr,
-                    .destination = reinterpret_cast<u64>(stream_buffer.mapped_data.data() + *offset),
-                    .size = size,
-                    .extra = reinterpret_cast<u64>(static_cast<Buffer*>(&stream_buffer)),
-                });
-                return {&stream_buffer, *offset};
-            }
+        const auto [buffer, data, offset] = MapStream(size, instance.UniformMinAlignment());
+        if (!BbToggle::Disabled(BbToggle::DeferredStreamCopies)) {
+            buffer->CommitDeferred();
+            SmallGuestCopy({
+                .run = &RunGuestCopy,
+                .context = this,
+                .source = device_addr,
+                .destination = reinterpret_cast<u64>(data),
+                .size = size,
+                .extra = reinterpret_cast<u64>(static_cast<Buffer*>(buffer)),
+            });
+        } else {
+            memory->CopySparseMemory(device_addr, data, size);
+            buffer->Commit();
         }
-        const auto [data, offset] = stream_buffer.Map(size, instance.UniformMinAlignment());
-        memory->CopySparseMemory(device_addr, data, size);
-        stream_buffer.Commit();
-        return {&stream_buffer, offset};
+        return {buffer, offset};
     }
     const u64 first_block = device_addr >> block_shift;
     const u64 last_block = (device_addr + size - 1) >> block_shift;
@@ -1395,13 +1598,22 @@ void BufferCache::ProcessFaultBuffer() {
     fault_manager->ProcessFaultBuffer();
 }
 
-void BufferCache::SynchronizeDmaBuffers() {
-    for (const auto& range : resident_ranges) {
-        const u64 page = range.start >> (arena_page_bits - block_shift);
-        const VAddr device_addr = range.start << block_shift;
-        const u64 size = (range.end - range.start) << block_shift;
-        SynchronizeMemory(address_space[page], device_addr, size, false, false);
-    }
+bool BufferCache::SynchronizeDmaBuffers() {
+    bool needs_barrier = false;
+    ForEachDmaReadRange([&](const Buffer* arena, VAddr device_addr, u32 size) {
+        SynchronizeMemory(arena, device_addr, size, false, false);
+        // BDA loads do not have a normal buffer descriptor, but still consume
+        // transfer/compute output. Runtime also recognizes migrated sparse aliases.
+        needs_barrier |= runtime.IsBufferAccessed(arena, device_addr - arena->cpu_addr, size);
+    });
+    return needs_barrier;
+}
+
+void BufferCache::RecordDmaReads(vk::PipelineStageFlags2 stage) {
+    ForEachDmaReadRange([&](const Buffer* arena, VAddr device_addr, u32 size) {
+        runtime.AccessBuffer(arena, device_addr - arena->cpu_addr, size, stage,
+                             vk::AccessFlagBits2::eShaderRead);
+    });
 }
 
 std::string BufferCache::DescribeFault(u64 gpu_address) {
@@ -1646,7 +1858,9 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
     for (const auto& [upload_address, upload_size] : cpu_uploads) {
         texture_cache.RevokeCmaskForCpuUpload(upload_address, upload_size);
     }
-    if (is_texel_buffer && !is_written) {
+    if (is_texel_buffer) {
+        // A formatted writer may alias GPU-owned render-target pixels.
+        // Preserve the old image data before marking the new shader write.
         return SynchronizeMemoryFromImage(arena, device_addr, size);
     }
     return false;
@@ -1758,16 +1972,33 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
                         magic_enum::enum_name(*type));
         }
     }
-    // bbport: most texel buffers alias no image; remember misses until images change.
+    // Most texel buffers alias no registered image; only that absence is stable
+    // until the registry changes. Dirty/unmodified images can become readable
+    // after a render or copy without a registration or generation change.
     const u64 generation = texture_cache.RegistryGeneration();
-    auto& miss = image_miss_cache[((device_addr >> 6) ^ size * 0x9E3779B1u) % image_miss_cache.size()];
-    if (miss.address == device_addr && miss.size == size && miss.generation == generation &&
+    const u64 key = (device_addr >> 4) ^ (device_addr >> 15) ^ (device_addr >> 26);
+    auto& miss = image_miss_cache[key % image_miss_cache.size()];
+    if (miss.address == device_addr && miss.generation == generation &&
         !BbToggle::Disabled(BbToggle::TextureBindingMemo)) {
+        Vulkan::GraphicsForensics::Note(Vulkan::GraphicsForensics::Event::TexelMissMemoHit);
         return false;
     }
-    const ImageId image_id = texture_cache.FindImageFromRange(device_addr, size);
+    bool has_registered_image = false;
+    const ImageId image_id =
+        texture_cache.FindImageFromRange(device_addr, size, true, &has_registered_image,
+                                         "formatted-buffer GPU image readback");
     if (!image_id) {
-        miss = {device_addr, size, generation};
+        // Stencil has its own guest address but lives in the depth VkImage.
+        // Its placeholder is deliberately not a downloadable color/depth image.
+        if (has_registered_image &&
+            texture_cache.ReadStencilMemory(device_addr, size, arena, arena->Offset(device_addr))) {
+            Vulkan::GraphicsForensics::Note(Vulkan::GraphicsForensics::Event::StencilReadback);
+            return true;
+        }
+        if (!has_registered_image) {
+            // No registered image starts here, regardless of the requested span.
+            miss = {device_addr, generation};
+        }
         return false;
     }
     // bbport: the lookups above only read what the texture binding helper leaves alone; the
@@ -1784,8 +2015,13 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
         const u32 width = std::max(image.info.size.width >> mip, 1u);
         const u32 height = std::max(image.info.size.height >> mip, 1u);
         const u32 depth = std::max(image.info.size.depth >> mip, 1u);
-        if (arena_offset + mip_info.offset + mip_info.size > arena->size_bytes) {
-            break;
+        // Reject malformed mips instead of copying past the buffer range
+        // or returning success after silently truncating the image.
+        if (arena_offset > arena->size_bytes ||
+            mip_info.offset > size || mip_info.size > size - mip_info.offset ||
+            mip_info.offset > arena->size_bytes - arena_offset ||
+            mip_info.size > arena->size_bytes - arena_offset - mip_info.offset) {
+            return false;
         }
         buffer_copies.push_back(vk::BufferImageCopy{
             .bufferOffset = mip_info.offset,
@@ -1806,6 +2042,32 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
     }
     auto& tile_manager = texture_cache.GetTileManager();
     tile_manager.TileImage(image, buffer_copies, arena, arena_offset);
+    const u64 copies = Vulkan::GraphicsForensics::Note(
+        Vulkan::GraphicsForensics::Event::ImageReadback);
+    if (Vulkan::GraphicsForensics::Enabled() && copies <= 12) {
+        LOG_WARNING(Render_Vulkan,
+                    "GPU_FORENSICS image-to-buffer addr={:#x} requested={} image_bytes={} "
+                    "uid={} format={} dimensions={}x{} mips={} layers={} pitch={} tile={} "
+                    "copy_regions={} total={} (first 12 successful transfers)",
+                    device_addr, size, image.info.guest_size, image.image_uid,
+                    vk::to_string(image.info.pixel_format), image.info.size.width,
+                    image.info.size.height, image.info.resources.levels,
+                    image.info.resources.layers, image.info.pitch,
+                    static_cast<u32>(image.info.tile_mode), buffer_copies.size(), copies);
+    }
+    if (size <= STREAM_THRESHOLD) {
+        static std::atomic<u32> small_image_read_reports{};
+        if (small_image_read_reports.fetch_add(1, std::memory_order_relaxed) < 8) {
+            LOG_WARNING(Render_Vulkan,
+                        "Small texel buffer synchronized from GPU image: addr={:#x}, "
+                        "requested_bytes={}, image_bytes={}, uid={}, {} {}x{} pitch={} "
+                        "mips={} tile={} (first 8 small-image reads logged)",
+                        device_addr, size, image.info.guest_size, image.image_uid,
+                        vk::to_string(image.info.pixel_format), image.info.size.width,
+                        image.info.size.height, image.info.pitch, image.info.resources.levels,
+                        static_cast<u32>(image.info.tile_mode));
+        }
+    }
     return true;
 }
 

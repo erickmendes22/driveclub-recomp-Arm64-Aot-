@@ -28,6 +28,9 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 #include "video_core/texture_cache/texture_cache.h"
+#ifdef __ANDROID__
+#include "video_core/renderer_vulkan/vk_android_graphics_capture.h"
+#endif
 
 namespace Vulkan {
 
@@ -694,7 +697,8 @@ bool DriveAA::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool dlss) {
         device_info.shaderFloat16Enabled = instance.IsShaderFloat16Enabled();
         device_info.subgroupSizeControlEnabled = instance.IsSubgroupSizeControlEnabled();
         device_info.synchronization2Enabled = VK_TRUE;
-        device_info.shaderStorageImageWriteWithoutFormatEnabled = VK_TRUE;
+        device_info.shaderStorageImageWriteWithoutFormatEnabled =
+            instance.IsStorageImageWriteWithoutFormatEnabled();
         FfxVkPortableUpscaleCreateInfo create_info{};
         create_info.structSize = sizeof(create_info);
         // The game renders reversed Z with an infinite far plane.
@@ -718,11 +722,12 @@ bool DriveAA::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool dlss) {
             if (ffxVkPortableQueryDeviceCapabilities(instance.GetPhysicalDevice(), &caps) == FFX_VK_PORTABLE_OK) {
                 std::printf("Anti-aliasing: FSR 3 device check: prerequisites %d (compute queue %d, subgroup operations %d, "
                             "storage formats %d), subgroup size %u (%u to %u, size control %d), float16 %d; device "
-                            "float16 %d, size control %d\n",
+                            "float16 %d, size control %d, storage writes without format %d\n",
                             caps.fsr3ComputePrerequisites, caps.hasComputeQueue, caps.subgroupOperations,
                             caps.requiredFsr3StorageFormats, caps.subgroupSize, caps.minSubgroupSize,
                             caps.maxSubgroupSize, caps.subgroupSizeControl, caps.shaderFloat16,
-                            int(device_info.shaderFloat16Enabled), int(device_info.subgroupSizeControlEnabled));
+                            int(device_info.shaderFloat16Enabled), int(device_info.subgroupSizeControlEnabled),
+                            int(device_info.shaderStorageImageWriteWithoutFormatEnabled));
             }
             std::printf("Anti-aliasing: FSR 3 created %u images, %u buffers, %u shader modules, %u pipelines before it "
                         "stopped; %u Vulkan calls failed%s%s\n",
@@ -949,8 +954,19 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
     scheduler.EndRendering();
     runtime.Transit(&depth, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
                     vk::AccessFlagBits2::eShaderRead);
-    runtime.Transit(&color, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
-                    vk::AccessFlagBits2::eShaderRead);
+    vk::PipelineStageFlags2 color_stages = vk::PipelineStageFlagBits2::eComputeShader;
+    vk::AccessFlags2 color_access = vk::AccessFlagBits2::eShaderRead;
+#ifdef __ANDROID__
+    const auto fsr_capture = upscale && AndroidGraphicsCapture::TraceTarget()
+                                 ? AndroidGraphicsCapture::Trace() : nullptr;
+    const bool can_read_color = color.info.num_samples == 1 &&
+                                bool(color.usage_flags & vk::ImageUsageFlagBits::eTransferSrc);
+    if (fsr_capture && can_read_color) {
+        color_stages |= vk::PipelineStageFlagBits2::eTransfer;
+        color_access |= vk::AccessFlagBits2::eTransferRead;
+    }
+#endif
+    runtime.Transit(&color, vk::ImageLayout::eGeneral, color_stages, color_access);
     VideoCore::Image* output = output_id ? &texture_cache.GetImage(output_id) : nullptr;
     if (output) {
         runtime.Transit(output, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
@@ -1341,12 +1357,49 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
             BbSettings::Get().aa_failed = true;
             return;
         }
-        if (ffxVkPortableUpscaleContextRecordDispatch(context, &info) != FFX_VK_PORTABLE_OK) {
-            std::puts("Anti-aliasing: FSR 3 dispatch failed");
+#ifdef __ANDROID__
+        using CaptureStage = AndroidGraphicsCapture::Stage;
+        if (fsr_capture && fsr_capture->Reserve(CaptureStage::FsrInput)) {
+            if (can_read_color) {
+                fsr_capture->Read(CaptureStage::FsrInput, instance, scheduler, cmdbuf, color.GetImage(),
+                                  vk::ImageLayout::eGeneral, color_format, {w, h},
+                                  "FSR 3.1 color before reconstruction");
+                barrier(color.GetImage(), vk::ImageLayout::eGeneral,
+                        vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead,
+                        vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
+            } else {
+                fsr_capture->Skip(CaptureStage::FsrInput, "scene image cannot be copied to a buffer");
+            }
+        }
+        const auto timing = scheduler.BeginFsr31Timing();
+#endif
+        const auto recorded = ffxVkPortableUpscaleContextRecordDispatch(context, &info);
+#ifdef __ANDROID__
+        if (timing) scheduler.EndFsr31Timing(*timing);
+#endif
+        if (recorded != FFX_VK_PORTABLE_OK) {
+            std::printf("GPU_FSR31 dispatch failed: %s (%d)\n", PortableResultName(recorded), int(recorded));
             failed = true;
             BbSettings::Get().aa_failed = true;
             return;
         }
+#ifdef __ANDROID__
+        if (fsr_capture && fsr_capture->Reserve(CaptureStage::FsrOutput)) {
+            const vk::Image result{result_image};
+            barrier(result, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
+                    vk::AccessFlagBits2::eShaderWrite, vk::PipelineStageFlagBits2::eTransfer,
+                    vk::AccessFlagBits2::eTransferRead);
+            fsr_capture->Read(CaptureStage::FsrOutput, instance, scheduler, cmdbuf, result,
+                              vk::ImageLayout::eGeneral, vk::Format::eR16G16B16A16Sfloat, {ow, oh},
+                              "FSR 3.1 reconstructed color before HUD");
+            barrier(result, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eTransfer,
+                    vk::AccessFlagBits2::eTransferRead, all, rw);
+        }
+        if (upscale_frame_id == 0) {
+            std::printf("GPU_FSR31 recorded render=%ux%u output=%ux%u motion=%s stage=%s\n", w, h, ow, oh,
+                        has_dc_inputs ? "game-temporal" : "camera", upscale ? "before-hud" : "native-aa");
+        }
+#endif
         dispatched = true;
     }
     if (!dispatched) {

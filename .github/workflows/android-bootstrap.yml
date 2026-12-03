@@ -1,0 +1,536 @@
+name: Android Bionic ARM64 AOT
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'android/**'
+      - 'cpu/**'
+      - 'gpu/**'
+      - 'src/**'
+      - 'tests/test_guest_exit_native.cpp'
+      - 'tests/test_guest_exit_aot.c'
+      - 'tests/test_android_aot.cpp'
+      - 'tests/TestAotBootCoverage.java'
+      - 'tests/TestAotEntryCoverage.java'
+      - 'tests/test_aot_patch_trampoline.cpp'
+      - 'tests/make_aot_patch_fixture.py'
+      - 'tests/test_aot_masked_memory.c'
+      - 'tests/test_android_runtime_io.c'
+      - 'tests/test_runtime_memory.c'
+      - 'tests/test_runtime_services.c'
+      - 'tests/test_runtime_usbd.c'
+      - 'tests/test_runtime_thread_contracts.c'
+      - 'tests/test_runtime_modules.c'
+      - 'tests/test_runtime_capture.c'
+      - 'tests/test_runtime_live_streaming.c'
+      - 'tests/test_runtime_share_play.c'
+      - 'tests/test_runtime_companion.c'
+      - 'tests/test_runtime_np_offline.c'
+      - 'tests/test_runtime_facebook.c'
+      - 'tests/test_guest_setcontext.c'
+      - 'tests/guest_setcontext*'
+      - 'tests/test_image_codecs.cpp'
+      - 'tests/test_import_audit.py'
+      - 'tests/test_android_imports.cpp'
+      - 'tests/test_android_offline_services.cpp'
+      - 'tests/test_android_performance_options.cpp'
+      - 'tests/test_fsr_render_size.py'
+      - 'tests/test_gpu_performance.cpp'
+      - 'tests/test_vk_timeline_reuse.cpp'
+      - 'tests/test_android_draw_affinity.cpp'
+      - 'tests/test_gpu_present_results.cpp'
+      - 'tests/test_tiling_dispatch.cpp'
+      - 'tests/test_tiling_shader_bounds.py'
+      - 'tests/test_shader_atomic_minmax.cpp'
+      - 'tests/test_shader_specialization.cpp'
+      - 'tests/test_shader_memo.py'
+      - 'tests/test_pipeline_preload.py'
+      - 'tests/test_buffer_aliasing*'
+      - 'tests/test_dma*'
+      - 'tests/test_lighting_diagnostics.cpp'
+      - 'tests/test_compute_image_copy_roles.py'
+      - 'tests/test_image_readback_memo.py'
+      - 'tests/test_image_alias_policy.cpp'
+      - 'tests/test_vk_buffer_copy_span.cpp'
+      - 'tests/test_gpu_graphics_compat.cpp'
+      - 'tests/test_gpu_graphics_forensics.cpp'
+      - 'tests/test_buffer_sharp_postop.cpp'
+      - 'tests/test_shared_memory_barrier.cpp'
+      - 'tests/test_depth_form_copy_guard.py'
+      - 'tests/test_texel_buffer_stream.py'
+      - 'tests/test_bda_fault_atomic.cpp'
+      - 'tests/test_bda_fault_drain.py'
+      - 'tests/test_driver_runpath.py'
+      - 'tests/test_stencil_plane.py'
+      - 'tests/test_stencil_cache.py'
+      - 'tests/test_stencil_vulkan.cpp'
+      - 'tests/test_image_stencil_copy.py'
+      - 'tests/test_rendering_boundary*'
+      - 'tests/test_hle_thread.cpp'
+      - 'tests/test_android_prepare_options.cpp'
+      - 'tests/test_gpu_mapped_ranges.cpp'
+      - 'tests/fixtures/**'
+      - 'tools/audit-imports.py'
+      - 'tools/generate-setcontext.py'
+      - 'tools/generate-provider-cases.py'
+      - 'tools/test_intro_pacing.cpp'
+      - 'launcher/prepare.*'
+      - 'tests/test_update_metadata.cpp'
+      - '.github/workflows/android-bootstrap.yml'
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test shared metadata reader
+        run: |
+          c++ -std=c++20 tests/test_update_metadata.cpp launcher/prepare.cpp -o /tmp/test-metadata
+          /tmp/test-metadata
+      - name: Test Android performance identity and actual presentation metrics
+        run: |
+          python3 tests/test_fsr_render_size.py
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror tests/test_android_prepare_options.cpp -o /tmp/test-android-prepare-options
+          /tmp/test-android-prepare-options
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror tests/test_android_performance_options.cpp -o /tmp/test-performance-options
+          /tmp/test-performance-options
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror tests/test_gpu_performance.cpp gpu/shim/bbport_performance.cpp -pthread -o /tmp/test-gpu-performance
+          /tmp/test-gpu-performance
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread tests/test_vk_timeline_reuse.cpp -o /tmp/test-vk-timeline-reuse
+          /tmp/test-vk-timeline-reuse
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror tests/test_android_draw_affinity.cpp -o /tmp/test-android-draw-affinity
+          /tmp/test-android-draw-affinity
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -Igpu/shim tools/test_intro_pacing.cpp -o /tmp/test-intro-pacing
+          /tmp/test-intro-pacing
+      - name: Test native file, input and memory contracts
+        run: |
+          cc -std=c11 -D__ANDROID__ -DDRIVECLUB_ANDROID_RUNTIME=1 -I. -Isrc tests/test_android_runtime_io.c src/runtime_file.c src/runtime_pad_android.c -pthread -lm -o /tmp/test-android-io
+          /tmp/test-android-io
+          cc -std=c11 -O2 -Wall -Wextra -Werror -Isrc tests/test_aot_masked_memory.c -o /tmp/test-aot-masked
+          /tmp/test-aot-masked
+          cc -std=c11 -O2 -ffunction-sections -fdata-sections -pthread tests/test_runtime_memory.c -Wl,--gc-sections -o /tmp/test-runtime-memory
+          /tmp/test-runtime-memory
+      - name: Test texture conversion bounds and emitted shader atomic behavior
+        run: |
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror tests/test_tiling_dispatch.cpp -o /tmp/test-tiling-dispatch
+          /tmp/test-tiling-dispatch
+          python3 tests/test_tiling_shader_bounds.py
+          python3 tests/test_compute_image_copy_roles.py
+          python3 tests/test_image_readback_memo.py
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror -Igpu/shadps4 tests/test_image_alias_policy.cpp -o /tmp/test-image-alias-policy
+          /tmp/test-image-alias-policy
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror -Igpu/shadps4 tests/test_vk_buffer_copy_span.cpp -o /tmp/test-vk-buffer-copy-span
+          /tmp/test-vk-buffer-copy-span
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror -Igpu/shadps4 tests/test_gpu_graphics_compat.cpp -o /tmp/test-gpu-graphics-compat
+          /tmp/test-gpu-graphics-compat
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror -Igpu/shadps4 tests/test_gpu_graphics_forensics.cpp -o /tmp/test-gpu-graphics-forensics
+          /tmp/test-gpu-graphics-forensics
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror -Igpu/shadps4 tests/test_buffer_sharp_postop.cpp -o /tmp/test-buffer-sharp-postop
+          /tmp/test-buffer-sharp-postop
+          python3 tests/test_texel_buffer_stream.py
+          python3 tests/test_bda_fault_drain.py
+          c++ -std=c++20 -O1 -Wall -Wextra -Werror -Igpu/third_party/sirit/include -Igpu/third_party/sirit/src -Igpu/third_party/sirit/externals/SPIRV-Headers/include tests/test_bda_fault_atomic.cpp gpu/third_party/sirit/src/sirit.cpp gpu/third_party/sirit/src/instructions/*.cpp -o /tmp/test-bda-fault-atomic
+          /tmp/test-bda-fault-atomic out/bda-fault-shader
+          c++ -std=c++20 -O1 -Wall -Wextra -Werror -Igpu/third_party/sirit/include -Igpu/third_party/sirit/src -Igpu/third_party/sirit/externals/SPIRV-Headers/include tests/test_shader_atomic_minmax.cpp gpu/third_party/sirit/src/sirit.cpp gpu/third_party/sirit/src/instructions/*.cpp -o /tmp/test-shader-atomic-minmax
+          /tmp/test-shader-atomic-minmax out/atomic-shaders
+      - name: Test service, content, dialog, RTC and USB contracts
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -pthread -I. tests/test_runtime_services.c src/runtime.c src/runtime_services.c src/runtime_ss.c src/runtime_content.c src/runtime_rtc.c src/runtime_file.c src/runtime_cpu.c src/runtime_low_memory.c -Wl,--gc-sections -o /tmp/test-runtime-services
+          /tmp/test-runtime-services
+          cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -pthread -I. tests/test_runtime_usbd.c src/runtime.c src/runtime_usbd.c src/runtime_low_memory.c -Wl,--gc-sections -o /tmp/test-runtime-usbd
+          /tmp/test-runtime-usbd
+          cc -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -ffunction-sections -fdata-sections -I. tests/test_runtime_capture.c src/runtime_capture.c src/runtime.c -Wl,--gc-sections -pthread -o /tmp/test-runtime-capture
+          /tmp/test-runtime-capture
+      - name: Test offline streaming, sharing and unavailable online services
+        run: |
+          cc -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -I. tests/test_runtime_live_streaming.c src/runtime_live_streaming.c src/runtime.c -Wl,--gc-sections,--wrap=calloc,--wrap=free -pthread -o /tmp/test-runtime-live-streaming
+          /tmp/test-runtime-live-streaming
+          cc -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -I. tests/test_runtime_share_play.c src/runtime_share_play.c src/runtime.c -Wl,--gc-sections,--wrap=calloc,--wrap=free -pthread -o /tmp/test-runtime-share-play
+          /tmp/test-runtime-share-play
+          cc -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -I. tests/test_runtime_companion.c src/runtime_companion.c src/runtime.c -Wl,--gc-sections -pthread -o /tmp/test-runtime-companion
+          /tmp/test-runtime-companion
+          cc -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -I. tests/test_runtime_np_offline.c src/runtime_np_offline.c src/runtime.c -Wl,--gc-sections -pthread -o /tmp/test-runtime-np-offline
+          /tmp/test-runtime-np-offline
+          cc -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -I. tests/test_runtime_facebook.c src/runtime_facebook.c src/runtime.c -Wl,--gc-sections -pthread -o /tmp/test-runtime-facebook
+          /tmp/test-runtime-facebook
+      - name: Test guest context restoration and verify generated instructions
+        run: |
+          python3 tools/generate-setcontext.py --check
+          python3 tools/generate-setcontext.py --fixture --check
+          cc -std=c11 -O2 -Wall -Wextra -I. -Isrc tests/test_guest_setcontext.c src/runtime_cpu.c src/runtime_low_memory.c -pthread -o /tmp/test-guest-setcontext
+          /tmp/test-guest-setcontext
+      - name: Test thread cleanup and linked module lifecycle
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections -I. -Isrc tests/test_runtime_thread_contracts.c src/runtime_cpu.c src/runtime_low_memory.c -Wl,--gc-sections -Wl,--wrap=nanosleep -pthread -o /tmp/test-runtime-threads
+          /tmp/test-runtime-threads
+          cc -std=c11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections -I. -Isrc tests/test_runtime_modules.c -Wl,--gc-sections -pthread -lm -o /tmp/test-runtime-modules
+          /tmp/test-runtime-modules
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -Igpu/shim tests/test_hle_thread.cpp -o /tmp/test-hle-thread
+          /tmp/test-hle-thread
+      - name: Test import auditing with synthetic metadata and public providers
+        run: |
+          python3 tests/test_import_audit.py
+      - name: Test control and shutdown hooks with a synthetic x86 image
+        run: |
+          mkdir -p out/exit-regression
+          for source in src/runtime_exit.c src/runtime_cpu.c src/runtime_low_memory.c src/runtime_memory.c; do
+            cc -std=c11 -O2 -Wall -Wextra -ffunction-sections -fdata-sections -I. -c "$source" -o "out/exit-regression/$(basename "${source%.c}").o"
+          done
+          c++ -std=c++20 -O2 -ffunction-sections -fdata-sections tests/test_guest_exit_native.cpp out/exit-regression/*.o -Wl,--gc-sections -Wl,--wrap=guest_cpu_call -pthread -o out/exit-regression/test-exit
+          out/exit-regression/test-exit
+      - name: Test AOT shutdown hooks without guest code mutation
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -pthread -I. tests/test_guest_exit_aot.c -Wl,--gc-sections -o /tmp/test-guest-exit-aot
+          /tmp/test-guest-exit-aot
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - name: Verify boot image executable padding and mandatory AOT entry coverage
+        run: |
+          mkdir -p out/aot-coverage-test
+          javac -d out/aot-coverage-test android/src/main/java/org/driveclub/port/AotBootImage.java android/src/main/java/org/driveclub/port/AotEntryCoverage.java tests/TestAotBootCoverage.java tests/TestAotEntryCoverage.java
+          java -cp out/aot-coverage-test org.driveclub.port.TestAotBootCoverage
+          java -cp out/aot-coverage-test org.driveclub.port.TestAotEntryCoverage
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-35 build-tools;35.0.0 ndk;29.0.14206865 cmake;3.31.6'
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build pkg-config spirv-tools libvulkan-dev mesa-vulkan-drivers
+          spirv-val --target-env vulkan1.3 out/atomic-shaders/min.spv
+          spirv-val --target-env vulkan1.3 out/atomic-shaders/max.spv
+          spirv-val --target-env vulkan1.3 out/bda-fault-shader/bda-fault.spv
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror tests/test_gpu_present_results.cpp gpu/shim/bbport_performance.cpp -pthread -o /tmp/test-gpu-present-results
+          /tmp/test-gpu-present-results
+      - uses: actions/cache@v4
+        id: native-dependencies
+        with:
+          path: |
+            out/android-gpu/source
+            out/android-gpu/prefix
+            out/android-gpu/host
+          key: android-bionic-aot-r29-${{ hashFiles('android/tools/fetch-gpu-deps.sh') }}
+          restore-keys: |
+            android-bionic-aot-r29-
+      - name: Cross-compile Driveclub loader and HLE for Bionic
+        run: ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865" android/tools/build-runtime-core.sh
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            out/pkg-tests
+            out/android-pkg
+          key: android-pkg-rust185-arm64-${{ hashFiles('android/pkg/**', 'android/tools/build-pkg.sh') }}
+      - name: Test PKG extraction and build the ARM64 installer
+        run: |
+          bash android/tools/build-pkg.sh --test-only
+          ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865" bash android/tools/build-pkg.sh --abi arm64-v8a
+      - name: Bundle the pinned Turnip Gen8 V39-patched driver
+        run: python3 android/tools/fetch-turnip.py
+      - name: Build renderer dependencies for Android Bionic
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865"
+          export CMAKE_BUILD_PARALLEL_LEVEL=2
+          mkdir -p out/build-logs
+          set -o pipefail
+          android/tools/fetch-gpu-deps.sh 2>&1 | tee out/build-logs/gpu-dependencies.txt
+      - name: Cache successful native dependencies before the APK link
+        uses: actions/cache/save@v4
+        if: steps.native-dependencies.outputs.cache-hit != 'true'
+        with:
+          path: |
+            out/android-gpu/source
+            out/android-gpu/prefix
+            out/android-gpu/host
+          key: android-bionic-aot-r29-${{ hashFiles('android/tools/fetch-gpu-deps.sh') }}
+      - name: Test selected Vulkan dispatch and driver switching
+        run: bash android/tools/test-vulkan-dispatch.sh
+      - name: Test driver RUNPATH compatibility and private installation
+        run: python3 tests/test_driver_runpath.py --driver-zip out/android-driver/source/Turnip_Gen8_V39_Patched.zip
+      - name: Test shader LDS synchronization and depth-copy fallback
+        run: |
+          c++ -std=c++20 -O1 -ffunction-sections -fdata-sections -DFMT_HEADER_ONLY -Iout/android-gpu/prefix/include -Igpu/shim -Igpu/shadps4 -Igpu/third_party/magic_enum/include tests/test_shared_memory_barrier.cpp gpu/shadps4/shader_recompiler/ir/{basic_block,microinstruction,ir_emitter,value,opcodes,type}.cpp gpu/shadps4/shader_recompiler/ir/passes/shared_memory_barrier_pass.cpp -Wl,--gc-sections -o out/test-shared-memory-barrier
+          out/test-shared-memory-barrier
+          python3 tests/test_depth_form_copy_guard.py --vulkan-headers out/android-gpu/prefix/include
+      - name: Test physical mappings and sparse PRT coverage
+        run: |
+          c++ -std=c++20 -O2 -Wall -Wextra -Iout/android-gpu/prefix/include tests/test_gpu_mapped_ranges.cpp -o out/test-gpu-mapped-ranges
+          out/test-gpu-mapped-ranges
+      - name: Test buffer aliases and shader cache specialization
+        run: |
+          python3 tests/test_buffer_aliasing.py --vulkan-headers out/android-gpu/prefix/include
+          c++ -std=c++20 -O1 -DFMT_HEADER_ONLY -Iout/android-gpu/prefix/include -Igpu/shim -Igpu/shadps4 -Igpu/third_party/magic_enum/include tests/test_shader_specialization.cpp gpu/shadps4/video_core/amdgpu/pixel_format.cpp -o out/test-shader-specialization
+          out/test-shader-specialization
+          python3 tests/test_shader_memo.py
+          python3 tests/test_pipeline_preload.py
+          python3 tests/test_dma_buffer_reads.py
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror -Igpu/shadps4 tests/test_lighting_diagnostics.cpp -o out/test-lighting-diagnostics
+          out/test-lighting-diagnostics
+      - name: Test separate stencil layout, transfers and cache coherence
+        run: |
+          python3 tests/test_stencil_plane.py --vulkan-headers out/android-gpu/prefix/include
+          python3 tests/test_stencil_cache.py
+          python3 tests/test_image_stencil_copy.py --vulkan-headers out/android-gpu/prefix/include
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror tests/test_stencil_vulkan.cpp -lvulkan -o out/test-stencil-vulkan
+          out/test-stencil-vulkan
+      - name: Test production scheduler rendering boundaries
+        run: |
+          python3 tests/test_rendering_boundary.py --vulkan-headers out/android-gpu/prefix/include
+      - name: Stage the pinned local ARM64 AOT compiler
+        run: bash android/tools/stage-aot-compiler.sh
+      - name: Build the main Driveclub ARM64 AOT APK
+        working-directory: android
+        run: |
+          rm -f build/outputs/apk/debug/*.apk
+          ./gradlew assembleDebug -PdriveclubCpu=aot
+      - name: Verify packaged AOT runtime and local compiler
+        run: |
+          python3 android/tools/verify-apk.py android/build/outputs/apk/debug/*.apk --expect-cpu aot
+          mkdir -p out/android-apk/ci
+          cp android/build/outputs/apk/debug/*.apk out/android-apk/ci/Driveclub-Android-AOT-arm64-ci.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: driveclub-android-aot-arm64-ci
+          path: out/android-apk/ci/Driveclub-Android-AOT-arm64-ci.apk
+          if-no-files-found: error
+      - name: Extract the packaged AOT backend for the ARM64 execution test
+        run: |
+          mkdir -p out/aot-test
+          unzip -j android/build/outputs/apk/debug/*.apk 'lib/arm64-v8a/libbbcpu.so' 'lib/arm64-v8a/libc++_shared.so' 'lib/arm64-v8a/libdriveclub_game.so' 'lib/arm64-v8a/libdriveclub_vulkan.so' -d out/aot-test
+          "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror -shared -fPIC -DDRIVECLUB_AOT_TEST_UNIT=1 tests/test_android_aot.cpp -o out/aot-test/libtest-units.so
+          "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang" -std=c11 -O2 -Wall -Wextra -Werror -c src/runtime_low_memory.c -o out/aot-test/low-memory.o
+          "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror tests/test_android_aot.cpp out/aot-test/low-memory.o -Lout/aot-test -lbbcpu -ldl -o out/aot-test/test-aot
+          "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror tests/test_aot_patch_trampoline.cpp out/aot-test/low-memory.o -Lout/aot-test -lbbcpu -ldl -o out/aot-test/test-patch-trampoline
+          rm out/aot-test/low-memory.o
+          unzip -j android/build/outputs/apk/debug/*.apk 'lib/arm64-v8a/libbbrecomp.so' -d out/aot-test
+          mkdir -p out/aot-test/bundle
+          unzip -j android/build/outputs/apk/debug/*.apk 'assets/aot/bundle/*' -d out/aot-test/bundle
+          python3 tests/make_aot_patch_fixture.py out/aot-test/patch-fixture
+          java -cp out/aot-coverage-test org.driveclub.port.TestAotBootCoverage --fixture out/aot-test/patch-fixture
+          cp -r out/aot-coverage-test/org out/aot-test/
+          "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 tests/test_android_imports.cpp -ldl -o out/aot-test/test-imports
+          "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror tests/test_android_offline_services.cpp -ldl -o out/aot-test/test-offline-services
+          "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror tests/test_android_performance_options.cpp -o out/aot-test/test-performance-options
+          "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror tests/test_gpu_performance.cpp gpu/shim/bbport_performance.cpp -pthread -o out/aot-test/test-gpu-performance
+          "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror tests/test_gpu_present_results.cpp gpu/shim/bbport_performance.cpp -pthread -o out/aot-test/test-gpu-present-results
+          "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror tests/test_tiling_dispatch.cpp -o out/aot-test/test-tiling-dispatch
+          "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Werror -pthread -Igpu/shim tests/test_hle_thread.cpp -o out/aot-test/test-hle-thread
+          "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++" -std=c++20 -O2 -Wall -Wextra -Igpu/shadps4 -Iout/android-gpu/prefix/include tests/test_image_codecs.cpp gpu/bbnet/jpeg_dec.cpp gpu/bbnet/png_enc.cpp out/android-gpu/prefix/lib/libpng16.a -lz -o out/aot-test/test-image-codecs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bionic-aot-test
+          path: out/aot-test/
+      # The original release key must remain outside this public repository.
+      # Configure these repository secrets only with the existing PKCS#12 key.
+      - name: Sign AOT APK with the original Driveclub certificate when configured
+        id: aot-sign
+        env:
+          DRIVECLUB_KEYSTORE_B64: ${{ secrets.DRIVECLUB_KEYSTORE_B64 }}
+          DRIVECLUB_KEYSTORE_PASSWORD: ${{ secrets.DRIVECLUB_KEYSTORE_PASSWORD }}
+        run: |
+          if [[ -z "$DRIVECLUB_KEYSTORE_B64" && -z "$DRIVECLUB_KEYSTORE_PASSWORD" ]]; then
+            echo "::notice::Original signing key is not configured in CI; the CI APK must be signed externally before updating installed Driveclub."
+            exit 0
+          fi
+          : "${DRIVECLUB_KEYSTORE_B64:?Missing original PKCS12 signing key}"
+          : "${DRIVECLUB_KEYSTORE_PASSWORD:?Missing original keystore password}"
+          umask 077
+          key="$(mktemp "$RUNNER_TEMP/driveclub-key.XXXXXX.p12")"
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$DRIVECLUB_KEYSTORE_B64" | base64 --decode > "$key"
+          signer="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          mkdir -p out/android-apk/signed
+          apk=out/android-apk/signed/Driveclub-Android-AOT-arm64.apk
+          "$signer" sign --ks "$key" --ks-type PKCS12 --ks-key-alias driveclub-android --ks-pass env:DRIVECLUB_KEYSTORE_PASSWORD --key-pass env:DRIVECLUB_KEYSTORE_PASSWORD --out "$apk" out/android-apk/ci/Driveclub-Android-AOT-arm64-ci.apk
+          "$signer" verify --verbose --print-certs "$apk" | tee out/android-apk/signed/certificate.txt
+          grep -Fxq 'Signer #1 certificate SHA-256 digest: 46068ca7ce4ba21906c06b1b65cbf28ca0dcbbfd16406e67a83c66ecc943eb5b' out/android-apk/signed/certificate.txt
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: steps.aot-sign.outputs.signed == 'true'
+        with:
+          name: driveclub-android-aot-arm64-signed
+          path: |
+            out/android-apk/signed/Driveclub-Android-AOT-arm64.apk
+            out/android-apk/signed/certificate.txt
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: driveclub-native-build-logs
+          path: out/build-logs/
+
+  rendering-sync:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install software Vulkan and host build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build python3 libvulkan-dev mesa-vulkan-drivers
+      - uses: actions/cache@v4
+        id: validation-layer
+        with:
+          path: out/validation-layer/prefix
+          key: vulkan-syncval-ubuntu2404-x64-${{ hashFiles('android/tools/fetch-validation-layer.sh') }}
+      - name: Build the pinned layer with render-instance hazard validation
+        run: |
+          set -o pipefail
+          mkdir -p out/rendering-sync
+          bash android/tools/fetch-validation-layer.sh 2>&1 | tee out/rendering-sync/layer-build.txt
+      - name: Cache the verified host layer before the regression test
+        uses: actions/cache/save@v4
+        if: steps.validation-layer.outputs.cache-hit != 'true'
+        with:
+          path: out/validation-layer/prefix
+          key: vulkan-syncval-ubuntu2404-x64-${{ hashFiles('android/tools/fetch-validation-layer.sh') }}
+      - name: Validate real Vulkan rendering dependencies and GPU contents
+        run: |
+          set -o pipefail
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -Iout/validation-layer/prefix/include tests/test_rendering_boundary_vulkan.cpp -lvulkan -o out/test-rendering-boundary-vulkan
+          VK_LAYER_PATH="$PWD/out/validation-layer/prefix/share/vulkan/explicit_layer.d" LD_LIBRARY_PATH="$PWD/out/validation-layer/prefix/lib" out/test-rendering-boundary-vulkan 2>&1 | tee out/rendering-sync/results.txt
+      - name: Validate production buffer copies against real aliased Vulkan memory
+        run: |
+          set -o pipefail
+          python3 tests/test_buffer_aliasing.py --emit-runtime out/rendering-sync/buffer_alias_runtime.inc --emit-flush
+          c++ -std=c++20 -O1 -Wall -Wextra -Werror -Wno-unknown-pragmas -pthread -isystem out/validation-layer/prefix/include -Igpu/shadps4 -Iout/rendering-sync tests/test_buffer_aliasing_vulkan.cpp gpu/shadps4/video_core/renderer_vulkan/vk_barrier_tracker.cpp -lvulkan -o out/test-buffer-aliasing-vulkan
+          VK_LAYER_PATH="$PWD/out/validation-layer/prefix/share/vulkan/explicit_layer.d" LD_LIBRARY_PATH="$PWD/out/validation-layer/prefix/lib" out/test-buffer-aliasing-vulkan 2>&1 | tee out/rendering-sync/buffer-aliasing.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: driveclub-rendering-sync-validation
+          path: out/rendering-sync/
+
+  launcher:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-35 build-tools;35.0.0 ndk;29.0.14206865 cmake;3.31.6'
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            out/pkg-tests
+            out/android-pkg
+          key: android-pkg-rust185-x86_64-${{ hashFiles('android/pkg/**', 'android/tools/build-pkg.sh') }}
+      - name: Prepare driver assets and the emulator PKG installer
+        run: |
+          python3 android/tools/fetch-turnip.py
+          bash android/tools/build-pkg.sh --fixtures
+          ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865" bash android/tools/build-pkg.sh --abi x86_64
+      - name: Build emulator test APK
+        run: ./gradlew assembleDebug assembleDebugAndroidTest -PlauncherTestAbi=x86_64
+        working-directory: android
+      - name: Enable emulator acceleration
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Exercise launcher on Android 15
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          script: bash android/smoke-launcher.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: driveclub-launcher-preview
+          path: out/launcher-preview/
+
+  aot-runtime:
+    needs: apk
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: bionic-aot-test
+          path: aot-test
+      - name: Prepare official Android 11 Bionic runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y e2fsprogs
+          python3 android/tools/fetch-bionic-runtime.py --output out/android-bionic --platform-libraries
+      - name: Execute synthetic AOT units with the actual packaged Bionic backend
+        run: |
+          set -o pipefail
+          chmod +x aot-test/test-aot
+          python3 android/tools/run-bionic-test.py --runtime out/android-bionic aot-test/test-aot "$PWD/aot-test/libtest-units.so" 2>&1 | tee aot-test/validation.txt
+      - name: Recompile and execute real patched x86-64 code using the APK compiler and runtime
+        run: |
+          set -euo pipefail
+          fixture="$PWD/aot-test/patch-fixture"
+          chmod +x aot-test/libbbrecomp.so aot-test/test-patch-trampoline
+          entries=$(paste -sd, "$fixture/required.txt")
+          python3 android/tools/run-bionic-test.py --runtime out/android-bionic aot-test/libbbrecomp.so \
+            --boot "$fixture/boot5.bin" --elf "$fixture/eboot.elf" --prx-dir "$fixture" \
+            --target aarch64 --host armv8.2 --resume-entries --no-callee-saved -O2 --no-nice --jobs 2 --shards 2 \
+            --variants "$fixture/hooks.txt" \
+            --bundle-dir "$PWD/aot-test/bundle" --so "$fixture/libfixture.so" \
+            --extra-entries "$fixture/required.txt" --check-entries "$entries" --dump-units "$fixture/unit-map.txt" \
+            --stats "$fixture/compile.txt" 2>&1 | tee aot-test/compiler-patch-validation.txt
+          java -cp aot-test org.driveclub.port.TestAotBootCoverage --verify "$fixture"
+          python3 android/tools/run-bionic-test.py --runtime out/android-bionic aot-test/test-patch-trampoline \
+            "$fixture/libfixture.so" "$fixture/runtime-image.bin" "$(cat "$fixture/entry.txt")" 2>&1 | tee aot-test/patch-execution-validation.txt
+      - name: Check declared public providers against the linked APK library
+        run: |
+          set -o pipefail
+          chmod +x aot-test/test-imports
+          python3 android/tools/run-bionic-test.py --runtime out/android-bionic aot-test/test-imports | tee aot-test/import-validation.txt
+      - name: Execute JPEG and PNG codec contracts on Bionic ARM64
+        run: |
+          set -o pipefail
+          chmod +x aot-test/test-image-codecs
+          python3 android/tools/run-bionic-test.py --runtime out/android-bionic aot-test/test-image-codecs | tee aot-test/codec-validation.txt
+      - name: Execute offline service contracts in the actual APK library
+        run: |
+          set -o pipefail
+          chmod +x aot-test/test-offline-services
+          python3 android/tools/run-bionic-test.py --runtime out/android-bionic aot-test/test-offline-services | tee aot-test/offline-service-validation.txt
+      - name: Execute performance configuration and frame measurements on Bionic ARM64
+        run: |
+          set -o pipefail
+          chmod +x aot-test/test-performance-options aot-test/test-gpu-performance
+          python3 android/tools/run-bionic-test.py --runtime out/android-bionic aot-test/test-performance-options | tee aot-test/performance-options-validation.txt
+          python3 android/tools/run-bionic-test.py --runtime out/android-bionic aot-test/test-gpu-performance | tee aot-test/performance-metrics-validation.txt
+          chmod +x aot-test/test-gpu-present-results
+          python3 android/tools/run-bionic-test.py --runtime out/android-bionic aot-test/test-gpu-present-results | tee aot-test/presentation-validation.txt
+          chmod +x aot-test/test-tiling-dispatch
+          python3 android/tools/run-bionic-test.py --runtime out/android-bionic aot-test/test-tiling-dispatch | tee aot-test/tiling-dispatch-validation.txt
+      - name: Exercise decoder self-join and concurrent player shutdown on Bionic ARM64
+        run: |
+          set -o pipefail
+          chmod +x aot-test/test-hle-thread
+          python3 android/tools/run-bionic-test.py --runtime out/android-bionic aot-test/test-hle-thread | tee aot-test/hle-thread-validation.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bionic-aot-validation
+          path: |
+            aot-test/validation.txt
+            aot-test/import-validation.txt
+            aot-test/codec-validation.txt
+            aot-test/offline-service-validation.txt
+            aot-test/performance-options-validation.txt
+            aot-test/performance-metrics-validation.txt
+            aot-test/hle-thread-validation.txt
+            aot-test/compiler-patch-validation.txt
+            aot-test/patch-execution-validation.txt

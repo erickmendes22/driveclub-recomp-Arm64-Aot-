@@ -307,7 +307,7 @@ bool FileHas(const std::wstring& path, const char* text) {
 bool IsDriveClub(const std::wstring& sfo) { return FileHas(sfo, "CUSA00093") || FileHas(sfo, "CUSA00003"); }
 
 // The base game dump has an eboot.bin and an sce_sys\param.sfo too, so the update folder is told apart by what
-// the base game has and it does not (game000.dat) and by its version (01.28 in param.sfo).
+// the base game has and it does not (game000.dat) and by the build marker in eboot.bin.
 void CheckFolders() {
   // A dump that already is version 1.28 in one folder (game000.dat next to the 1.28 eboot.bin) serves as
   // both: the update field may stay empty or name the same folder.
@@ -341,7 +341,7 @@ std::wstring FolderProblem(int which) {
     if (base) return L"This folder holds the base game. If your dump is already version 1.28 in this one folder, choose the same folder for both fields. Otherwise choose the v1.28 update folder here.";
     if (!eboot || !sfo) return L"Not the update: no eboot.bin and sce_sys here. If it is a parent folder, open it and choose the folder inside.";
     if (!IsDriveClub(p + L"\\sce_sys\\param.sfo")) return L"This is another game, not DriveClub (CUSA00093 or CUSA00003). Choose the DriveClub v1.28 update.";
-    return L"This update is not version 1.28 (its sce_sys\\param.sfo has another version). Choose the v1.28 update dump.";
+    return L"eboot.bin does not identify itself as Driveclub version 1.28. Choose the v1.28 update dump.";
   }
   if (eboot && !base) return L"This is the update, not the base game. Choose the base game folder here (it contains game000.dat).";
   if (base && !IsDriveClub(p + L"\\sce_sys\\param.sfo")) return L"This is another game, not DriveClub (CUSA00093 or CUSA00003). Choose the DriveClub base game folder.";

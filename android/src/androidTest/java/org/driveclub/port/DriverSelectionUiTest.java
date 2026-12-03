@@ -1,0 +1,154 @@
+package org.driveclub.port;
+
+import android.app.Activity;
+import android.app.Instrumentation;
+import android.content.Intent;
+import android.net.Uri;
+import android.os.SystemClock;
+import android.test.ActivityInstrumentationTestCase2;
+import android.view.KeyEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.widget.Button;
+import java.io.File;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
+
+/** Exercise the real launcher controls and cancellation of the Android file picker. */
+public final class DriverSelectionUiTest extends ActivityInstrumentationTestCase2<PortActivity> {
+    public DriverSelectionUiTest() { super(PortActivity.class); }
+
+    public void testDriverPickerCancelPreservesSelectionAndInstalledListOpens() throws Exception {
+        PortActivity activity = getActivity();
+        PerformanceTestSupport ui = new PerformanceTestSupport(getInstrumentation());
+        String previous = DriverManager.selected(activity);
+        AtomicReference<Intent> opened = new AtomicReference<>();
+        Instrumentation.ActivityMonitor picker = new Instrumentation.ActivityMonitor() {
+            @Override public Instrumentation.ActivityResult onStartActivity(Intent intent) {
+                if (!Intent.ACTION_OPEN_DOCUMENT.equals(intent.getAction())) return null;
+                opened.set(new Intent(intent));
+                return new Instrumentation.ActivityResult(Activity.RESULT_CANCELED, null);
+            }
+        };
+        getInstrumentation().addMonitor(picker);
+        try {
+            ui.onUi(() -> {
+                View system = described(activity.getWindow().getDecorView(), "Sistema");
+                assertNotNull("System tab must be available", system);
+                assertTrue(system.performClick());
+                Button add = button(activity.getWindow().getDecorView(), "Adicionar driver (.zip)");
+                assertNotNull("Custom driver import must be exposed in the graphics card", add);
+                assertTrue(add.isEnabled());
+                assertTrue(add.performClick());
+            });
+            getInstrumentation().waitForIdleSync();
+            Intent intent = opened.get();
+            assertNotNull("Add driver must open the Android document picker", intent);
+            assertTrue(intent.hasCategory(Intent.CATEGORY_OPENABLE));
+            assertEquals("ZIP providers may report application/octet-stream", "*/*", intent.getType());
+            assertTrue((intent.getFlags() & Intent.FLAG_GRANT_READ_URI_PERMISSION) != 0);
+            assertEquals("Cancelling the picker must retain the selected driver", previous, DriverManager.selected(activity));
+
+            ui.onUi(() -> {
+                Button select = button(activity.getWindow().getDecorView(), "Selecionar driver");
+                assertNotNull(select);
+                assertTrue("Cancellation must not leave a driver operation running", select.isEnabled());
+                assertTrue(select.performClick());
+            });
+            assertTrue("Installed drivers must open through the asynchronous launcher path", waitForText("Drivers Vulkan"));
+            assertTrue("The bundled driver must remain listed", waitForText(DriverManager.TURNIP_LABEL));
+            assertTrue("The system driver must remain listed", waitForText("Driver do sistema"));
+            getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
+            getInstrumentation().waitForIdleSync();
+            assertEquals("Browsing the installed list must not change the selected driver", previous, DriverManager.selected(activity));
+        } finally {
+            getInstrumentation().removeMonitor(picker);
+        }
+    }
+
+    public void testFailedImportKeepsFullErrorVisibleAndCopyable() throws Exception {
+        PortActivity activity = getActivity();
+        PerformanceTestSupport ui = new PerformanceTestSupport(getInstrumentation());
+        String previous = DriverManager.selected(activity);
+        String filename = "driver-inexistente-" + new String(new char[160]).replace('\0', 'x') + ".zip";
+        File missing = new File(activity.getCacheDir(), filename);
+        assertFalse("The document must fail to open through the real import path", missing.exists());
+        Instrumentation.ActivityMonitor picker = new Instrumentation.ActivityMonitor() {
+            @Override public Instrumentation.ActivityResult onStartActivity(Intent intent) {
+                if (!Intent.ACTION_OPEN_DOCUMENT.equals(intent.getAction())) return null;
+                return new Instrumentation.ActivityResult(Activity.RESULT_OK,
+                        new Intent().setData(Uri.fromFile(missing)));
+            }
+        };
+        getInstrumentation().addMonitor(picker);
+        try {
+            ui.onUi(() -> {
+                assertTrue(described(activity.getWindow().getDecorView(), "Sistema").performClick());
+                Button add = button(activity.getWindow().getDecorView(), "Adicionar driver (.zip)");
+                assertNotNull(add);
+                assertTrue(add.isEnabled());
+                assertTrue(add.performClick());
+            });
+            assertTrue("A rejected import needs a persistent error dialog", waitForText("Não foi possível usar o driver"));
+            assertTrue("The error must contain the entire long filename", waitForText(filename));
+            AccessibilityNodeInfo root = getInstrumentation().getUiAutomation().getRootInActiveWindow();
+            assertNotNull(root);
+            List<AccessibilityNodeInfo> copy = root.findAccessibilityNodeInfosByText("Copiar erro");
+            assertFalse(copy.isEmpty());
+            assertTrue(copy.get(0).performAction(AccessibilityNodeInfo.ACTION_CLICK));
+            for (AccessibilityNodeInfo node : copy) node.recycle();
+            root.recycle();
+            getInstrumentation().waitForIdleSync();
+            ui.onUi(() -> {
+                android.content.ClipboardManager clipboard = activity.getSystemService(android.content.ClipboardManager.class);
+                assertNotNull(clipboard);
+                assertNotNull("Copy must preserve the entire error", clipboard.getPrimaryClip());
+                String copied = clipboard.getPrimaryClip().getItemAt(0).coerceToText(activity).toString();
+                assertTrue(copied.contains(filename));
+                assertTrue("Exercise a message exceeding the previous two-line toast", copied.length() > 200);
+            });
+            assertTrue("Copying must leave the details available", waitForText("Não foi possível usar o driver"));
+            getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
+            getInstrumentation().waitForIdleSync();
+            assertEquals(previous, DriverManager.selected(activity));
+            ui.onUi(() -> assertTrue(button(activity.getWindow().getDecorView(), "Adicionar driver (.zip)").isEnabled()));
+        } finally {
+            getInstrumentation().removeMonitor(picker);
+        }
+    }
+
+    private boolean waitForText(String text) {
+        long deadline = SystemClock.uptimeMillis() + 10000;
+        do {
+            AccessibilityNodeInfo root = getInstrumentation().getUiAutomation().getRootInActiveWindow();
+            if (root != null) {
+                List<AccessibilityNodeInfo> matches = root.findAccessibilityNodeInfosByText(text);
+                boolean found = !matches.isEmpty();
+                for (AccessibilityNodeInfo match : matches) match.recycle();
+                root.recycle();
+                if (found) return true;
+            }
+            SystemClock.sleep(50);
+        } while (SystemClock.uptimeMillis() < deadline);
+        return false;
+    }
+
+    private static Button button(View view, String text) {
+        if (view instanceof Button && text.contentEquals(((Button) view).getText())) return (Button) view;
+        if (view instanceof ViewGroup) for (int i = 0; i < ((ViewGroup) view).getChildCount(); ++i) {
+            Button found = button(((ViewGroup) view).getChildAt(i), text);
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    private static View described(View view, String description) {
+        if (view.getContentDescription() != null && description.contentEquals(view.getContentDescription())) return view;
+        if (view instanceof ViewGroup) for (int i = 0; i < ((ViewGroup) view).getChildCount(); ++i) {
+            View found = described(((ViewGroup) view).getChildAt(i), description);
+            if (found != null) return found;
+        }
+        return null;
+    }
+}

@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <condition_variable>
 #include <mutex>
 
@@ -75,10 +76,16 @@ public:
         return fault_manager->GetFaultBuffer();
     }
 
-    /// Retrieves the stream buffer.
-    StreamBuffer& GetStreamBuffer() noexcept {
-        return stream_buffer;
-    }
+    struct StreamMapping {
+        StreamBuffer* buffer;
+        u8* data;
+        u64 offset;
+    };
+
+    /// Host-written transient data. The actual buffer must travel with its offset.
+    [[nodiscard]] StreamMapping MapStream(u64 size, u64 alignment);
+    [[nodiscard]] std::pair<const Buffer*, u64> CopyToStream(const void* data, u64 size,
+                                                            u64 alignment);
 
     /// bbport: whether the GPU wrote (or a download is under way for) any byte of the range: a guest read of
     /// other bytes on the same protected pages needs no download (BB_FAULT_EMULATE). Any thread, lock-free.
@@ -145,10 +152,16 @@ public:
     /// Flushes any GPU modified buffer in the logical page range back to CPU memory.
     void ReadMemory(VAddr device_addr, u64 size, bool is_write = false, bool assume_locks = false);
 
-    /// Finds a buffer for the specified region.
-    [[nodiscard]] std::pair<const Buffer*, u64> ObtainBuffer(VAddr device_addr, u32 size,
-                                                             bool is_written,
-                                                             bool is_texel_buffer = false);
+    enum class BufferRequest {
+        AllowStream,
+        RequireResident,
+    };
+
+    /// Finds a buffer for the specified region. BDA fault resolution requires
+    /// arena residency; a transient stream upload cannot populate the page table.
+    [[nodiscard]] std::pair<const Buffer*, u64> ObtainBuffer(
+        VAddr device_addr, u32 size, bool is_written, bool is_texel_buffer = false,
+        BufferRequest request = BufferRequest::AllowStream);
 
     /// Attempts to obtain a buffer without modifying the cache contents.
     [[nodiscard]] std::pair<const Buffer*, u64> ObtainBufferForImage(VAddr device_addr, u32 size);
@@ -162,8 +175,11 @@ public:
     /// Processes the fault buffer.
     void ProcessFaultBuffer();
 
-    /// Synchronizes all buffers needed for DMA.
-    void SynchronizeDmaBuffers();
+    /// Uploads CPU changes for raw BDA reads and reports pending GPU writes to those ranges.
+    /// The caller flushes a dependency before recording the shader if this returns true.
+    bool SynchronizeDmaBuffers();
+    /// Notes the shader's raw reads after its draw/dispatch, so later uploads wait for them.
+    void RecordDmaReads(vk::PipelineStageFlags2 stage);
 
     /// Commits pending sparse buffer memory binds. Must be called before every scheduler submit.
     void SubmitPendingArenaBinds(Vulkan::SubmitInfo& info);
@@ -171,13 +187,31 @@ public:
     /// bbport: BB_READBACK_EARLY: at the end of each submission (submit callback, GPU thread), copies the
     /// GPU-modified ranges of the readback windows it wrote that the guest read recently into staging. A guest
     /// read then waits for that submission only, not for everything recorded until the read fault.
-    void RecordEarlyReadbacks();
+    void RecordEarlyReadbacks(u64 tick);
     /// bbport: the draw or dispatch whose bindings were stamped is recorded (Rasterizer::ResetBindings).
     void NoteBindingsRecorded() {
         unrecorded_windows.clear();
     }
 
 private:
+    // Resident ranges may cross an arena-page boundary or cover 4 GiB. Select
+    // the arena for each piece and keep SynchronizeMemory's u32 size exact.
+    template <typename Visit>
+    void ForEachDmaReadRange(Visit&& visit) {
+        const u64 page_block_bits = arena_page_bits - block_shift;
+        const u64 max_blocks = u64{0xffffffffu} >> block_shift;
+        for (const auto& range : resident_ranges) {
+            for (u64 first = range.start; first < range.end;) {
+                const u64 page = first >> page_block_bits;
+                const u64 page_end = (page + 1) << page_block_bits;
+                const u64 end = std::min({range.end, page_end, first + max_blocks});
+                const auto* arena = address_space[page];
+                ASSERT(arena != nullptr);
+                visit(arena, first << block_shift, u32((end - first) << block_shift));
+                first = end;
+            }
+        }
+    }
     struct ArenaBinds {
         const Buffer* arena;
         boost::container::small_vector<vk::SparseMemoryBind, 32> binds;
@@ -205,6 +239,14 @@ private:
 
     struct Readback;
     using DownloadCopies = boost::container::small_vector<vk::BufferCopy, 1>;
+    struct MappedReadbackSpan {
+        const u8* source;
+        VAddr address;
+        u64 size;
+        u64 packed_offset{};
+    };
+    bool MapReadbackSpans(VAddr arena_base, const DownloadCopies& copies,
+                         std::vector<MappedReadbackSpan>& spans);
     /// Moves the GPU modified ranges of a span out of gpu_modified_ranges into copies from the arena,
     /// packed from offset 0. Returns the packed size.
     u64 CollectDownloads(const Buffer* arena, VAddr device_addr, u64 size, DownloadCopies& copies);
@@ -230,13 +272,12 @@ private:
 
     const Vulkan::Instance& instance;
     Vulkan::Scheduler& scheduler;
-    // bbport: texel buffer ranges known not to alias an image, per image registry generation.
+    // Cache absence at a base address until the image registry changes.
     struct ImageMiss {
         VAddr address = 0;
-        u32 size = 0;
         u64 generation = ~0ULL;
     };
-    std::array<ImageMiss, 256> image_miss_cache{};
+    std::array<ImageMiss, 2048> image_miss_cache{};
     Vulkan::Runtime& runtime;
     Vulkan::StagingBufferPool& staging_pool;
     AmdGpu::Liverpool* liverpool;
@@ -245,6 +286,10 @@ private:
     std::unique_ptr<MemoryTracker> memory_tracker;
 
     StreamBuffer stream_buffer;
+#ifdef __ANDROID__
+    std::array<std::unique_ptr<StreamBuffer>, 2> spill_buffers{};
+    size_t unavailable_spills{};
+#endif
     Buffer gds_buffer;
     RangeSet gpu_modified_ranges;
 
@@ -291,6 +336,9 @@ private:
     bool arena_host_visible{false};
     std::atomic<bool> direct_readback{true};
     u32 direct_reads{};
+#ifdef __ANDROID__
+    bool sync_direct_checked{};
+#endif
     std::array<u64, 4096> window_write_tick{};
     /// bbport: the newest tick of a lazy (background, not flushed) readback copy; a caller that has to wait for
     /// pending readbacks flushes first when it is not submitted yet (it may be the one that would submit it).
@@ -333,6 +381,10 @@ private:
     std::mutex tagged_mutex;
     std::vector<TaggedSnapshot> tagged_snapshots;
     void DropEarlyReadback(VAddr window);
+    void InvalidateEarlyReadbacks(VAddr address, u64 size);
+    void NoteReadbackDemand(VAddr window);
+    std::optional<EarlyReadback> TakeEarlyReadback(VAddr window, VAddr arena_base,
+                                                   const DownloadCopies& copies);
 
     bool readback_offload{true};
     std::mutex readback_mutex;
