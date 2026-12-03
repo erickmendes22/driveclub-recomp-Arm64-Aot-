@@ -290,7 +290,9 @@ namespace {
 constexpr u64 Bytes = 128 * 1024, Guest = 0x1000000000ull;
 std::vector<u8> Pattern(u64 bytes_count) {
     std::vector<u8> bytes(bytes_count);
-    for (u64 i = 0; i < bytes_count; ++i) bytes[i] = u8((i * 73 + (i >> 8) * 19) ^ 0xa6);
+    for (u64 i = 0; i < bytes_count; ++i) {
+        bytes[i] = u8((i * 73 + (i >> 8) * 19 + (i >> 16) * 29) ^ 0xa6);
+    }
     return bytes;
 }
 void HostReadBarrier(Context& context) {
@@ -317,6 +319,7 @@ void CopyCase(Context& context, const char* name, bool alias, u64 alias_offset,
     for (const auto& region : regions)
         for (u64 j = 0; j < region.size; ++j)
             expected[alias_offset + region.dstOffset + j] = initial[region.srcOffset + j];
+    Require(initial != expected, "fixture must detect a missing copy");
     context.Begin();
     Vulkan::Runtime runtime(context);
     runtime.CopyBuffer(&allocation, destination, regions);
