@@ -1,35 +1,92 @@
-name: Inspect Qualcomm 891 package metadata
+name: Host import test for Qualcomm 891.17
 on:
   push:
-    branches: [android-bootstrap]
-    paths: [.github/workflows/inspect-qcom-891.yml]
+    paths:
+      - '.github/workflows/inspect-qcom-891.yml'
 permissions:
   contents: read
 jobs:
-  elf:
+  import:
     runs-on: ubuntu-24.04
-    timeout-minutes: 4
+    timeout-minutes: 5
     steps:
-      - name: Read packaged ELF dependency names
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+      - name: Reproduce the old rejection and validate actual package
         shell: bash
         run: |
-          set -euo pipefail
-          archive="$RUNNER_TEMP/qcom891.zip"
-          curl --fail --silent --show-error --location --retry 2 --max-time 80 'https://github.com/StevenMXZ/Adreno-Tools-Drivers/releases/download/v891.17/v891.17.zip' -o "$archive"
-          sha256sum "$archive"
-          python3 - "$archive" <<'PY'
-          import pathlib, subprocess, sys, tempfile, zipfile
-          with zipfile.ZipFile(sys.argv[1]) as z, tempfile.TemporaryDirectory() as root:
-              for entry in z.infolist():
-                  print(entry.filename, entry.file_size, flush=True)
-                  name = pathlib.PurePosixPath(entry.filename).name
-                  if name == "meta.json" and entry.file_size <= 8192:
-                      print(z.read(entry).decode(), flush=True)
-                  elif ".so" in name and entry.file_size <= 128*1024*1024:
-                      target = pathlib.Path(root, "entry.so")
-                      target.write_bytes(z.read(entry))
-                      result = subprocess.check_output(["readelf", "--dynamic", str(target)], text=True)
-                      for line in result.splitlines():
-                          if any("(" + tag + ")" in line for tag in ("NEEDED", "RPATH", "RUNPATH", "SONAME")):
-                              print(line, flush=True)
-          PY
+          set -eu
+          work="$RUNNER_TEMP/dc-qcom-891"
+          mkdir -p "$work/out"
+          curl -fsSL --retry 3 --max-time 90 'https://github.com/StevenMXZ/Adreno-Tools-Drivers/releases/download/v891.17/v891.17.zip' -o "$work/driver.zip"
+          printf '%s  %s\n' 'bbd631be769d458a62a6640255b8c8447ac88c7928cbdb27cdaded067c1b285a' "$work/driver.zip" | sha256sum --check
+          curl -fsSL --retry 2 --max-time 30 'https://maven-central.storage-download.googleapis.com/maven2/org/json/json/20250517/json-20250517.jar' -o "$work/json.jar"
+          cat > "$work/Qualcomm891Import.java" <<'JAVA'
+          package org.driveclub.port;
+          import java.io.InputStream;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.util.Set;
+          public final class Qualcomm891Import {
+              public static void main(String[] args) throws Exception {
+                  Path root = Files.createTempDirectory("qcom-891");
+                  Set<String> deviceLibraries = Set.of(
+                      "android.hardware.common-V2-ndk.so",
+                      "android.hardware.graphics.allocator-V2-ndk.so",
+                      "android.hardware.graphics.mapper@2.0.so",
+                      "android.hardware.graphics.mapper@3.0.so",
+                      "android.hardware.graphics.mapper@4.0.so",
+                      "libbase.so",
+                      "libbinder_ndk.so",
+                      "libc.so",
+                      "libcutils.so",
+                      "libdl.so",
+                      "libdmabufheap.so",
+                      "libgralloc.qti.so",
+                      "libgralloctypes.so",
+                      "libhardware.so",
+                      "libhidlbase.so",
+                      "liblog.so",
+                      "libm.so",
+                      "libmapperutils.so",
+                      "libnativewindow.so",
+                      "libsync.so",
+                      "libutils.so",
+                      "libvndksupport.so",
+                      "libz.so",
+                      "vendor.qti.hardware.display.mapper@2.0.so",
+                      "vendor.qti.hardware.display.mapper@3.0.so",
+                      "vendor.qti.hardware.display.mapper@4.0.so",
+                      "vendor.qti.hardware.display.mapperextensions@1.1.so"
+                  );
+                  try {
+                      DriverStorage storage = new DriverStorage(root, 36, DriverStorage.SYSTEM, null, deviceLibraries);
+                      try (InputStream input = Files.newInputStream(Path.of(args[0]))) {
+                          DriverPackage.Info info = storage.install(input);
+                          if (!info.metadata.libraryName.equals("vulkan.adr891.so") || info.files.size() != 11)
+                              throw new AssertionError("Unexpected installed files: " + info.files.keySet());
+                          if (!storage.selected().equals(DriverStorage.SYSTEM))
+                              throw new AssertionError("Import unexpectedly changed active driver");
+                          storage.select(info.id);
+                          try (DriverStorage.Lease lease = storage.lease(info.id)) {
+                              DriverPackage.verify(lease.directory, lease.info);
+                              System.out.println("Qualcomm 891.17 ZIP imported, verified, selected and leased: " + info.files.size() + " files");
+                          }
+                      }
+                  } finally {
+                      DriverStorage.removeTree(root);
+                  }
+              }
+          }
+          JAVA
+          src=android/src/main/java/org/driveclub/port
+          git show 3effc3fe89f2246821807c66fc9a5a5ac125140d:"$src/DriverElf.java" > "$work/DriverElf.java"
+          javac -cp "$work/json.jar" -d "$work/out" "$work/Qualcomm891Import.java" "$work/DriverElf.java" "$src/DriverPackage.java" "$src/DriverStorage.java"
+          if java -cp "$work/out:$work/json.jar" org.driveclub.port.Qualcomm891Import "$work/driver.zip" > "$work/old.log" 2>&1; then
+              cat "$work/old.log"
+              exit 1
+          fi
+          grep -F 'dependência com caminho/nome inválido' "$work/old.log"
+          javac -cp "$work/json.jar" -d "$work/out" "$work/Qualcomm891Import.java" "$src/DriverElf.java" "$src/DriverPackage.java" "$src/DriverStorage.java"
+          java -cp "$work/out:$work/json.jar" org.driveclub.port.Qualcomm891Import "$work/driver.zip"

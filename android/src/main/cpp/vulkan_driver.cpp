@@ -236,7 +236,7 @@ extern "C" int driveclub_vk_configure(const char *native_library_dir, const char
     generation.fetch_add(1, std::memory_order_release);
     if (custom) {
         if (directory.empty() || name.empty() || name == "." || name == ".." ||
-            name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") != std::string::npos ||
+            name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._+@-") != std::string::npos ||
             !name.ends_with(".so"))
             return Error(EINVAL, "O pacote não informa um nome válido de biblioteca Vulkan.", out, capacity);
         if (!IsDirectory(native) || !IsDirectory(directory) || !IsDirectory(temporary) ||

@@ -129,11 +129,19 @@ public final class DriverManagerTest extends InstrumentationTestCase {
         String json = "{\"name\":\"Qualcomm v891.17\",\"vendor\":\"Qualcomm\",\"minApi\":28,"
                 + "\"libraryName\":\"vendor/lib64/hw/vulkan.adreno.so\"}";
         byte[] metadata = json.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        String mapper = "vendor.qti.hardware.display.mapper@4.0.so";
         DriverPackage.Info info = install(zip(new Part("meta.json", metadata),
-                new Part("vendor/lib64/hw/vulkan.adreno.so", elf("vulkan.adreno.so", "libgsl.so")),
-                new Part("vendor/lib64/libgsl.so", elf("libgsl.so", "libc.so"))));
+                new Part("vendor/lib64/hw/vulkan.adreno.so",
+                        elf("vulkan.adreno.so", "libgsl.so", mapper, "libc++.so")),
+                new Part("vendor/lib64/libgsl.so", elf("libgsl.so", "libc.so")),
+                new Part("vendor/lib64/" + mapper, elf(mapper)),
+                new Part("vendor/lib64/libc++.so", elf("libc++.so", "libc.so"))));
         assertEquals("vulkan.adreno.so", info.metadata.libraryName);
         assertTrue(info.files.containsKey("libgsl.so"));
+        assertTrue(info.files.containsKey(mapper));
+        assertTrue(info.files.containsKey("libc++.so"));
+        assertEquals(Arrays.asList("libgsl.so", mapper, "libc++.so"),
+                DriverElf.inspect(store.root.resolve(info.id).resolve("vulkan.adreno.so"), true).needed);
         DriverPackage.verify(store.root.resolve(info.id), info);
         reject(zip(new Part("meta.json", metadata),
                 new Part("vendor/lib64/hw/vulkan.adreno.so", elf("vulkan.adreno.so")),
@@ -160,8 +168,17 @@ public final class DriverManagerTest extends InstrumentationTestCase {
         }
         reject(zip(new Part("meta.json", metadata("Missing dep", "driver.so", 28)),
                 new Part("driver.so", elf("driver.so", "libdoesnotexist.so"))), good.id);
-        reject(zip(new Part("meta.json", metadata("Unsafe dep", "driver.so", 28)),
-                new Part("driver.so", elf("driver.so", "../bad.so"))), good.id);
+        byte[] unsafe = zip(new Part("meta.json", metadata("Unsafe dep", "driver.so", 28)),
+                new Part("driver.so", elf("driver.so", "../bad.so")));
+        try {
+            install(unsafe);
+            fail("Accepted a dependency containing a path");
+        } catch (IOException expected) {
+            assertTrue(expected.getMessage().contains("driver.so"));
+            assertTrue(expected.getMessage().contains("../bad.so"));
+        }
+        assertEquals(good.id, store.selected());
+        noStaging();
         reject(zip(new Part("meta.json", metadata("Nested dep", "driver.so", 28)),
                 new Part("driver.so", elf("driver.so", "dependency.so")),
                 new Part("lib/dependency.so", elf("dependency.so"))), good.id);

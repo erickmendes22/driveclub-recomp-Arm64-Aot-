@@ -49,7 +49,7 @@ final class DriverElf {
     }
     static boolean libraryName(String name) {
         return name != null && name.length() <= 200
-                && name.matches("[A-Za-z0-9_][A-Za-z0-9._-]*\\.so(?:\\.[A-Za-z0-9._-]+)?");
+                && name.matches("[A-Za-z0-9_][A-Za-z0-9._+@-]*\\.so(?:\\.[A-Za-z0-9._+@-]+)?");
     }
     static Info inspect(Path path, boolean mainDriver) throws IOException {
         return inspect(path, mainDriver, false);
@@ -120,7 +120,12 @@ final class DriverElf {
             List<String> dependencies = new ArrayList<>();
             for (long offset : needed) {
                 String name = string(strings, offset);
-                if (!libraryName(name)) throw invalid("dependência com caminho/nome inválido");
+                if (!libraryName(name)) {
+                    String visible = name.substring(0, Math.min(200, name.length()))
+                            .replaceAll("[^ -~]", "?");
+                    throw invalid("dependência DT_NEEDED inválida em " + path.getFileName()
+                            + " (\"" + visible + "\")");
+                }
                 if (!dependencies.contains(name)) dependencies.add(name);
             }
             List<Long> normalize = new ArrayList<>();
