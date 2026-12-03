@@ -60,10 +60,12 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
         PerformanceSettings selected = new PerformanceSettings(PerformanceSettings.FIXED_60, 720, 720, true);
         selected.save(context);
         assertTrue(selected.samePatches(PerformanceSettings.read(context)));
-        Files.writeString(context.getNoBackupFilesDir().toPath().resolve("performance-scene-vrs"), "0");
+        Files.write(context.getNoBackupFilesDir().toPath().resolve("performance-scene-vrs"),
+                "0".getBytes(StandardCharsets.US_ASCII));
         assertFalse(PerformanceSettings.readRenderOptions(context).sceneVrs);
         assertEquals(0, PerformanceSettings.readRenderOptions(context).fsrMode);
-        Files.writeString(context.getNoBackupFilesDir().toPath().resolve("performance-render-options"), "0:2");
+        Files.write(context.getNoBackupFilesDir().toPath().resolve("performance-render-options"),
+                "0:2".getBytes(StandardCharsets.US_ASCII));
         assertFalse(PerformanceSettings.readRenderOptions(context).sceneVrs);
         assertEquals(0, PerformanceSettings.readRenderOptions(context).fsrMode);
         PerformanceSettings.saveRenderOptions(context, new PerformanceSettings.RenderOptions(true, 5));
