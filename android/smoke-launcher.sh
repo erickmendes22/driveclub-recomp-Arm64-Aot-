@@ -79,7 +79,24 @@ node() {
 scroll_to() {
     for attempt in 1 2 3 4 5 6; do
         if query_node "$@"; then return 0; fi
-        adb shell input swipe 540 1750 540 850 350
+        # Dialog buttons can begin above the bottom of the activity's scroll area.
+        # Start the gesture inside the visible scroll container in either layout.
+        read -r x start_y end_y < <(python3 - <<'PY'
+import re
+import xml.etree.ElementTree as ET
+
+nodes = ET.parse('/tmp/launcher-window.xml').iter('node')
+for node in nodes:
+    if node.get('class') == 'android.widget.ScrollView' and node.get('scrollable') == 'true':
+        left, top, right, bottom = map(int, re.findall(r'\d+', node.get('bounds')))
+        height = bottom - top
+        print((left + right) // 2, top + height * 4 // 5, top + height * 7 // 20)
+        break
+else:
+    print(540, 1750, 850)
+PY
+        )
+        adb shell input swipe "$x" "$start_y" "$x" "$end_y" 350
     done
     cat /tmp/launcher-window.xml
     return 1
