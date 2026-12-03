@@ -2399,7 +2399,9 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     if constexpr (GraphicsCompat::AndroidBuild) {
         BbStats::draws.fetch_add(1, std::memory_order_relaxed);
     }
-    if (SkipMirrorDraw(Regs())) {
+    // The GPU reads the indirect draw's index count from the argument buffer.
+    // Android only applies the small-mesh budget to draws with a known count.
+    if (!GraphicsCompat::AndroidBuild && SkipMirrorDraw(Regs(), CbExtent(0))) {
         return;
     }
     // bbport: like direct draws, handed to the recording thread after the pipeline selection
