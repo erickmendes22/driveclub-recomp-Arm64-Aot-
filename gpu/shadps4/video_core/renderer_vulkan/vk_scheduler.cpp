@@ -172,6 +172,7 @@ public:
         }
         stats.waiting_ms = double(waiting_ns.load(std::memory_order_relaxed)) / 1e6;
         stats.submit_lock_ms = double(submit_lock_ns.load(std::memory_order_relaxed)) / 1e6;
+        stats.submit_driver_ms = double(submit_driver_ns.load(std::memory_order_relaxed)) / 1e6;
         stats.query_cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
         return stats;
     }
@@ -195,6 +196,7 @@ public:
 
     std::atomic<u64> waiting_ns{};
     std::atomic<u64> submit_lock_ns{};
+    std::atomic<u64> submit_driver_ns{};
 
 private:
     static constexpr u32 Slots = 128;
@@ -747,6 +749,9 @@ void Scheduler::PopPendingOperations() {
         return;
     }
     if (!work_semaphore.IsFree(pending_ops.front().gpu_tick)) {
+        if (pending_ops.front().gpu_tick >= CurrentTick()) {
+            return;
+        }
         if ((++pending_polls & 31) != 0 && !BbToggle::Disabled(BbToggle::PendingPollLimit)) {
             return;
         }
@@ -933,7 +938,19 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     }
 
     ImGui::Core::TextureManager::Submit();
+#ifdef __ANDROID__
+    const auto driver_submit_start = queue_timing ? std::chrono::steady_clock::now()
+                                                  : std::chrono::steady_clock::time_point{};
+#endif
     auto submit_result = queue.submit(submit_info, info.fence);
+#ifdef __ANDROID__
+    if (queue_timing) {
+        queue_timing->submit_driver_ns.fetch_add(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - driver_submit_start).count(),
+            std::memory_order_relaxed);
+    }
+#endif
     if (submit_result == vk::Result::eErrorDeviceLost) {
         instance.LogDeviceLost();
     }

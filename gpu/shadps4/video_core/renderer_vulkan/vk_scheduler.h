@@ -961,6 +961,9 @@ public:
         if (work_semaphore.IsFree(tick)) {
             return true;
         }
+        if (tick >= CurrentTick()) {
+            return false;
+        }
         work_semaphore.Refresh();
         return work_semaphore.IsFree(tick);
     }
@@ -979,6 +982,7 @@ public:
         double gpu_span_ms{};
         double waiting_ms{};
         double submit_lock_ms{};
+        double submit_driver_ms{};
         double query_cpu_ms{};
         std::array<double, SampledWorkCount> work_ms{};
         std::array<u64, SampledWorkCount> work_samples{};

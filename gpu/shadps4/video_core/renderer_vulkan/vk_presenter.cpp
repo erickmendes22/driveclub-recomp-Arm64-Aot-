@@ -400,6 +400,7 @@ void ReportDrawBudget(Scheduler& scheduler, u32 batch_limit,
                       double prepare_ms, double lease_ms, double ahead_ms) {
     const auto now = FrameClock::now();
     const auto timing = scheduler.ReadQueueTiming();
+    const auto driver = scheduler.GetWorkSemaphore()->ReadDriverStats();
     const auto submit_tick = scheduler.CurrentTick();
     const u64 idle_ns = BbStats::gpu_idle_ns.load(std::memory_order_relaxed);
     const u64 draw_calls = BbStats::draws.load(std::memory_order_relaxed);
@@ -409,6 +410,7 @@ void ReportDrawBudget(Scheduler& scheduler, u32 batch_limit,
     const u64 boundary_flushes = GraphicsForensics::Read(Event::DrawBatchBoundaryFlush);
     static auto started = now;
     static auto previous = timing;
+    static auto previous_driver = driver;
     static auto previous_idle_ns = idle_ns;
     static auto previous_draw_calls = draw_calls;
     static auto previous_submit_tick = submit_tick;
@@ -437,6 +439,7 @@ void ReportDrawBudget(Scheduler& scheduler, u32 batch_limit,
     const auto start_window = [&](double cpu_ms) {
         started = now;
         previous = timing;
+        previous_driver = driver;
         previous_idle_ns = idle_ns;
         previous_draw_calls = draw_calls;
         previous_submit_tick = submit_tick;
@@ -495,6 +498,15 @@ void ReportDrawBudget(Scheduler& scheduler, u32 batch_limit,
                 double(pass_splits - previous_pass_splits) / frames,
                 double(boundary_flushes - previous_boundary_flushes) / frames,
                 double(draw_calls - previous_draw_calls) / frames);
+    std::printf("PERF_GPU_DRIVER frames=%u draw_submit_ms/frame=%.3f "
+                "timeline_query_ms/frame=%.3f timeline_queries=%llu "
+                "timeline_refreshes_skipped=%llu command_pool_growths=%llu\n",
+                frames, (timing.submit_driver_ms - previous.submit_driver_ms) / frames,
+                double(driver.query_ns - previous_driver.query_ns) / 1e6 / frames,
+                static_cast<unsigned long long>(driver.queries - previous_driver.queries),
+                static_cast<unsigned long long>(driver.refreshes_skipped -
+                                                previous_driver.refreshes_skipped),
+                static_cast<unsigned long long>(driver.pool_growths - previous_driver.pool_growths));
     using Work = Scheduler::SampledWork;
     const auto samples = [&](Work work) {
         return timing.work_samples[u32(work)] - previous.work_samples[u32(work)];
