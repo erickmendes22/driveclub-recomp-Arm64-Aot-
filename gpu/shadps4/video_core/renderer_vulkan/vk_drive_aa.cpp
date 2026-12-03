@@ -694,7 +694,8 @@ bool DriveAA::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool dlss) {
         device_info.shaderFloat16Enabled = instance.IsShaderFloat16Enabled();
         device_info.subgroupSizeControlEnabled = instance.IsSubgroupSizeControlEnabled();
         device_info.synchronization2Enabled = VK_TRUE;
-        device_info.shaderStorageImageWriteWithoutFormatEnabled = VK_TRUE;
+        device_info.shaderStorageImageWriteWithoutFormatEnabled =
+            instance.IsStorageImageWriteWithoutFormatEnabled();
         FfxVkPortableUpscaleCreateInfo create_info{};
         create_info.structSize = sizeof(create_info);
         // The game renders reversed Z with an infinite far plane.
@@ -718,11 +719,12 @@ bool DriveAA::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool dlss) {
             if (ffxVkPortableQueryDeviceCapabilities(instance.GetPhysicalDevice(), &caps) == FFX_VK_PORTABLE_OK) {
                 std::printf("Anti-aliasing: FSR 3 device check: prerequisites %d (compute queue %d, subgroup operations %d, "
                             "storage formats %d), subgroup size %u (%u to %u, size control %d), float16 %d; device "
-                            "float16 %d, size control %d\n",
+                            "float16 %d, size control %d, storage writes without format %d\n",
                             caps.fsr3ComputePrerequisites, caps.hasComputeQueue, caps.subgroupOperations,
                             caps.requiredFsr3StorageFormats, caps.subgroupSize, caps.minSubgroupSize,
                             caps.maxSubgroupSize, caps.subgroupSizeControl, caps.shaderFloat16,
-                            int(device_info.shaderFloat16Enabled), int(device_info.subgroupSizeControlEnabled));
+                            int(device_info.shaderFloat16Enabled), int(device_info.subgroupSizeControlEnabled),
+                            int(device_info.shaderStorageImageWriteWithoutFormatEnabled));
             }
             std::printf("Anti-aliasing: FSR 3 created %u images, %u buffers, %u shader modules, %u pipelines before it "
                         "stopped; %u Vulkan calls failed%s%s\n",
@@ -1341,12 +1343,25 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
             BbSettings::Get().aa_failed = true;
             return;
         }
-        if (ffxVkPortableUpscaleContextRecordDispatch(context, &info) != FFX_VK_PORTABLE_OK) {
-            std::puts("Anti-aliasing: FSR 3 dispatch failed");
+#ifdef __ANDROID__
+        const auto timing = scheduler.BeginFsr31Timing();
+#endif
+        const auto recorded = ffxVkPortableUpscaleContextRecordDispatch(context, &info);
+#ifdef __ANDROID__
+        if (timing) scheduler.EndFsr31Timing(*timing);
+#endif
+        if (recorded != FFX_VK_PORTABLE_OK) {
+            std::printf("GPU_FSR31 dispatch failed: %s (%d)\n", PortableResultName(recorded), int(recorded));
             failed = true;
             BbSettings::Get().aa_failed = true;
             return;
         }
+#ifdef __ANDROID__
+        if (upscale_frame_id == 0) {
+            std::printf("GPU_FSR31 recorded render=%ux%u output=%ux%u motion=%s stage=%s\n", w, h, ow, oh,
+                        has_dc_inputs ? "game-temporal" : "camera", upscale ? "before-hud" : "native-aa");
+        }
+#endif
         dispatched = true;
     }
     if (!dispatched) {

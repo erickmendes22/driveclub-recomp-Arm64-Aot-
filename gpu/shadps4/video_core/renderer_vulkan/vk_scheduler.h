@@ -975,7 +975,8 @@ public:
 
 #ifdef __ANDROID__
     enum class SampledWork : u32 {
-        DepthCopy, ReusedDepthCopy, VisibleDepthCopy, NoColorPass, ColorPass, MultiColorPass, Count
+        DepthCopy, ReusedDepthCopy, VisibleDepthCopy, NoColorPass, ColorPass, MultiColorPass,
+        Fsr31Dispatch, Count
     };
     static constexpr u32 SampledWorkCount = u32(SampledWork::Count);
     struct QueueTimingStats {
@@ -996,6 +997,8 @@ public:
     void ReportSampledRenderPasses(u32 frames);
     std::optional<u32> BeginDepthCopyTiming(bool reused_linear, bool visible_coverage);
     void EndDepthCopyTiming(u32 slot);
+    std::optional<u32> BeginFsr31Timing();
+    void EndFsr31Timing(u32 slot);
 #endif
 
     /// Defers an operation until the gpu has reached the current cpu tick.

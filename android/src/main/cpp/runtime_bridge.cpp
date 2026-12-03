@@ -33,7 +33,11 @@ std::mutex screenshot_mutex;
 jobject screenshot_activity;
 jmethodID apply_screenshot_policy;
 
-int configure_performance(const std::string& prepared) {
+int configure_performance(const std::string& prepared, jint fsr_mode) {
+    static constexpr const char* fsr_scales[] = {
+        "native", "native", "quality", "balanced", "performance", "ultra_performance"
+    };
+    if (fsr_mode < 0 || fsr_mode >= int(sizeof(fsr_scales) / sizeof(*fsr_scales))) return EINVAL;
     const std::string path = prepared + "/work/prep/android-options.txt";
     FILE* file = std::fopen(path.c_str(), "rb");
     if (!file) return errno;
@@ -44,6 +48,14 @@ int configure_performance(const std::string& prepared) {
     AndroidPerformance::Options options;
     if (failed) return EIO;
     if (!AndroidPerformance::Parse(std::string_view(data, size), options)) return EINVAL;
+    if (fsr_mode != 0 && options.disable_motion_blur) {
+        std::puts("GPU_FSR31 disabled: the prepared executable disables motion blur and depth of field");
+        fsr_mode = 0;
+    }
+    if (setenv("BB_AA", fsr_mode ? "fsr3" : "off", 1) ||
+        setenv("BB_AA_SCALE", fsr_scales[fsr_mode], 1) ||
+        setenv("BB_UPSCALER", "none", 1) || setenv("BB_FRAME_GEN", "off", 1)) return errno;
+    std::printf("GPU_FSR31 mode=%s\n", fsr_mode ? fsr_scales[fsr_mode] : "off");
     const auto cap = std::to_string(options.FrameLimit());
     // Explicitly set the limit and matching game timing patch. Merely ignoring
     // the guest flip rate changes simulation speed. Intro pacing remains active
@@ -63,7 +75,8 @@ int configure_performance(const std::string& prepared) {
                 "motion blur/DOF=%s; photomode processing=%s; photomode camera=%s; requested present=%s\n",
                 options.frame_mode == 0 ? "original 30" : options.frame_mode == 1 ? "fixed 60" :
                 options.frame_mode == 3 ? "capped deltatime" : "unlocked deltatime (experimental)",
-                options.FrameLimit(), options.RenderResolution().c_str(), options.OutputResolution().c_str(),
+                options.FrameLimit(), fsr_mode > 1 ? "FSR 3.1 preset" : options.RenderResolution().c_str(),
+                options.OutputResolution().c_str(),
                 options.disable_motion_blur ? "off" : "original", options.disable_photomode_processing ? "off" : "original",
                 options.free_photomode_camera ? "unrestricted" : "original", options.PresentMode());
     std::printf("Android: executable patches SSR=%s heat_haze=%s extra_FXAA=%s\n",
@@ -388,16 +401,12 @@ extern "C" JNIEXPORT jint JNICALL Java_org_driveclub_port_GameActivity_runNative
     if (fd > STDERR_FILENO) close(fd);
     setvbuf(stdout, nullptr, _IONBF, 0);
     setvbuf(stderr, nullptr, _IONBF, 0);
-    if (int error = configure_performance(prepared)) {
+    if (int error = configure_performance(prepared, fsr_mode)) {
         std::fprintf(stderr, "Android: configuração de desempenho ausente ou inválida (%d); "
                              "volte à garagem e prepare o jogo novamente.\n", error);
         return error;
     }
-    if (fsr_mode < 0 || fsr_mode > 2) return EINVAL;
-    if (setenv("BB_ANDROID_SCENE_VRS", scene_vrs == JNI_TRUE ? "1" : "0", 1) ||
-        setenv("BB_FSR1", fsr_mode ? "1" : "0", 1) || setenv("BB_RCAS", fsr_mode == 2 ? "1" : "0", 1))
-        return errno;
-    std::printf("GPU_FSR1 requested=%s\n", fsr_mode == 2 ? "easu+rcas" : fsr_mode == 1 ? "easu" : "off");
+    if (setenv("BB_ANDROID_SCENE_VRS", scene_vrs == JNI_TRUE ? "1" : "0", 1)) return errno;
     if (!driveclub_vk_is_configured()) {
         std::fprintf(stderr, "Android: driver Vulkan não configurado: %s\n", driveclub_vk_last_error());
         return EINVAL;

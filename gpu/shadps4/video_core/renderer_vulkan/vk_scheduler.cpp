@@ -262,6 +262,14 @@ std::optional<u32> Scheduler::BeginDepthCopyTiming(bool reused_linear, bool visi
 void Scheduler::EndDepthCopyTiming(u32 slot) {
     queue_timing->EndSample(*this, slot);
 }
+
+std::optional<u32> Scheduler::BeginFsr31Timing() {
+    return queue_timing ? queue_timing->BeginSample(*this, SampledWork::Fsr31Dispatch, 17) : std::nullopt;
+}
+
+void Scheduler::EndFsr31Timing(u32 slot) {
+    queue_timing->EndSample(*this, slot);
+}
 #endif
 
 std::mutex Scheduler::submit_mutex;

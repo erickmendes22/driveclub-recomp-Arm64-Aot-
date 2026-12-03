@@ -199,15 +199,10 @@ jobs:
       - name: Install native build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build pkg-config glslang-tools spirv-tools libvulkan-dev mesa-vulkan-drivers
+          sudo apt-get install -y ninja-build pkg-config spirv-tools libvulkan-dev mesa-vulkan-drivers
           spirv-val --target-env vulkan1.3 out/atomic-shaders/min.spv
           spirv-val --target-env vulkan1.3 out/atomic-shaders/max.spv
           spirv-val --target-env vulkan1.3 out/bda-fault-shader/bda-fault.spv
-          for pass in EASU RCAS; do
-            glslangValidator --target-env vulkan1.3 -DSAMPLE_$pass=1 \
-              gpu/shadps4/video_core/host_shaders/fsr.comp -o "/tmp/fsr-$pass.spv"
-            spirv-val --target-env vulkan1.3 "/tmp/fsr-$pass.spv"
-          done
           c++ -std=c++20 -O2 -Wall -Wextra -Werror tests/test_gpu_present_results.cpp gpu/shim/bbport_performance.cpp -pthread -o /tmp/test-gpu-present-results
           /tmp/test-gpu-present-results
       - uses: actions/cache@v4

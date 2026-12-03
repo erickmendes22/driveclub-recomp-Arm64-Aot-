@@ -430,20 +430,36 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
     if (gbuffer_draw) {
         camera_motion->OnGBufferPass(db_desc.first);
     }
+    const bool temporal_aa = drive_aa->Active();
+    const auto is_scene_size = [&](const auto& size) {
+#ifdef __ANDROID__
+        if (temporal_aa) {
+            const s32 planned_height = VideoCore::PlannedRenderHeight();
+            // At the smaller FSR presets a mirror can have more pixels than the
+            // main view. Only use depth at the game's planned widescreen extent.
+            return (planned_height <= 0 || size.height == u32(planned_height)) &&
+                   std::abs(s64(size.width) * 9 - s64(size.height) * 16) <= 100;
+        }
+#endif
+        (void)size;
+        return true;
+    };
     // The overlay's Render size: the scene is the largest G-buffer pass (three color targets and a depth target),
     // also when it is as large as the output. Otherwise a half-size pass of the frame was shown for it whenever the
     // render size equals the output size and the game's own anti-aliasing is on.
     if (std::popcount(key.mrt_mask) == 3 && db_desc.first && cb_descs[0].first) {
         const auto& scene_size = texture_cache.GetImage(db_desc.first).info.size;
-        BbFrame::NoteScene(scene_size.width, scene_size.height);
+        if (is_scene_size(scene_size)) {
+            BbFrame::NoteScene(scene_size.width, scene_size.height);
+        }
     }
     // Frame generation: the G-buffer pass (three color targets and a depth target) holds the scene depth.
-    if ((BbSettings::Get().frame_gen != BbSettings::FrameGenOff || drive_aa->Active()) &&
+    if ((BbSettings::Get().frame_gen != BbSettings::FrameGenOff || temporal_aa) &&
         guest_color_targets == 3 &&
         db_desc.first && cb_descs[0].first) {
         // The biggest one of the frame: the mirror and reflection probe scenes use the same layout.
         const auto& size = texture_cache.GetImage(db_desc.first).info.size;
-        if (u64(size.width) * size.height >= fg_depth_area) {
+        if (is_scene_size(size) && u64(size.width) * size.height >= fg_depth_area) {
             fg_depth = db_desc.first;
             fg_depth_area = u64(size.width) * size.height;
         }

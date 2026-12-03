@@ -65,6 +65,12 @@ final class PerformanceSettingsDialog {
             @Override public void onNothingSelected(AdapterView<?> parent) {}
         });
 
+        PerformanceSettings.RenderOptions render = PerformanceSettings.readRenderOptions(activity);
+        label(form, "Reconstrução temporal", true);
+        Spinner fsr = spinner(form, PerformanceSettings.RenderOptions.FSR_LABELS, render.fsrMode,
+                "Selecionar modo FSR");
+        label(form, "AA nativo preserva a resolução interna. De Qualidade a Ultra desempenho, o preset define a resolução interna a partir da saída escolhida.", false);
+
         label(form, "Resolução interna", true);
         Spinner internal = resolution(form, PerformanceSettings.INTERNAL_HEIGHTS, current.internalHeight,
                 "Selecionar resolução interna");
@@ -74,16 +80,23 @@ final class PerformanceSettingsDialog {
                 "Selecionar resolução de saída do jogo");
         label(form, "Imagem entregue pelo jogo. A superfície da tela pode ter outro tamanho.", false);
 
-        PerformanceSettings.RenderOptions render = PerformanceSettings.readRenderOptions(activity);
-        label(form, "Upscaling da imagem para a tela", true);
-        Spinner fsr = spinner(form, PerformanceSettings.RenderOptions.FSR_LABELS, render.fsrMode,
-                "Selecionar modo FSR");
-        label(form, "O FSR 1 amplia a saída do jogo quando ela é menor que a imagem exibida. A opção RCAS acrescenta nitidez e usa um passe extra.", false);
         CheckBox vrs = checkbox(form, "VRS 2×2 na geometria da cena (Adreno)",
                 render.sceneVrs);
         label(form, "Reduz as amostras de sombreamento em superfícies opacas. Requer suporte do driver e vale na próxima abertura.", false);
         label(form, "Patches de desempenho", true);
         CheckBox blur = checkbox(form, "Desativar desfoque de movimento e de profundidade", current.disableMotionBlur);
+        TextView blurNote = label(form, "Ao aplicar FSR 3.1, o patch de desfoque é desativado para preservar os dados temporais da cena.", false);
+        internal.setEnabled(!render.fsrScalesScene());
+        blur.setEnabled(render.fsrMode == 0);
+        blurNote.setVisibility(render.fsrMode == 0 ? View.GONE : View.VISIBLE);
+        fsr.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                internal.setEnabled(position <= 1);
+                blur.setEnabled(position == 0);
+                blurNote.setVisibility(position == 0 ? View.GONE : View.VISIBLE);
+            }
+            @Override public void onNothingSelected(AdapterView<?> parent) {}
+        });
         CheckBox ssr = checkbox(form, "Desativar reflexos em espaço de tela (SSR)", current.hasPatch(PerformanceSettings.PATCH_NO_SSR));
         CheckBox heat = checkbox(form, "Desativar a miragem de calor", current.hasPatch(PerformanceSettings.PATCH_NO_HEAT_HAZE));
         CheckBox fxaa = checkbox(form, "Desativar o passe adicional de FXAA", current.hasPatch(PerformanceSettings.PATCH_NO_FXAA));
@@ -97,9 +110,10 @@ final class PerformanceSettingsDialog {
         return new AlertDialog.Builder(activity).setTitle("Gráficos e desempenho").setView(scroll)
                 .setNegativeButton("Cancelar", null)
                 .setPositiveButton("Aplicar", (dialog, which) -> {
+                    int fsrMode = fsr.getSelectedItemPosition();
                     try {
                         PerformanceSettings.saveRenderOptions(activity,
-                                new PerformanceSettings.RenderOptions(vrs.isChecked(), fsr.getSelectedItemPosition()));
+                                new PerformanceSettings.RenderOptions(vrs.isChecked(), fsrMode));
                     } catch (java.io.IOException failure) {
                         android.widget.Toast.makeText(activity, "Não foi possível salvar FSR e VRS",
                                 android.widget.Toast.LENGTH_LONG).show();
@@ -112,7 +126,8 @@ final class PerformanceSettingsDialog {
                             | (fxaa.isChecked() ? PerformanceSettings.PATCH_NO_FXAA : 0);
                     apply.apply(new PerformanceSettings(mode,
                             PerformanceSettings.INTERNAL_HEIGHTS[internal.getSelectedItemPosition()],
-                            PerformanceSettings.OUTPUT_HEIGHTS[output.getSelectedItemPosition()], blur.isChecked(),
+                            PerformanceSettings.OUTPUT_HEIGHTS[output.getSelectedItemPosition()],
+                            fsrMode == 0 && blur.isChecked(),
                             PerformanceSettings.VARIABLE_FPS_LIMITS[limit.getSelectedItemPosition()],
                             photoProcessing.isChecked(), photoCamera.isChecked(), patches));
                 }).create();

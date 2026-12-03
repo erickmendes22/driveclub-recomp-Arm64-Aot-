@@ -174,7 +174,8 @@ final class PerformanceSettings {
     }
 
     static final class RenderOptions {
-        static final String[] FSR_LABELS = {"Desativado", "FSR 1", "FSR 1 + nitidez RCAS"};
+        static final String[] FSR_LABELS = {"Desativado", "FSR 3.1 · AA nativo", "FSR 3.1 · Qualidade",
+                "FSR 3.1 · Equilibrado", "FSR 3.1 · Desempenho", "FSR 3.1 · Ultra desempenho"};
         final boolean sceneVrs;
         final int fsrMode;
 
@@ -185,6 +186,7 @@ final class PerformanceSettings {
         }
 
         String fsrLabel() { return FSR_LABELS[fsrMode]; }
+        boolean fsrScalesScene() { return fsrMode > 1; }
     }
 
     private static AtomicFile renderOptionsFile(Context context) {
@@ -194,7 +196,9 @@ final class PerformanceSettings {
     static RenderOptions readRenderOptions(Context context) {
         try {
             String value = new String(renderOptionsFile(context).readFully(), StandardCharsets.US_ASCII);
-            if (value.matches("[01]:[012]")) return new RenderOptions(value.charAt(0) == '1', value.charAt(2) - '0');
+            if (value.matches("fsr31:[01]:[0-5]"))
+                return new RenderOptions(value.charAt(6) == '1', value.charAt(8) - '0');
+            if (value.matches("[01]:[012]")) return new RenderOptions(value.charAt(0) == '1', 0);
         } catch (IOException | RuntimeException missing) { /* Use the legacy VRS choice on upgrade. */ }
         AtomicFile legacy = new AtomicFile(new File(context.getNoBackupFilesDir(), "performance-scene-vrs"));
         try {
@@ -207,7 +211,7 @@ final class PerformanceSettings {
         FileOutputStream output = null;
         try {
             output = file.startWrite();
-            String value = (options.sceneVrs ? "1:" : "0:") + options.fsrMode;
+            String value = "fsr31:" + (options.sceneVrs ? "1:" : "0:") + options.fsrMode;
             output.write(value.getBytes(StandardCharsets.US_ASCII));
             file.finishWrite(output);
         } catch (IOException failure) {

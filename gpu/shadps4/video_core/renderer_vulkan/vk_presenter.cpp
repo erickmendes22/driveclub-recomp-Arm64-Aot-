@@ -535,6 +535,10 @@ void ReportDrawBudget(Scheduler& scheduler, u32 batch_limit,
     std::printf("PERF_GPU_BOUNDARY frames=%u disjoint_skips=%llu continued_after_clear=%llu\n",
                 frames, static_cast<unsigned long long>(disjoint_boundaries - previous_disjoint_boundaries),
                 static_cast<unsigned long long>(continued_clears - previous_continued_clears));
+    if (const u64 fsr_samples = samples(Work::Fsr31Dispatch)) {
+        std::printf("PERF_FSR31 frames=%u samples=%llu gpu_ms_per_sample=%.3f\n", frames,
+                    static_cast<unsigned long long>(fsr_samples), sample_ms(Work::Fsr31Dispatch));
+    }
     scheduler.ReportSampledRenderPasses(frames);
 #if defined(ARCH_ARM64)
     const auto srt = Shader::ReadSrtWalkerStats();
@@ -668,10 +672,7 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
     fsr_settings.rcas_attenuation =
         static_cast<float>(EmulatorSettings.GetRcasAttenuation() / 1000.f);
 
-#ifdef __ANDROID__
-    if (fsr_settings.enable)
-#endif
-        fsr_pass.Create(device, instance.GetAllocator(), num_images);
+    fsr_pass.Create(device, instance.GetAllocator(), num_images);
     // bbport: frames are composed in RGBA8 (what frame generation reads and writes) and
     // blitted into the swapchain's format.
     pp_pass.Create(device, FrameGenerator::ColorFormat);
@@ -1308,16 +1309,14 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         image_view = *image.FindView(view_info).image_view;
         image_size = vk::Extent2D{image.info.size.width, image.info.size.height};
         runtime.Transit(&image, vk::ImageLayout::eShaderReadOnlyOptimal,
-                        fsr_settings.enable ? vk::PipelineStageFlagBits2::eFragmentShader |
-                                                  vk::PipelineStageFlagBits2::eComputeShader
-                                            : vk::PipelineStageFlagBits2::eFragmentShader,
+                        vk::PipelineStageFlagBits2::eFragmentShader,
                         vk::AccessFlagBits2::eShaderRead);
         runtime.FlushBarriers();
     }
     BbFrame::NoteOutput(image_size.width, image_size.height);
     expected_ratio = static_cast<float>(image_size.width) / static_cast<float>(image_size.height);
 
-    image_view = fsr_pass.Render(draw_scheduler, cmdbuf, image_view, image_size, {frame->width, frame->height},
+    image_view = fsr_pass.Render(cmdbuf, image_view, image_size, {frame->width, frame->height},
                                  fsr_settings, frame->is_hdr);
 
     // Vulkan has no sRGB variant of the 10-bit format, so an A2R10G10B10Srgb buffer reaches
@@ -1447,7 +1446,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
             if (auto* prof = FgProfiler::Get()) {
                 prof->Mark(cmdbuf, FgProfileHudless, "fg hudless upscale+pp");
             }
-            const auto scaled = fsr_pass.Render(draw_scheduler, cmdbuf, source, hudless_size,
+            const auto scaled = fsr_pass.Render(cmdbuf, source, hudless_size,
                                                 {frame->width, frame->height}, fsr_settings,
                                                 frame->is_hdr);
             pp_pass.Render(cmdbuf, scaled, hudless_size, hudless_frame, pp_settings);

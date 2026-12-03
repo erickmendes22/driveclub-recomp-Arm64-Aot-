@@ -218,14 +218,17 @@ public final class PortActivity extends Activity {
                 graphics.addView(progress, -1, dp(12));
             }
             PerformanceSettings options = PerformanceSettings.read(this);
+            PerformanceSettings.RenderOptions render = PerformanceSettings.readRenderOptions(this);
             LinearLayout performance = card("Gráficos e desempenho");
-            performance.addView(text(options.summary(), 16, WHITE, true));
+            performance.addView(text(render.fsrScalesScene()
+                    ? options.frameLabel() + "\nInterna pelo preset FSR · saída " + options.outputLabel()
+                    : options.summary(), 16, WHITE, true));
             performance.addView(text(options.effectsSummary(), 14, MUTED, false));
-            performance.addView(text("Upscaling: " + PerformanceSettings.readRenderOptions(this).fsrLabel(), 14, MUTED, false));
+            performance.addView(text("Reconstrução temporal · " + render.fsrLabel(), 14, MUTED, false));
             performance.addView(text(preparing ? "Preparando as opções neste aparelho…"
                     : prepared != null && options.samePatches(preparedSettings) ? "Aplicado à preparação local."
                     : "As opções serão aplicadas ao preparar o jogo neste aparelho.", 14, MUTED, false));
-            Button configure = action(performance, "Ajustar FPS, resolução e patches", this::choosePerformance);
+            Button configure = action(performance, "Ajustar FPS, FSR, resolução e patches", this::choosePerformance);
             configure.setContentDescription("Configurar gráficos e desempenho");
             sourceActions.add(configure);
             action(performance, "Indicador: " + PerformanceSettings.hudLabel(PerformanceSettings.readHudMode(this)),

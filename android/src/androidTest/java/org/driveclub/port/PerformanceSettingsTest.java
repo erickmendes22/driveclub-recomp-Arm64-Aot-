@@ -63,9 +63,13 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
         Files.writeString(context.getNoBackupFilesDir().toPath().resolve("performance-scene-vrs"), "0");
         assertFalse(PerformanceSettings.readRenderOptions(context).sceneVrs);
         assertEquals(0, PerformanceSettings.readRenderOptions(context).fsrMode);
-        PerformanceSettings.saveRenderOptions(context, new PerformanceSettings.RenderOptions(true, 2));
+        Files.writeString(context.getNoBackupFilesDir().toPath().resolve("performance-render-options"), "0:2");
+        assertFalse(PerformanceSettings.readRenderOptions(context).sceneVrs);
+        assertEquals(0, PerformanceSettings.readRenderOptions(context).fsrMode);
+        PerformanceSettings.saveRenderOptions(context, new PerformanceSettings.RenderOptions(true, 5));
         assertTrue(PerformanceSettings.readRenderOptions(context).sceneVrs);
-        assertEquals(2, PerformanceSettings.readRenderOptions(context).fsrMode);
+        assertEquals(5, PerformanceSettings.readRenderOptions(context).fsrMode);
+        assertTrue(PerformanceSettings.readRenderOptions(context).fsrScalesScene());
         assertEquals("An earlier preparation snapshot stays immutable", 1080, original.internalHeight);
         Path generation = generation();
         Files.write(generation.resolve("work/prep/android-options.txt"), selected.preparationKey().getBytes(StandardCharsets.US_ASCII));
@@ -210,7 +214,7 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
             internal.setSelection(1); output.setSelection(0);
             CheckBox blur = find(root, CheckBox.class, "Desativar desfoque de movimento e de profundidade");
             assertNotNull(blur); blur.setChecked(true);
-            assertEquals(3, findDescription(root, "Selecionar modo FSR").getCount());
+            assertEquals(6, findDescription(root, "Selecionar modo FSR").getCount());
             CheckBox reflections = find(root, CheckBox.class, "Desativar reflexos em espaço de tela (SSR)");
             CheckBox extraFxaa = find(root, CheckBox.class, "Desativar o passe adicional de FXAA");
             assertFalse(reflections.isChecked()); assertFalse(extraFxaa.isChecked());
