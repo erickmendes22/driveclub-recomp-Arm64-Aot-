@@ -36,10 +36,14 @@ inline bool SelectFastRecordingCores(const cpu_set_t& allowed, const CpuScores& 
 }
 
 #ifdef __ANDROID__
-inline void ApplyAndroidRecordingAffinity(const char* worker) {
+inline bool AndroidRecordingAffinityEnabled() {
     const char* aot = std::getenv("BB_AOT");
     const char* setting = std::getenv("BB_ANDROID_RECORD_AFFINITY");
-    if (!aot || !aot[0] || (setting && setting[0] == '0')) {
+    return aot && aot[0] && !(setting && setting[0] == '0');
+}
+
+inline void ApplyAndroidRecordingAffinity(const char* worker) {
+    if (!AndroidRecordingAffinityEnabled()) {
         return;
     }
     struct Topology {

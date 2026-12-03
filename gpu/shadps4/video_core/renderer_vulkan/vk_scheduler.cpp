@@ -268,6 +268,14 @@ std::mutex Scheduler::submit_mutex;
 
 Scheduler::Scheduler(const Instance& instance, bool threaded_recording)
     : instance{instance}, work_semaphore{instance}, command_pool{instance, &work_semaphore} {
+#ifdef __ANDROID__
+    if (threaded_recording && instance.PreferFastRecordingCores() &&
+        BbThreads::AndroidRecordingAffinityEnabled()) {
+        // Start upload workers before a restricted recorder can initialize the
+        // copy pool. New threads inherit the CPU mask of their creator.
+        (void)BbCopy::Enabled();
+    }
+#endif
     // bbport: BB_VK_RECORD_THREAD=0 records on the calling thread.
     const char* env = std::getenv("BB_VK_RECORD_THREAD");
     if (threaded_recording && !(env && env[0] == '0')) {
