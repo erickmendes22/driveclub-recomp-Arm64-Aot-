@@ -382,6 +382,14 @@ public:
         return driver_id;
     }
 
+    bool PreferFastRecordingCores() const {
+#ifdef __ANDROID__
+        return driver_id == vk::DriverId::eQualcommProprietary && GetModelName() == "Adreno (TM) 840";
+#else
+        return false;
+#endif
+    }
+
     /// Returns the current driver version provided in Vulkan-formatted version numbers.
     u32 GetDriverVersion() const {
         return properties.driverVersion;

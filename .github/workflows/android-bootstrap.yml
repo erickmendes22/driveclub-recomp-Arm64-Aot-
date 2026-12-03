@@ -36,6 +36,7 @@ on:
       - 'tests/test_android_performance_options.cpp'
       - 'tests/test_gpu_performance.cpp'
       - 'tests/test_vk_timeline_reuse.cpp'
+      - 'tests/test_android_draw_affinity.cpp'
       - 'tests/test_gpu_present_results.cpp'
       - 'tests/test_tiling_dispatch.cpp'
       - 'tests/test_tiling_shader_bounds.py'
@@ -97,6 +98,8 @@ jobs:
           /tmp/test-gpu-performance
           c++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread tests/test_vk_timeline_reuse.cpp -o /tmp/test-vk-timeline-reuse
           /tmp/test-vk-timeline-reuse
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror tests/test_android_draw_affinity.cpp -o /tmp/test-android-draw-affinity
+          /tmp/test-android-draw-affinity
           c++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -Igpu/shim tools/test_intro_pacing.cpp -o /tmp/test-intro-pacing
           /tmp/test-intro-pacing
       - name: Test native file, input and memory contracts

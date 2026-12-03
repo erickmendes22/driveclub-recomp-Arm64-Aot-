@@ -200,7 +200,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     GpuProfiler::Init(instance, scheduler);
     if (DrawPipeWanted()) {
         constant_ring = std::make_unique<ConstantRing>(instance, scheduler);
-        draw_pipe = std::make_unique<DrawPipe>(&RunDrawPacket, this);
+        draw_pipe = std::make_unique<DrawPipe>(&RunDrawPacket, this, instance.PreferFastRecordingCores());
         if (BbStats::PipeCheckEnabled()) {
             static DrawPipe* checked_pipe = nullptr;
             checked_pipe = draw_pipe.get();

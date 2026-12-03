@@ -22,6 +22,7 @@
 #include <chrono>
 #include <cstring>
 #ifdef __ANDROID__
+#include "bbport_android_draw_affinity.h"
 #include <cerrno>
 #include <linux/futex.h>
 #include <sys/syscall.h>
@@ -42,9 +43,12 @@ public:
     /// Runs a packet on stage B.
     using Handler = void (*)(void* context, const u8* packet, u32 size);
 
-    DrawPipe(Handler handler_, void* context_) : handler{handler_}, context{context_} {
+    DrawPipe(Handler handler_, void* context_, bool prefer_fast_cores)
+        : handler{handler_}, context{context_} {
         ring = std::make_unique<u8[]>(Capacity);
-        thread = std::jthread([this](std::stop_token stop) { Run(stop); });
+        thread = std::jthread([this, prefer_fast_cores](std::stop_token stop) {
+            Run(stop, prefer_fast_cores);
+        });
     }
 
     ~DrawPipe() {
@@ -294,8 +298,13 @@ private:
         }
     }
 
-    void Run(std::stop_token stop) {
+    void Run(std::stop_token stop, [[maybe_unused]] bool prefer_fast_cores) {
         Common::SetCurrentThreadName("bb:DrawRec");
+#ifdef __ANDROID__
+        if (prefer_fast_cores) {
+            BbThreads::ApplyAndroidRecordingAffinity("DrawRec");
+        }
+#endif
         // The renderer's bottleneck: a core of its own and the GPU threads' priority (BB_CORE_OWNERS bit 2).
         if (BbThreads::CoreOwners() & BbThreads::kDrawThread) {
             BbThreads::MakeImportant();

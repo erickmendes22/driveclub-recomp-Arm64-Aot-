@@ -1022,6 +1022,7 @@ private:
     void AllocateWorkerCommandBuffers();
 
     std::unique_ptr<RecordChunk> AcquireChunk();
+    std::unique_ptr<RecordChunk> AcquireChunkLocked();
 
     /// Moves the full current chunk aside; a new one takes its place, swapped in first so the
     /// current chunk is never null, not even for a fault handler that records on this thread

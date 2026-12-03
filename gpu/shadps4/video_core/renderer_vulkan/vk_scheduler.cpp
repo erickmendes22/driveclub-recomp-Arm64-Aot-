@@ -3,6 +3,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "bbport_android_perf.h"
+#ifdef __ANDROID__
+#include "bbport_android_draw_affinity.h"
+#endif
 #include "bbport_frame_info.h"
 #include "bbport_cpu.h"
 #include <thread>
@@ -539,6 +542,10 @@ void Scheduler::TraceDirectRecording(void* caller) {
 
 std::unique_ptr<RecordChunk> Scheduler::AcquireChunk() {
     std::scoped_lock lk{recorder_mutex};
+    return AcquireChunkLocked();
+}
+
+std::unique_ptr<RecordChunk> Scheduler::AcquireChunkLocked() {
     if (free_chunks.empty()) {
         return std::make_unique<RecordChunk>();
     }
@@ -606,13 +613,12 @@ void Scheduler::KickRecording(bool force) {
     if (full_chunks.empty() && CurrentChunk().Empty()) {
         return;
     }
-    // The chunk that takes the current one's place, taken first and swapped in below: the
-    // current chunk is never null, not even for a fault handler recording on this thread
-    // meanwhile.
-    std::unique_ptr<RecordChunk> next = record_chunk->Empty() ? nullptr : AcquireChunk();
     bool wake;
     {
         std::scoped_lock lk{recorder_mutex};
+        // Recycle and publish under one lock. Swap in the replacement first so
+        // an inline fault handler always has a live current chunk.
+        auto next = record_chunk->Empty() ? nullptr : AcquireChunkLocked();
         for (auto& chunk : full_chunks) {
             recorder_queue.push_back(std::move(chunk));
         }
@@ -643,6 +649,11 @@ void Scheduler::SyncRecording() {
 
 void Scheduler::RecorderThread(std::stop_token stoken) {
     Common::SetCurrentThreadName("bb:VkRecorder");
+#ifdef __ANDROID__
+    if (instance.PreferFastRecordingCores()) {
+        BbThreads::ApplyAndroidRecordingAffinity("VkRecorder");
+    }
+#endif
     BbThreads::MakeImportant();
     BbThreads::ReserveCoreForCurrentThread(BbThreads::kRecorderThread);
     while (true) {
