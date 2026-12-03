@@ -1344,10 +1344,11 @@ static bool SkipMirrorDraw(const AmdGpu::Regs& regs, AmdGpu::CbDbExtent color_ex
     if constexpr (GraphicsCompat::AndroidBuild) {
         // A scaled main scene can have the same padded pitch. Only ordinary
         // draws into the known visible auxiliary extent qualify on Android.
-        if (!color || !color_extent.Valid() ||
+        if (!color || !regs.color_target_mask.GetMask(0) || !color_extent.Valid() ||
             !GraphicsCompat::MirrorSceneExtent(color_extent.width, color_extent.height) ||
             regs.color_control.mode != AmdGpu::ColorControl::OperationMode::Normal ||
-            regs.num_indices <= 6 || !regs.depth_control.depth_enable || !regs.depth_control.depth_write_enable) {
+            regs.blend_control[0].enable || regs.num_indices <= 6 || !regs.depth_control.depth_enable ||
+            !regs.depth_control.depth_write_enable || !regs.depth_buffer.DepthValid()) {
             return false;
         }
     }
