@@ -69,7 +69,7 @@ final class PerformanceSettingsDialog {
         label(form, "Reconstrução temporal", true);
         Spinner fsr = spinner(form, PerformanceSettings.RenderOptions.FSR_LABELS, render.fsrMode,
                 "Selecionar modo FSR");
-        label(form, "AA nativo usa a resolução interna selecionada. Os presets partem da resolução de saída, com mínimo de 960 × 540 no Android.", false);
+        label(form, "AA nativo usa a resolução interna selecionada. De Qualidade a Ultra desempenho, cada preset define a resolução interna a partir da saída escolhida.", false);
 
         label(form, "Resolução interna", true);
         Spinner internal = resolution(form, PerformanceSettings.INTERNAL_HEIGHTS, current.internalHeight,

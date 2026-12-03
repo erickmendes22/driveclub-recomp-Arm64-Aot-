@@ -288,9 +288,9 @@ struct Runtime {
 
 namespace {
 constexpr u64 Bytes = 128 * 1024, Guest = 0x1000000000ull;
-std::vector<u8> Pattern() {
-    std::vector<u8> bytes(Bytes);
-    for (u64 i = 0; i < Bytes; ++i) bytes[i] = u8((i * 73 + (i >> 8) * 19) ^ 0xa6);
+std::vector<u8> Pattern(u64 bytes_count) {
+    std::vector<u8> bytes(bytes_count);
+    for (u64 i = 0; i < bytes_count; ++i) bytes[i] = u8((i * 73 + (i >> 8) * 19) ^ 0xa6);
     return bytes;
 }
 void HostReadBarrier(Context& context) {
@@ -305,15 +305,15 @@ void HostReadBarrier(Context& context) {
     vkCmdPipelineBarrier2(context.command, &info);
 }
 void CopyCase(Context& context, const char* name, bool alias, u64 alias_offset,
-              std::vector<vk::BufferCopy> regions, bool snapshot) {
+              std::vector<vk::BufferCopy> regions, bool snapshot, u64 allocation_size = Bytes) {
     using VideoCore::MemoryType;
-    VideoCore::Buffer allocation(context, Bytes, MemoryType::Sparse, Guest);
+    VideoCore::Buffer allocation(context, allocation_size, MemoryType::Sparse, Guest);
     std::unique_ptr<VideoCore::Buffer> second;
-    if (alias) second = std::make_unique<VideoCore::Buffer>(context, Bytes - alias_offset,
+    if (alias) second = std::make_unique<VideoCore::Buffer>(context, allocation_size - alias_offset,
         MemoryType::Sparse, Guest + alias_offset, &allocation, alias_offset);
     auto* destination = alias ? second.get() : &allocation;
-    auto initial = Pattern(), expected = initial;
-    std::memcpy(allocation.mapped, initial.data(), Bytes);
+    auto initial = Pattern(allocation_size), expected = initial;
+    std::memcpy(allocation.mapped, initial.data(), allocation_size);
     for (const auto& region : regions)
         for (u64 j = 0; j < region.size; ++j)
             expected[alias_offset + region.dstOffset + j] = initial[region.srcOffset + j];
@@ -329,7 +329,8 @@ void CopyCase(Context& context, const char* name, bool alias, u64 alias_offset,
     }
     HostReadBarrier(context);
     context.Submit();
-    Require(std::memcmp(allocation.mapped, expected.data(), Bytes) == 0, "copy output or untouched bytes differ");
+    Require(std::memcmp(allocation.mapped, expected.data(), allocation_size) == 0,
+            "copy output or untouched bytes differ");
     for (const auto& scratch : runtime.staging_pool.buffers) {
         for (u64 i = 0; i < 64; ++i) {
             Require(scratch->mapped[i] == 0xa5, "scratch prefix corrupted");
@@ -385,6 +386,8 @@ int main() {
         CopyCase(context, "same buffer backward overlap", false, 0, {{16, 0, 4096}}, true);
         CopyCase(context, "cross-region cycle", false, 0, {{0, 8192, 128}, {8192, 0, 128}}, true);
         CopyCase(context, "sparse aliases with rebased offsets", true, 4096, {{4096, 16, 4096}}, true);
+        CopyCase(context, "Driveclub 768x512 depth alias from the FSR race", true, 0x80000,
+                 {{0, 0, 0x180000}}, true, 0x210000);
         CopyCase(context, "overlapping destinations retain region order", false, 0,
                  {{0, 32768, 512}, {8192, 33024, 512}}, false);
         CopyCase(context, "cross-region snapshot and destination ordering", true, 0,
@@ -398,7 +401,7 @@ int main() {
                   {32768, 32896, 32}, {65536, 65664, 0}}, false);
         DependencyCase(context);
         context.validation.Clean();
-        std::puts("PASS buffer aliases: 2 invalid controls rejected, 10 production GPU cases passed");
+        std::puts("PASS buffer aliases: 2 invalid controls rejected, 11 production GPU cases passed");
         std::puts("Coverage: real VkDeviceMemory aliases; sparse arena metadata modeled; no vkQueueBindSparse claim.");
         return 0;
     } catch (const std::exception& error) {

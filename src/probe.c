@@ -1158,7 +1158,7 @@ static void apply_ui_resolution(unsigned char *image, uint64_t size) {
            ui_w, ui_h, out_w, out_h, aspect);
 }
 static int upscale_render_size(uint32_t out_w, uint32_t out_h, uint32_t *render_w,
-                               uint32_t *render_h, int *limited) {
+                               uint32_t *render_h) {
     static const struct { const char *name; float scale; } scales[] = {
         {"quality", 1.5f}, {"balanced", 1.7f}, {"performance", 2.0f}, {"ultra_performance", 3.0f}};
     const char *aa=getenv("BB_AA"), *want=getenv("BB_AA_SCALE");
@@ -1168,17 +1168,6 @@ static int upscale_render_size(uint32_t out_w, uint32_t out_h, uint32_t *render_
     if (scale<=0.0f || out_w<640 || out_w>16384 || out_h<360 || out_h>8640) return 0;
     *render_w=(uint32_t)((float)out_w/scale+4.0f)/8*8;
     *render_h=(uint32_t)((float)out_h/scale+4.0f)/8*8;
-    *limited=0;
-#ifdef __ANDROID__
-    // The engine reuses the scene arena for larger auxiliary views. At
-    // 424x240 the 768x512 view spills into the next depth and color buffers.
-    // Stay within the internal resolutions already used by the Android port.
-    if (*render_w<960 || *render_h<540) {
-        *render_w=out_w<960 ? out_w : 960;
-        *render_h=out_h<540 ? out_h : 540;
-        *limited=1;
-    }
-#endif
     return 1;
 }
 
@@ -1189,17 +1178,16 @@ static int has_upscale_layout(const unsigned char *image, uint64_t size) {
 
 static void apply_upscale_render_size(unsigned char *image, uint64_t size) {
     uint32_t out_w, out_h, render_w, render_h;
-    int limited;
     if (size<0x12d0558) return;
     memcpy(&out_w,image+0x754c1b,4); memcpy(&out_h,image+0x754c21,4);
-    if (!upscale_render_size(out_w,out_h,&render_w,&render_h,&limited)) return;
+    if (!upscale_render_size(out_w,out_h,&render_w,&render_h)) return;
     if (!has_upscale_layout(image,size)) {
         printf("Upscaling: the game's output size is not where eboot 1.28 has it; rendering at the output size\n");
         return;
     }
     memcpy(image+0x12d0544,&render_w,4); memcpy(image+0x12d0554,&render_h,4);
-    printf("Upscaling: the game renders at %ux%u for its %ux%u output (%s%s)\n",
-           render_w,render_h,out_w,out_h,getenv("BB_AA_SCALE"),limited ? ", Android scene floor" : "");
+    printf("Upscaling: the game renders at %ux%u for its %ux%u output (%s)\n",
+           render_w,render_h,out_w,out_h,getenv("BB_AA_SCALE"));
 }
 /* The game's render height once the patches and upscaling are applied, read before they are (the GPU starts first):
  * the last patch-file write over +0x12d0554 (or the output height at +0x754c21 over the upscale factor), else the
@@ -1230,8 +1218,7 @@ static int32_t planned_render_height(const unsigned char *image, uint64_t size, 
         const uint32_t out_w=peek_patched_u32(image,size,patch_file,0x754c1b);
         const uint32_t out_h=peek_patched_u32(image,size,patch_file,0x754c21);
         uint32_t render_w, render_h;
-        int limited;
-        if (upscale_render_size(out_w,out_h,&render_w,&render_h,&limited)) return (int32_t)render_h;
+        if (upscale_render_size(out_w,out_h,&render_w,&render_h)) return (int32_t)render_h;
     }
     const uint32_t h=peek_patched_u32(image,size,patch_file,0x12d0554);
     return h>=360 && h<=8640 ? (int32_t)h : 0;

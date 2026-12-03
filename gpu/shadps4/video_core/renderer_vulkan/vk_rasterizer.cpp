@@ -3710,9 +3710,14 @@ bool Rasterizer::CopyDepthToColorBuffer(VideoCore::Image& src, VideoCore::Image*
                           (!dst || (src_info.size == dst->info.size && !dst->info.props.is_depth &&
                                     valid_image(*dst)));
     const bool disjoint = !src.Overlaps(dst_address, bytes);
+    // Smaller FSR targets can reuse the same guest arena as the auxiliary
+    // 768x512 view. The raw compute dispatch races its own reads when those
+    // ranges overlap. Runtime::CopyBuffer snapshots aliased ranges on the GPU.
+    const bool snapshot_overlap = !disjoint && GraphicsCompat::AndroidBuild && depth32 &&
+                                  drive_aa->Upscaling();
     const bool mapped = memory->ClampRangeSize(src_info.guest_address, bytes) == bytes &&
                         memory->ClampRangeSize(dst_address, bytes) == bytes;
-    if (!raw || !geometry || !disjoint || !mapped) {
+    if (!raw || !geometry || (!disjoint && !snapshot_overlap) || !mapped) {
         const u64 rejected = GraphicsForensics::Note(depth32 ? Event::Depth32CopyRejected
                                                              : Event::Depth16CopyRejected);
         if (GraphicsForensics::Enabled() && (rejected <= 12 || rejected % 1024 == 0)) {
@@ -3766,6 +3771,16 @@ bool Rasterizer::CopyDepthToColorBuffer(VideoCore::Image& src, VideoCore::Image*
     const auto [destination, destination_offset] = target;
     const vk::BufferCopy copy{source_offset, destination_offset, bytes};
     runtime.CopyBuffer(source, destination, std::span{&copy, 1});
+    if (snapshot_overlap) {
+        static u64 observed{};
+        if (++observed <= 4 || observed % 1024 == 0) {
+            std::printf("GPU_FSR31 depth_copy_overlap extent=%ux%u bytes=%u src=%#llx dst=%#llx count=%llu\n",
+                        src_info.size.width, src_info.size.height, bytes,
+                        static_cast<unsigned long long>(src_info.guest_address),
+                        static_cast<unsigned long long>(dst_address),
+                        static_cast<unsigned long long>(observed));
+        }
+    }
     buffer_cache.NoteBindingsRecorded();
     texture_cache.InvalidateMemoryFromGPU(dst_address, bytes);
     if (dst) {
@@ -3801,7 +3816,9 @@ bool Rasterizer::CopyDepthToColorBuffer(VideoCore::Image& src, VideoCore::Image*
         scheduler.EndDepthCopyTiming(*depth_timing);
     }
 #endif
-    CaptureDepthCopy(src, dst, dst_address, source, source_offset, destination, destination_offset);
+    if (!snapshot_overlap) {
+        CaptureDepthCopy(src, dst, dst_address, source, source_offset, destination, destination_offset);
+    }
     return true;
 }
 

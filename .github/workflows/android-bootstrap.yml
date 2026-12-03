@@ -34,6 +34,7 @@ on:
       - 'tests/test_android_imports.cpp'
       - 'tests/test_android_offline_services.cpp'
       - 'tests/test_android_performance_options.cpp'
+      - 'tests/test_fsr_render_size.py'
       - 'tests/test_gpu_performance.cpp'
       - 'tests/test_vk_timeline_reuse.cpp'
       - 'tests/test_android_draw_affinity.cpp'
@@ -90,6 +91,7 @@ jobs:
           /tmp/test-metadata
       - name: Test Android performance identity and actual presentation metrics
         run: |
+          python3 tests/test_fsr_render_size.py
           c++ -std=c++20 -O2 -Wall -Wextra -Werror tests/test_android_prepare_options.cpp -o /tmp/test-android-prepare-options
           /tmp/test-android-prepare-options
           c++ -std=c++20 -O2 -Wall -Wextra -Werror tests/test_android_performance_options.cpp -o /tmp/test-performance-options
