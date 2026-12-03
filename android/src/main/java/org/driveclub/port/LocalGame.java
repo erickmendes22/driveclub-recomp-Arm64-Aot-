@@ -18,7 +18,8 @@ final class LocalGame {
     interface Progress { void update(int stage, String message); }
     private static native String prepareNative(String root, int frameMode, int internalHeight,
                                                 int outputHeight, boolean disableMotionBlur, int variableFpsLimit,
-                                                boolean disablePhotomodeProcessing, boolean freePhotomodeCamera, Progress progress);
+                                                boolean disablePhotomodeProcessing, boolean freePhotomodeCamera,
+                                                int graphicsPatches, Progress progress);
     static native String ebootBuildNative(String path) throws IOException;
     private static final String[] MODULES = {"sce_module/libc.prx", "sce_module/libSceFios2.prx", "libtbb.prx",
             "libfmod.prx", "libfmodstudio.prx", "iksemelGNMm.prx", "logiWheel.prx", "oskGNMm.prx"};
@@ -122,7 +123,7 @@ final class LocalGame {
             log.write("Desempenho", settings.summary() + "\n" + settings.effectsSummary());
             String error = prepareNative(next.toString(), settings.frameMode, settings.internalHeight,
                     settings.outputHeight, settings.disableMotionBlur, settings.variableFpsLimit,
-                    settings.disablePhotomodeProcessing, settings.freePhotomodeCamera, progress);
+                    settings.disablePhotomodeProcessing, settings.freePhotomodeCamera, settings.graphicsPatches, progress);
             if (!error.isEmpty()) throw new IOException(error);
             if (BuildConfig.CPU_AOT) LocalAot.prepare(context, next, log, progress);
             remove(baseDir);

@@ -221,6 +221,7 @@ public final class PortActivity extends Activity {
             LinearLayout performance = card("Gráficos e desempenho");
             performance.addView(text(options.summary(), 16, WHITE, true));
             performance.addView(text(options.effectsSummary(), 14, MUTED, false));
+            performance.addView(text("Upscaling: " + PerformanceSettings.readRenderOptions(this).fsrLabel(), 14, MUTED, false));
             performance.addView(text(preparing ? "Preparando as opções neste aparelho…"
                     : prepared != null && options.samePatches(preparedSettings) ? "Aplicado à preparação local."
                     : "As opções serão aplicadas ao preparar o jogo neste aparelho.", 14, MUTED, false));
@@ -569,7 +570,7 @@ public final class PortActivity extends Activity {
         PerformanceSettings current = PerformanceSettings.read(this);
         PerformanceSettingsDialog.create(this, current, selected -> {
             if (preparing || packageBusy) { notice("Desempenho", "Aguarde a operação atual terminar."); return; }
-            if (current.samePatches(selected)) return;
+            if (current.samePatches(selected)) { body(); return; }
             try {
                 selected.save(this);
                 log.write("Desempenho", "Opções selecionadas: " + selected.summary());

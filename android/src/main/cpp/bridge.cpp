@@ -52,7 +52,7 @@ extern "C" JNIEXPORT jstring JNICALL
 Java_org_driveclub_port_LocalGame_prepareNative(JNIEnv* env, jclass, jstring path,
         jint frame_mode, jint internal_height, jint output_height, jboolean disable_motion_blur,
         jint variable_fps_limit, jboolean disable_photomode_processing, jboolean free_photomode_camera,
-        jobject progress) {
+        jint graphics_patches, jobject progress) {
     const char* raw = env->GetStringUTFChars(path, nullptr);
     if (!raw) return nullptr;
     std::filesystem::path root(raw);
@@ -73,6 +73,7 @@ Java_org_driveclub_port_LocalGame_prepareNative(JNIEnv* env, jclass, jstring pat
             throw std::runtime_error("Opção inválida do modo foto");
         PreparePatchOptions options{frame_mode, internal_height, output_height, disable_motion_blur == JNI_TRUE,
                 variable_fps_limit, disable_photomode_processing == JNI_TRUE, free_photomode_camera == JNI_TRUE};
+        options.graphics_patches = graphics_patches;
 #ifdef DRIVECLUB_ANDROID_AOT
         options.native_aot = true;
 #endif

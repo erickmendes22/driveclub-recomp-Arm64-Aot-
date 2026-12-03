@@ -7,7 +7,9 @@
 #include "video_core/renderer_vulkan/vk_common.h"
 #include "video_core/texture_cache/image.h"
 
-namespace Vulkan::HostPasses {
+namespace Vulkan {
+class Scheduler;
+namespace HostPasses {
 
 class FsrPass {
 public:
@@ -19,7 +21,7 @@ public:
 
     void Create(vk::Device device, VmaAllocator allocator, u32 num_images);
 
-    vk::ImageView Render(vk::CommandBuffer cmdbuf, vk::ImageView input, vk::Extent2D input_size,
+    vk::ImageView Render(Scheduler& scheduler, vk::CommandBuffer cmdbuf, vk::ImageView input, vk::Extent2D input_size,
                          vk::Extent2D output_size, Settings settings, bool hdr);
 
 private:
@@ -35,7 +37,7 @@ private:
     };
 
     void ResizeAndInvalidate(u32 width, u32 height);
-    void CreateImages(Img& img) const;
+    void CreateImages(Img& img, bool use_rcas) const;
 
     vk::Device device{};
     u32 num_images{};
@@ -49,8 +51,12 @@ private:
     vk::UniquePipeline rcas_pipeline{};
 
     vk::Extent2D cur_size{};
+#ifdef __ANDROID__
+    vk::Extent2D reported_input{}, reported_output{};
+#endif
     u32 cur_image{};
     std::vector<Img> available_imgs;
 };
 
-} // namespace Vulkan::HostPasses
+} // namespace HostPasses
+} // namespace Vulkan

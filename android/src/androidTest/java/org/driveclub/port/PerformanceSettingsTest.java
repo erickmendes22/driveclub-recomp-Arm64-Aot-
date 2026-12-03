@@ -60,6 +60,12 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
         PerformanceSettings selected = new PerformanceSettings(PerformanceSettings.FIXED_60, 720, 720, true);
         selected.save(context);
         assertTrue(selected.samePatches(PerformanceSettings.read(context)));
+        Files.writeString(context.getNoBackupFilesDir().toPath().resolve("performance-scene-vrs"), "0");
+        assertFalse(PerformanceSettings.readRenderOptions(context).sceneVrs);
+        assertEquals(0, PerformanceSettings.readRenderOptions(context).fsrMode);
+        PerformanceSettings.saveRenderOptions(context, new PerformanceSettings.RenderOptions(true, 2));
+        assertTrue(PerformanceSettings.readRenderOptions(context).sceneVrs);
+        assertEquals(2, PerformanceSettings.readRenderOptions(context).fsrMode);
         assertEquals("An earlier preparation snapshot stays immutable", 1080, original.internalHeight);
         Path generation = generation();
         Files.write(generation.resolve("work/prep/android-options.txt"), selected.preparationKey().getBytes(StandardCharsets.US_ASCII));
@@ -152,13 +158,14 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
         // any guest input is read; CheckJNI catches further calls with a pending exception.
         System.loadLibrary("driveclub_android");
         java.lang.reflect.Method prepare = LocalGame.class.getDeclaredMethod("prepareNative", String.class,
-                int.class, int.class, int.class, boolean.class, int.class, boolean.class, boolean.class, LocalGame.Progress.class);
+                int.class, int.class, int.class, boolean.class, int.class, boolean.class, boolean.class,
+                int.class, LocalGame.Progress.class);
         prepare.setAccessible(true);
         IllegalStateException expected = new IllegalStateException("test progress failure");
         LocalGame.Progress rejected = (stage, message) -> { throw expected; };
         try {
             prepare.invoke(null, Files.createDirectory(sandbox.resolve("empty-prepare")).toString(),
-                    0, 1080, 1080, false, 60, false, false, rejected);
+                    0, 1080, 1080, false, 60, false, false, 0, rejected);
             fail("A progress callback exception must not be swallowed");
         } catch (java.lang.reflect.InvocationTargetException failure) {
             assertSame("JNI must preserve the original Java exception", expected, failure.getCause());
@@ -203,6 +210,11 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
             internal.setSelection(1); output.setSelection(0);
             CheckBox blur = find(root, CheckBox.class, "Desativar desfoque de movimento e de profundidade");
             assertNotNull(blur); blur.setChecked(true);
+            assertEquals(3, findDescription(root, "Selecionar modo FSR").getCount());
+            CheckBox reflections = find(root, CheckBox.class, "Desativar reflexos em espaço de tela (SSR)");
+            CheckBox extraFxaa = find(root, CheckBox.class, "Desativar o passe adicional de FXAA");
+            assertFalse(reflections.isChecked()); assertFalse(extraFxaa.isChecked());
+            reflections.setChecked(true); extraFxaa.setChecked(true);
             CheckBox processing = find(root, CheckBox.class, "Modo foto: desativar processamento adicional");
             CheckBox camera = find(root, CheckBox.class, "Modo foto: liberar limites da câmera");
             assertNotNull(processing); assertNotNull(camera);
@@ -228,10 +240,12 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
         assertTrue("Apply must deliver its selected settings within 10 seconds", applyDelivered.await(10, TimeUnit.SECONDS));
         assertTrue("The applied editor must close within 10 seconds", applyDismissed.await(10, TimeUnit.SECONDS));
         assertNotNull("The Apply callback must contain a settings snapshot", applied.get());
-        PerformanceSettings expected = new PerformanceSettings(PerformanceSettings.VARIABLE, 720, 720, true, 120, true, true);
+        PerformanceSettings expected = new PerformanceSettings(PerformanceSettings.VARIABLE, 720, 720, true, 120, true, true,
+                PerformanceSettings.PATCH_NO_SSR | PerformanceSettings.PATCH_NO_FXAA);
         assertTrue(expected.samePatches(applied.get()));
         applied.get().save(context);
         assertTrue(expected.samePatches(PerformanceSettings.read(context)));
+        assertTrue(expected.samePatches(PerformanceSettings.parse(expected.preparationKey())));
         AtomicReference<PerformanceSettings> cancelledApply = new AtomicReference<>();
         CountDownLatch cancelDismissed = new CountDownLatch(1);
         ui.onUi(() -> {

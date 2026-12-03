@@ -74,34 +74,47 @@ final class PerformanceSettingsDialog {
                 "Selecionar resolução de saída do jogo");
         label(form, "Imagem entregue pelo jogo. A superfície da tela pode ter outro tamanho.", false);
 
-        CheckBox blur = checkbox(form, "Desativar desfoque de movimento e de profundidade", current.disableMotionBlur);
+        PerformanceSettings.RenderOptions render = PerformanceSettings.readRenderOptions(activity);
+        label(form, "Upscaling da imagem para a tela", true);
+        Spinner fsr = spinner(form, PerformanceSettings.RenderOptions.FSR_LABELS, render.fsrMode,
+                "Selecionar modo FSR");
+        label(form, "O FSR 1 amplia a saída do jogo quando ela é menor que a imagem exibida. A opção RCAS acrescenta nitidez e usa um passe extra.", false);
         CheckBox vrs = checkbox(form, "VRS 2×2 na geometria da cena (Adreno)",
-                PerformanceSettings.readSceneVrs(activity));
+                render.sceneVrs);
         label(form, "Reduz as amostras de sombreamento em superfícies opacas. Requer suporte do driver e vale na próxima abertura.", false);
+        label(form, "Patches de desempenho", true);
+        CheckBox blur = checkbox(form, "Desativar desfoque de movimento e de profundidade", current.disableMotionBlur);
+        CheckBox ssr = checkbox(form, "Desativar reflexos em espaço de tela (SSR)", current.hasPatch(PerformanceSettings.PATCH_NO_SSR));
+        CheckBox heat = checkbox(form, "Desativar a miragem de calor", current.hasPatch(PerformanceSettings.PATCH_NO_HEAT_HAZE));
+        CheckBox fxaa = checkbox(form, "Desativar o passe adicional de FXAA", current.hasPatch(PerformanceSettings.PATCH_NO_FXAA));
         label(form, "Modo foto", true);
         label(form, "As duas opções abaixo afetam somente o modo foto.", false);
         CheckBox photoProcessing = checkbox(form, "Modo foto: desativar processamento adicional", current.disablePhotomodeProcessing);
         label(form, "Reduz o processamento do modo foto e pode mudar a aparência da captura.", false);
         CheckBox photoCamera = checkbox(form, "Modo foto: liberar limites da câmera", current.freePhotomodeCamera);
         label(form, "Remove os limites de distância, altura e colisão da câmera do modo foto.", false);
-        label(form, "Ao aplicar, o aplicativo prepara os patches neste aparelho. As opções valem na próxima abertura do jogo.", false);
+        label(form, "Alterar patches prepara o jogo neste aparelho. FSR e VRS valem na próxima abertura.", false);
         return new AlertDialog.Builder(activity).setTitle("Gráficos e desempenho").setView(scroll)
                 .setNegativeButton("Cancelar", null)
                 .setPositiveButton("Aplicar", (dialog, which) -> {
                     try {
-                        PerformanceSettings.saveSceneVrs(activity, vrs.isChecked());
+                        PerformanceSettings.saveRenderOptions(activity,
+                                new PerformanceSettings.RenderOptions(vrs.isChecked(), fsr.getSelectedItemPosition()));
                     } catch (java.io.IOException failure) {
-                        android.widget.Toast.makeText(activity, "Não foi possível salvar o VRS",
+                        android.widget.Toast.makeText(activity, "Não foi possível salvar FSR e VRS",
                                 android.widget.Toast.LENGTH_LONG).show();
                         return;
                     }
                     int mode = current.frameMode;
                     for (int i = 0; i < ids.length; ++i) if (modes.getCheckedRadioButtonId() == ids[i]) mode = i;
+                    int patches = (ssr.isChecked() ? PerformanceSettings.PATCH_NO_SSR : 0)
+                            | (heat.isChecked() ? PerformanceSettings.PATCH_NO_HEAT_HAZE : 0)
+                            | (fxaa.isChecked() ? PerformanceSettings.PATCH_NO_FXAA : 0);
                     apply.apply(new PerformanceSettings(mode,
                             PerformanceSettings.INTERNAL_HEIGHTS[internal.getSelectedItemPosition()],
                             PerformanceSettings.OUTPUT_HEIGHTS[output.getSelectedItemPosition()], blur.isChecked(),
                             PerformanceSettings.VARIABLE_FPS_LIMITS[limit.getSelectedItemPosition()],
-                            photoProcessing.isChecked(), photoCamera.isChecked()));
+                            photoProcessing.isChecked(), photoCamera.isChecked(), patches));
                 }).create();
     }
 

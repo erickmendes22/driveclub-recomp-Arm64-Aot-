@@ -1,6 +1,6 @@
 // c++ -std=c++20 -O2 -Wall -Wextra -Werror tests/test_android_prepare_options.cpp -o out/test-android-prepare-options
 // Uses the public patch catalogue and synthetic ELF/PSF bytes only. No game
-// executable, module bytes, game-derived signatures or private fixture needed.
+// executable, module bytes or private fixture needed.
 #include "../launcher/prepare.cpp"
 #include "../android/src/main/cpp/performance_options.h"
 #include <cassert>
@@ -212,6 +212,47 @@ void Photomode(const std::vector<PatchEntry>& catalogue) {
   std::cout << "PASS: optional photomode writes, distinct cache identities and executable signature rejection\n";
 }
 
+void GraphicsEffects(const std::vector<PatchEntry>& catalogue) {
+  auto synthetic = catalogue;
+  std::erase_if(synthetic, [](const auto& entry) { return entry.always; });
+  SelfFile self;
+  self.elf.assign(image_size, 0);
+  self.ph.push_back(Ph{.type = 1, .flags = 5, .filesz = image_size, .memsz = image_size});
+  constexpr const char* names[] = {"Disable screen-space reflections", "Disable heat haze",
+                                   "Disable the additional FXAA pass"};
+  PreparePatchOptions options;
+  options.graphics_patches = 7;
+  const auto guarded = AndroidPatchSelection(synthetic, options);
+  assert(guarded.size() == 3);
+  for (const auto& entry : guarded) {
+    assert(entry.app_version == "01.28" && entry.app_elf == "eboot.bin");
+    assert(!entry.always && entry.lines.size() == 1 && entry.lines.front().hash.size() == 16);
+  }
+  Reject([&] { CompilePatches(guarded, nullptr, self, image_size, true); }, "signature mismatch");
+
+  for (auto& entry : synthetic) for (const auto* name : names) {
+    if (entry.name == name) entry.lines.front().hash = Fnv1a64(Bytes(15, 0));
+  }
+  std::set<std::string> identities;
+  for (int mask = 0; mask < 8; ++mask) {
+    options.graphics_patches = mask;
+    const auto key = PreparePatchOptionsIdentity(options);
+    assert(identities.insert(key).second);
+    AndroidPerformance::Options runtime;
+    assert(AndroidPerformance::Parse(key, runtime) && runtime.graphics_patches == mask);
+    const auto selected = AndroidPatchSelection(synthetic, options);
+    for (int i = 0; i < 3; ++i) assert(Named(selected, names[i]) == bool(mask & (1 << i)));
+    const auto writes = Decode(CompilePatches(selected, nullptr, self, image_size, true));
+    assert(writes.size() == selected.size());
+    for (const auto& [offset, data] : writes) {
+      (void)offset;
+      assert(data.size() == 15 && data[12] == 0x31 && data[13] == 0xc0 && data[14] == 0x90);
+    }
+  }
+  assert(self.elf == Bytes(image_size, 0));
+  std::cout << "PASS: independently scoped SSR, heat haze and FXAA with original-byte guards\n";
+}
+
 Bytes Metadata(const std::string& title, const std::string& version) {
   const std::string keys("TITLE_ID\0APP_VER\0", 17);
   const std::string values = title + '\0' + version + '\0';
@@ -367,5 +408,6 @@ int main() {
   const auto catalogue = ParsePatches(std::string(bytes.begin(), bytes.end()));
   Selection(catalogue);
   Photomode(catalogue);
+  GraphicsEffects(catalogue);
   Generations(catalogue);
 }

@@ -1071,6 +1071,9 @@ std::vector<PatchEntry> AndroidPatchSelection(const std::vector<PatchEntry>& lis
   if (options.disable_motion_blur) selected.push_back(require("Disable motion blur and depth of field"));
   if (options.disable_photomode_processing) selected.push_back(require("Disable Photomode Processing"));
   if (options.free_photomode_camera) selected.push_back(require("Remove Photomode Camera Limits"));
+  if (options.graphics_patches & 1) selected.push_back(require("Disable screen-space reflections"));
+  if (options.graphics_patches & 2) selected.push_back(require("Disable heat haze"));
+  if (options.graphics_patches & 4) selected.push_back(require("Disable the additional FXAA pass"));
   return selected;
 }
 
@@ -1112,13 +1115,17 @@ std::string PreparePatchOptionsIdentity(const PreparePatchOptions& options) {
     Fail("Android internal resolution must be 540p, 720p, 900p or 1080p.");
   if (options.output_height != 720 && options.output_height != 1080)
     Fail("Android output resolution must be 720p or 1080p (16:9).");
-  return "android-patches-v2\nframe_mode=" + std::to_string(options.frame_mode) +
+  if (options.graphics_patches < 0 || options.graphics_patches > 7)
+    Fail("Invalid Android graphics patch mask.");
+  const char* schema = options.graphics_patches ? "android-patches-v3" : "android-patches-v2";
+  return std::string(schema) + "\nframe_mode=" + std::to_string(options.frame_mode) +
          "\ninternal_height=" + std::to_string(options.internal_height) +
          "\noutput_height=" + std::to_string(options.output_height) +
          "\ndisable_motion_blur=" + (options.disable_motion_blur ? "1\n" : "0\n") +
          "variable_fps_limit=" + std::to_string(options.variable_fps_limit) +
          "\ndisable_photomode_processing=" + (options.disable_photomode_processing ? "1\n" : "0\n") +
-         "free_photomode_camera=" + (options.free_photomode_camera ? "1\n" : "0\n");
+         "free_photomode_camera=" + (options.free_photomode_camera ? "1\n" : "0\n") +
+         (options.graphics_patches ? "graphics_patches=" + std::to_string(options.graphics_patches) + "\n" : "");
 }
 
 UpdateMetadata InspectUpdateMetadata(const std::vector<uint8_t>& bytes) {

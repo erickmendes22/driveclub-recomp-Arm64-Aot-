@@ -14,6 +14,7 @@ struct Options {
     int variable_fps_limit = 60;
     bool disable_photomode_processing = false;
     bool free_photomode_camera = false;
+    int graphics_patches = 0;
 
     int FrameLimit() const {
         return frame_mode == 3 ? variable_fps_limit : frame_mode == 2 ? 1000 : frame_mode == 1 ? 60 : 30;
@@ -27,23 +28,27 @@ struct Options {
         return std::to_string(output_height * 16 / 9) + "x" + std::to_string(output_height);
     }
     std::string Key() const {
-        return "android-patches-v2\nframe_mode=" + std::to_string(frame_mode) +
+        const char* schema = graphics_patches ? "android-patches-v3" : "android-patches-v2";
+        return std::string(schema) + "\nframe_mode=" + std::to_string(frame_mode) +
                "\ninternal_height=" + std::to_string(internal_height) +
                "\noutput_height=" + std::to_string(output_height) +
                "\ndisable_motion_blur=" + (disable_motion_blur ? "1\n" : "0\n") +
                "variable_fps_limit=" + std::to_string(variable_fps_limit) +
                "\ndisable_photomode_processing=" + (disable_photomode_processing ? "1\n" : "0\n") +
-               "free_photomode_camera=" + (free_photomode_camera ? "1\n" : "0\n");
+               "free_photomode_camera=" + (free_photomode_camera ? "1\n" : "0\n") +
+               (graphics_patches ? "graphics_patches=" + std::to_string(graphics_patches) + "\n" : "");
     }
 };
 
 inline bool Parse(std::string_view text, Options& out) {
     constexpr std::string_view header = "android-patches-v2\n";
+    constexpr std::string_view graphics_header = "android-patches-v3\n";
     constexpr std::string_view legacy_header = "android-patches-v1\n";
     const bool legacy = text.starts_with(legacy_header);
-    if ((!legacy && !text.starts_with(header)) || text.size() > 256) return false;
+    const bool has_graphics = text.starts_with(graphics_header);
+    if ((!legacy && !has_graphics && !text.starts_with(header)) || text.size() > 256) return false;
     const auto original = text;
-    text.remove_prefix(legacy ? legacy_header.size() : header.size());
+    text.remove_prefix(legacy ? legacy_header.size() : has_graphics ? graphics_header.size() : header.size());
     const auto field = [&](std::string_view name, int& value) {
         if (!text.starts_with(name)) return false;
         text.remove_prefix(name.size());
@@ -63,6 +68,8 @@ inline bool Parse(std::string_view text, Options& out) {
     if (!legacy && (!field("variable_fps_limit=", parsed.variable_fps_limit) ||
         !field("disable_photomode_processing=", photomode_processing) ||
         !field("free_photomode_camera=", photomode_camera))) return false;
+    if (has_graphics && (!field("graphics_patches=", parsed.graphics_patches) ||
+                        parsed.graphics_patches < 1 || parsed.graphics_patches > 7)) return false;
     if (!text.empty() || parsed.frame_mode < 0 || parsed.frame_mode > (legacy ? 2 : 3) ||
         (parsed.variable_fps_limit != 40 && parsed.variable_fps_limit != 45 && parsed.variable_fps_limit != 60 &&
          parsed.variable_fps_limit != 90 && parsed.variable_fps_limit != 120) ||
