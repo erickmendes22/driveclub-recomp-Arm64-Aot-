@@ -8,6 +8,7 @@
 #include "common/types.h"
 
 #include <functional>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -26,7 +27,7 @@ public:
         return *Common::Singleton<DataBase>::Instance();
     }
 
-    void Open();
+    void Open(const std::string& driver_suffix = {});
     void Close();
     [[nodiscard]] bool IsOpened() const {
         return opened;

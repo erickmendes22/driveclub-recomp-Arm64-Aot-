@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <cstdlib>
+#ifdef __ANDROID__
+#include <cstdio>
+#include <fmt/ranges.h>
+#endif
 #include <xxhash.h>
 #include "common/serdes.h"
 #include "common/scope_exit.h"
@@ -363,7 +367,18 @@ void PipelineCache::WarmUp() {
         return;
     }
 
+#ifdef __ANDROID__
+    // A different ICD can require a different shader profile for the same GPU.
+    // Keep both caches so a driver switch does not discard either one's warm-up.
+    const auto uuid = instance.GetPipelineCacheUUID();
+    const auto driver_suffix = fmt::format("-vk{:04x}-{:08x}-{}-{:08x}-{:02x}",
+        instance.GetVendorID(), instance.GetDeviceID(), u32(instance.GetDriverID()),
+        instance.GetDriverVersion(), fmt::join(uuid.begin(), uuid.end(), ""));
+    std::printf("GPU: Android pipeline cache driver key %s\n", driver_suffix.c_str());
+    Storage::DataBase::Instance().Open(driver_suffix);
+#else
     Storage::DataBase::Instance().Open();
+#endif
 
     // Check if cache is compatible
     std::vector<u8> profile_data{};
