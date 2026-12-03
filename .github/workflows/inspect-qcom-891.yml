@@ -1,0 +1,35 @@
+name: Inspect Qualcomm 891 package metadata
+on:
+  push:
+    branches: [android-bootstrap]
+    paths: [.github/workflows/inspect-qcom-891.yml]
+permissions:
+  contents: read
+jobs:
+  elf:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Read packaged ELF dependency names
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/qcom891.zip"
+          curl --fail --silent --show-error --location --retry 2 --max-time 80 'https://github.com/StevenMXZ/Adreno-Tools-Drivers/releases/download/v891.17/v891.17.zip' -o "$archive"
+          sha256sum "$archive"
+          python3 - "$archive" <<'PY'
+          import pathlib, subprocess, sys, tempfile, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z, tempfile.TemporaryDirectory() as root:
+              for entry in z.infolist():
+                  print(entry.filename, entry.file_size, flush=True)
+                  name = pathlib.PurePosixPath(entry.filename).name
+                  if name == "meta.json" and entry.file_size <= 8192:
+                      print(z.read(entry).decode(), flush=True)
+                  elif ".so" in name and entry.file_size <= 128*1024*1024:
+                      target = pathlib.Path(root, "entry.so")
+                      target.write_bytes(z.read(entry))
+                      result = subprocess.check_output(["readelf", "--dynamic", str(target)], text=True)
+                      for line in result.splitlines():
+                          if any("(" + tag + ")" in line for tag in ("NEEDED", "RPATH", "RUNPATH", "SONAME")):
+                              print(line, flush=True)
+          PY
