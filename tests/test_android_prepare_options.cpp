@@ -219,11 +219,12 @@ void GraphicsEffects(const std::vector<PatchEntry>& catalogue) {
   self.elf.assign(image_size, 0);
   self.ph.push_back(Ph{.type = 1, .flags = 5, .filesz = image_size, .memsz = image_size});
   constexpr const char* names[] = {"Disable screen-space reflections", "Disable heat haze",
-                                   "Disable the additional FXAA pass"};
+                                   "Disable the additional FXAA pass", "Disable lens dust",
+                                   "Disable ambient occlusion volumes"};
   PreparePatchOptions options;
-  options.graphics_patches = 7;
+  options.graphics_patches = 31;
   const auto guarded = AndroidPatchSelection(synthetic, options);
-  assert(guarded.size() == 3);
+  assert(guarded.size() == std::size(names));
   for (const auto& entry : guarded) {
     assert(entry.app_version == "01.28" && entry.app_elf == "eboot.bin");
     assert(!entry.always && entry.lines.size() == 1 && entry.lines.front().hash.size() == 16);
@@ -234,14 +235,14 @@ void GraphicsEffects(const std::vector<PatchEntry>& catalogue) {
     if (entry.name == name) entry.lines.front().hash = Fnv1a64(Bytes(15, 0));
   }
   std::set<std::string> identities;
-  for (int mask = 0; mask < 8; ++mask) {
+  for (int mask = 0; mask <= 31; ++mask) {
     options.graphics_patches = mask;
     const auto key = PreparePatchOptionsIdentity(options);
     assert(identities.insert(key).second);
     AndroidPerformance::Options runtime;
     assert(AndroidPerformance::Parse(key, runtime) && runtime.graphics_patches == mask);
     const auto selected = AndroidPatchSelection(synthetic, options);
-    for (int i = 0; i < 3; ++i) assert(Named(selected, names[i]) == bool(mask & (1 << i)));
+    for (size_t i = 0; i < std::size(names); ++i) assert(Named(selected, names[i]) == bool(mask & (1 << i)));
     const auto writes = Decode(CompilePatches(selected, nullptr, self, image_size, true));
     assert(writes.size() == selected.size());
     for (const auto& [offset, data] : writes) {
@@ -250,7 +251,7 @@ void GraphicsEffects(const std::vector<PatchEntry>& catalogue) {
     }
   }
   assert(self.elf == Bytes(image_size, 0));
-  std::cout << "PASS: independently scoped SSR, heat haze and FXAA with original-byte guards\n";
+  std::cout << "PASS: five independent visual effects with original-byte guards\n";
 }
 
 Bytes Metadata(const std::string& title, const std::string& version) {

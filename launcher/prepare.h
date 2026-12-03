@@ -22,7 +22,7 @@ struct PreparePatchOptions {
   bool disable_photomode_processing = false;
   bool free_photomode_camera = false;
   bool native_aot = false; // Android ARM64 compilation uses native masked-memory hooks.
-  int graphics_patches = 0; // bits: 1 SSR, 2 heat haze, 4 extra FXAA
+  int graphics_patches = 0; // bits: 1 SSR, 2 heat haze, 4 extra FXAA, 8 lens dust, 16 ambient occlusion volumes
 };
 
 // Exact content of prep/android-options.txt, including its final newline.

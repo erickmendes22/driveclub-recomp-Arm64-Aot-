@@ -539,6 +539,11 @@ void ReportDrawBudget(Scheduler& scheduler, u32 batch_limit,
         std::printf("PERF_FSR31 frames=%u samples=%llu gpu_ms_per_sample=%.3f\n", frames,
                     static_cast<unsigned long long>(fsr_samples), sample_ms(Work::Fsr31Dispatch));
     }
+    if (BbStats::mirror_skipping.load(std::memory_order_relaxed)) {
+        const auto skipped = BbStats::mirror_skipped.exchange(0, std::memory_order_relaxed);
+        std::printf("PERF_MIRROR frames=%u skipped_draws=%llu\n", frames,
+                    static_cast<unsigned long long>(skipped));
+    }
     scheduler.ReportSampledRenderPasses(frames);
 #if defined(ARCH_ARM64)
     const auto srt = Shader::ReadSrtWalkerStats();

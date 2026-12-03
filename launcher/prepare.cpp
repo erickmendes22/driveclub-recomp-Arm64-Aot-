@@ -1074,6 +1074,8 @@ std::vector<PatchEntry> AndroidPatchSelection(const std::vector<PatchEntry>& lis
   if (options.graphics_patches & 1) selected.push_back(require("Disable screen-space reflections"));
   if (options.graphics_patches & 2) selected.push_back(require("Disable heat haze"));
   if (options.graphics_patches & 4) selected.push_back(require("Disable the additional FXAA pass"));
+  if (options.graphics_patches & 8) selected.push_back(require("Disable lens dust"));
+  if (options.graphics_patches & 16) selected.push_back(require("Disable ambient occlusion volumes"));
   return selected;
 }
 
@@ -1115,9 +1117,10 @@ std::string PreparePatchOptionsIdentity(const PreparePatchOptions& options) {
     Fail("Android internal resolution must be 540p, 720p, 900p or 1080p.");
   if (options.output_height != 720 && options.output_height != 1080)
     Fail("Android output resolution must be 720p or 1080p (16:9).");
-  if (options.graphics_patches < 0 || options.graphics_patches > 7)
+  if (options.graphics_patches < 0 || options.graphics_patches > 31)
     Fail("Invalid Android graphics patch mask.");
-  const char* schema = options.graphics_patches ? "android-patches-v3" : "android-patches-v2";
+  const char* schema = options.graphics_patches > 7 ? "android-patches-v4" :
+                       options.graphics_patches ? "android-patches-v3" : "android-patches-v2";
   return std::string(schema) + "\nframe_mode=" + std::to_string(options.frame_mode) +
          "\ninternal_height=" + std::to_string(options.internal_height) +
          "\noutput_height=" + std::to_string(options.output_height) +

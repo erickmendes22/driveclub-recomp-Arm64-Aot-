@@ -1324,7 +1324,7 @@ bool Rasterizer::FilterDrawPasses() const {
 
 // Performance option BB_MIRROR_RATE=N: the second, small scene the game renders every frame (768x512, the mirror
 // views) is drawn only every Nth frame (0: never). Its targets keep their last picture in between.
-static bool SkipMirrorDraw(const AmdGpu::Regs& regs) {
+static bool SkipMirrorDraw(const AmdGpu::Regs& regs, AmdGpu::CbDbExtent color_extent) {
     static const u32 rate = [] {
         const char* env = std::getenv("BB_MIRROR_RATE");
         const u32 value = env ? u32(std::max(0, std::atoi(env))) : 1u;
@@ -1340,6 +1340,16 @@ static bool SkipMirrorDraw(const AmdGpu::Regs& regs) {
                                       regs.depth_buffer.Height() == 512);
     if (!small_scene) {
         return false;
+    }
+    if constexpr (GraphicsCompat::AndroidBuild) {
+        // A scaled main scene can have the same padded pitch. Only ordinary
+        // draws into the known visible auxiliary extent qualify on Android.
+        if (!color || !color_extent.Valid() ||
+            !GraphicsCompat::MirrorSceneExtent(color_extent.width, color_extent.height) ||
+            regs.color_control.mode != AmdGpu::ColorControl::OperationMode::Normal ||
+            regs.num_indices <= 6 || !regs.depth_control.depth_enable || !regs.depth_control.depth_write_enable) {
+            return false;
+        }
     }
     if constexpr (BB_DIAGNOSTICS) BbStats::mirror_seen.fetch_add(1, std::memory_order_relaxed);
     // A depth-only pass at this size is not a picture the game shows: its depth feeds the game's own
@@ -1396,12 +1406,16 @@ static bool SkipMirrorDraw(const AmdGpu::Regs& regs) {
     }
     const u64 frame = BbStats::gpu_frames.load(std::memory_order_relaxed);
     if (target->frame != frame) {
+        const bool first = target->frame == ~0ull;
         target->frame = frame;
         target->skip = rate == 0 ? target->uses++ != 0 : (target->uses++ % rate) != 0;
+        if (GraphicsCompat::AndroidBuild && first) target->skip = false;
         BbStats::mirror_stale[target - targets].store(target->skip, std::memory_order_relaxed);
     }
     BbStats::mirror_targets.store(num_targets, std::memory_order_relaxed);
-    if constexpr (BB_DIAGNOSTICS) BbStats::mirror_skipped.fetch_add(target->skip, std::memory_order_relaxed);
+    if constexpr (BB_DIAGNOSTICS && !GraphicsCompat::AndroidBuild) {
+        BbStats::mirror_skipped.fetch_add(target->skip, std::memory_order_relaxed);
+    }
     return target->skip;
 }
 
@@ -1410,7 +1424,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     if constexpr (BB_DIAGNOSTICS || GraphicsCompat::AndroidBuild) {
         BbStats::draws.fetch_add(1, std::memory_order_relaxed);
     }
-    if (SkipMirrorDraw(Regs())) {
+    if (SkipMirrorDraw(Regs(), CbExtent(0))) {
         // A draw that reads the mirror scene's own pictures keeps the simulation behind them in step (rain on the
         // windscreen, wipers): it is drawn every frame.
         bool feedback = false;
@@ -1423,6 +1437,9 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
             }
         }
         if (!feedback) {
+            if constexpr (GraphicsCompat::AndroidBuild) {
+                BbStats::mirror_skipped.fetch_add(1, std::memory_order_relaxed);
+            }
             return;
         }
         if constexpr (BB_DIAGNOSTICS) BbStats::mirror_feedback_kept.fetch_add(1, std::memory_order_relaxed);
@@ -4722,7 +4739,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 // A compute pass working from a picture that was not redrawn this frame would apply the same input
                 // again (a simulation that accumulates, such as water on the windscreen, then jumps): it is dropped
                 // together with the draws, so its result simply stays as it was.
-                if (stage.sw_stage == Shader::SwStage::Compute && BbStats::MirrorStale(image->info.guest_address)) {
+                if (!GraphicsCompat::AndroidBuild && stage.sw_stage == Shader::SwStage::Compute &&
+                    BbStats::MirrorStale(image->info.guest_address)) {
                     skip_mirror_dispatch = true;
                 }
                 // A draw into the mirror scene that reads one of its pictures is a feedback pass: learn its shader.

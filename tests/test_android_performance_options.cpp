@@ -43,12 +43,13 @@ int main() {
         assert(Parse(migrated.Key(), roundtrip) && migrated.Key() == roundtrip.Key());
     }
     const auto key = Options{}.Key();
-    for (int mask = 0; mask <= 7; ++mask) {
+    for (int mask = 0; mask <= 31; ++mask) {
         Options selected;
         selected.graphics_patches = mask;
         Options read;
         assert(Parse(selected.Key(), read) && read.graphics_patches == mask);
-        assert(selected.Key().starts_with(mask ? "android-patches-v3\n" : "android-patches-v2\n"));
+        assert(selected.Key().starts_with(mask > 7 ? "android-patches-v4\n" :
+                                          mask ? "android-patches-v3\n" : "android-patches-v2\n"));
     }
     Options parsed{1, 540, 720, true};
     const auto unchanged = parsed.Key();
@@ -57,7 +58,7 @@ int main() {
                            Options{-1, 1080, 1080, false}.Key(), Options{0, 800, 1080, false}.Key(),
                            Options{0, 1080, 1440, false}.Key(), Options{3, 1080, 1080, false, 0}.Key(),
                            Options{3, 1080, 1080, false, 30}.Key(), Options{3, 1080, 1080, false, 1000}.Key(),
-                           Options{0, 1080, 1080, false, 60, false, false, 8}.Key(),
+                           Options{0, 1080, 1080, false, 60, false, false, 32}.Key(),
                            key + "graphics_patches=7\n",
                            std::string("android-patches-v1\nframe_mode=3\ninternal_height=1080\noutput_height=1080\ndisable_motion_blur=0\n"),
                            std::string(257, '0')}) {

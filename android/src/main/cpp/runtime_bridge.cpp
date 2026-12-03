@@ -35,7 +35,7 @@ jmethodID apply_screenshot_policy;
 
 int configure_performance(const std::string& prepared, jint fsr_mode) {
     static constexpr const char* fsr_scales[] = {
-        "native", "native", "quality", "balanced", "performance", "ultra_performance"
+        "native", "native", "quality", "balanced", "performance"
     };
     if (fsr_mode < 0 || fsr_mode >= int(sizeof(fsr_scales) / sizeof(*fsr_scales))) return EINVAL;
     const std::string path = prepared + "/work/prep/android-options.txt";
@@ -79,10 +79,12 @@ int configure_performance(const std::string& prepared, jint fsr_mode) {
                 options.OutputResolution().c_str(),
                 options.disable_motion_blur ? "off" : "original", options.disable_photomode_processing ? "off" : "original",
                 options.free_photomode_camera ? "unrestricted" : "original", options.PresentMode());
-    std::printf("Android: executable patches SSR=%s heat_haze=%s extra_FXAA=%s\n",
+    std::printf("Android: executable patches SSR=%s heat_haze=%s extra_FXAA=%s lens_dust=%s AO_volumes=%s\n",
                 options.graphics_patches & 1 ? "off" : "original",
                 options.graphics_patches & 2 ? "off" : "original",
-                options.graphics_patches & 4 ? "off" : "original");
+                options.graphics_patches & 4 ? "off" : "original",
+                options.graphics_patches & 8 ? "off" : "original",
+                options.graphics_patches & 16 ? "off" : "original");
     if (options.frame_mode == 2 || (options.frame_mode == 3 && options.variable_fps_limit >= 90))
         std::puts("Android: experimental high-FPS timing; camera and replay behavior requires device validation");
     return 0;
@@ -390,7 +392,7 @@ extern "C" int driveclub_android_resolve(const char *path, char *out, size_t siz
 
 extern "C" JNIEXPORT jint JNICALL Java_org_driveclub_port_GameActivity_runNative(
         JNIEnv *env, jobject activity, jstring prepared_dir, jstring user_dir, jstring log_path, jstring aot_path,
-        jobject provider, jobject surface, jboolean scene_vrs, jint fsr_mode) {
+        jobject provider, jobject surface, jboolean scene_vrs, jint fsr_mode, jboolean alternate_mirror_draws) {
     if (started.exchange(true)) return EALREADY;
     const std::string prepared = utf(env, prepared_dir), user = utf(env, user_dir), log = utf(env, log_path);
     if (env->ExceptionCheck()) return ENOMEM;
@@ -406,7 +408,9 @@ extern "C" JNIEXPORT jint JNICALL Java_org_driveclub_port_GameActivity_runNative
                              "volte à garagem e prepare o jogo novamente.\n", error);
         return error;
     }
-    if (setenv("BB_ANDROID_SCENE_VRS", scene_vrs == JNI_TRUE ? "1" : "0", 1)) return errno;
+    if (setenv("BB_ANDROID_SCENE_VRS", scene_vrs == JNI_TRUE ? "1" : "0", 1) ||
+        setenv("BB_MIRROR_RATE", alternate_mirror_draws == JNI_TRUE ? "2" : "1", 1)) return errno;
+    std::printf("GPU_MIRROR rate=%d\n", alternate_mirror_draws == JNI_TRUE ? 2 : 1);
     if (!driveclub_vk_is_configured()) {
         std::fprintf(stderr, "Android: driver Vulkan não configurado: %s\n", driveclub_vk_last_error());
         return EINVAL;

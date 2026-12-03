@@ -38,13 +38,13 @@ int main(void) {
         {1280, 720, 856, 480, "quality"},
         {1280, 720, 752, 424, "balanced"},
         {1280, 720, 640, 360, "performance"},
-        {1280, 720, 424, 240, "ultra_performance"},
         {1920, 1080, 1280, 720, "quality"},
         {1920, 1080, 1128, 632, "balanced"},
         {1920, 1080, 960, 544, "performance"},
-        {1920, 1080, 640, 360, "ultra_performance"},
         {1280, 720, 960, 540, "native"},
         {1920, 1080, 960, 540, "native"},
+        {1280, 720, 960, 540, "ultra_performance"},
+        {1920, 1080, 960, 540, "ultra_performance"},
     };
     const size_t size = 0x12d0558;
     unsigned char *image = calloc(size, 1);
@@ -67,7 +67,7 @@ int main(void) {
         assert(peek_patched_u32(image, size, NULL, 0x754c21) == cases[i].out_h);
     }
     free(image);
-    puts("PASS: all eight FSR scales, both native AA sizes and the pre-init GPU plan");
+    puts("PASS: six Android FSR scales, native AA and rejection of the retired Ultra preset");
 }
 """
 

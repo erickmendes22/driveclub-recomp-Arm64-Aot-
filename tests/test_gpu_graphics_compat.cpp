@@ -24,4 +24,8 @@ static_assert(!ReducedPass(true, false, true, 1)); // The Order lighting grid
 static_assert(ReducedPass(true, true, true, 1));
 static_assert(!ReducedPass(true, true, true, 2));
 static_assert(!ReducedPass(false, true, true, 1));
-int main(){assert(!RangeBarriers(nullptr,true));std::puts("PASS: Android conservative Vulkan defaults and The Order attachmentless guard");}
+static_assert(MirrorSceneExtent(768, 512));
+static_assert(!MirrorSceneExtent(752, 424)); // Android Balanced at 720p can have a 768-wide pitch.
+static_assert(!MirrorSceneExtent(0, 0));
+
+int main(){assert(!RangeBarriers(nullptr,true));std::puts("PASS: Android Vulkan defaults, attachmentless and mirror extent guards");}

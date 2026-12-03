@@ -1160,7 +1160,11 @@ static void apply_ui_resolution(unsigned char *image, uint64_t size) {
 static int upscale_render_size(uint32_t out_w, uint32_t out_h, uint32_t *render_w,
                                uint32_t *render_h) {
     static const struct { const char *name; float scale; } scales[] = {
-        {"quality", 1.5f}, {"balanced", 1.7f}, {"performance", 2.0f}, {"ultra_performance", 3.0f}};
+        {"quality", 1.5f}, {"balanced", 1.7f}, {"performance", 2.0f},
+#ifndef __ANDROID__
+        {"ultra_performance", 3.0f},
+#endif
+    };
     const char *aa=getenv("BB_AA"), *want=getenv("BB_AA_SCALE");
     if (!aa || (strcmp(aa,"dlss") && strcmp(aa,"fsr3")) || !want) return 0;
     float scale=0.0f;

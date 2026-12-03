@@ -28,7 +28,8 @@ struct Options {
         return std::to_string(output_height * 16 / 9) + "x" + std::to_string(output_height);
     }
     std::string Key() const {
-        const char* schema = graphics_patches ? "android-patches-v3" : "android-patches-v2";
+        const char* schema = graphics_patches > 7 ? "android-patches-v4" :
+                             graphics_patches ? "android-patches-v3" : "android-patches-v2";
         return std::string(schema) + "\nframe_mode=" + std::to_string(frame_mode) +
                "\ninternal_height=" + std::to_string(internal_height) +
                "\noutput_height=" + std::to_string(output_height) +
@@ -43,12 +44,15 @@ struct Options {
 inline bool Parse(std::string_view text, Options& out) {
     constexpr std::string_view header = "android-patches-v2\n";
     constexpr std::string_view graphics_header = "android-patches-v3\n";
+    constexpr std::string_view extended_graphics_header = "android-patches-v4\n";
     constexpr std::string_view legacy_header = "android-patches-v1\n";
     const bool legacy = text.starts_with(legacy_header);
-    const bool has_graphics = text.starts_with(graphics_header);
+    const bool extended_graphics = text.starts_with(extended_graphics_header);
+    const bool has_graphics = extended_graphics || text.starts_with(graphics_header);
     if ((!legacy && !has_graphics && !text.starts_with(header)) || text.size() > 256) return false;
     const auto original = text;
-    text.remove_prefix(legacy ? legacy_header.size() : has_graphics ? graphics_header.size() : header.size());
+    text.remove_prefix(legacy ? legacy_header.size() : extended_graphics ? extended_graphics_header.size() :
+                       has_graphics ? graphics_header.size() : header.size());
     const auto field = [&](std::string_view name, int& value) {
         if (!text.starts_with(name)) return false;
         text.remove_prefix(name.size());
@@ -69,7 +73,7 @@ inline bool Parse(std::string_view text, Options& out) {
         !field("disable_photomode_processing=", photomode_processing) ||
         !field("free_photomode_camera=", photomode_camera))) return false;
     if (has_graphics && (!field("graphics_patches=", parsed.graphics_patches) ||
-                        parsed.graphics_patches < 1 || parsed.graphics_patches > 7)) return false;
+                        parsed.graphics_patches < 1 || parsed.graphics_patches > 31)) return false;
     if (!text.empty() || parsed.frame_mode < 0 || parsed.frame_mode > (legacy ? 2 : 3) ||
         (parsed.variable_fps_limit != 40 && parsed.variable_fps_limit != 45 && parsed.variable_fps_limit != 60 &&
          parsed.variable_fps_limit != 90 && parsed.variable_fps_limit != 120) ||

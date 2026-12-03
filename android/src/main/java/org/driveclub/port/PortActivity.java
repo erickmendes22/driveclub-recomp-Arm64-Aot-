@@ -225,6 +225,8 @@ public final class PortActivity extends Activity {
                     : options.summary(), 16, WHITE, true));
             performance.addView(text(options.effectsSummary(), 14, MUTED, false));
             performance.addView(text("Reconstrução temporal · " + render.fsrLabel(), 14, MUTED, false));
+            if (render.alternateMirrorDraws)
+                performance.addView(text("Reflexos · atualização alternada", 14, MUTED, false));
             performance.addView(text(preparing ? "Preparando as opções neste aparelho…"
                     : prepared != null && options.samePatches(preparedSettings) ? "Aplicado à preparação local."
                     : "As opções serão aplicadas ao preparar o jogo neste aparelho.", 14, MUTED, false));

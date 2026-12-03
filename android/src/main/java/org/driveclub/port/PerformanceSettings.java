@@ -15,9 +15,11 @@ final class PerformanceSettings {
     static final int ORIGINAL_30 = 0, FIXED_60 = 1, UNLOCKED = 2, VARIABLE = 3;
     static final int HUD_COMPACT = 0, HUD_DETAILED = 1, HUD_HIDDEN = 2;
     static final int PATCH_NO_SSR = 1, PATCH_NO_HEAT_HAZE = 2, PATCH_NO_FXAA = 4;
+    static final int PATCH_NO_LENS_DUST = 8, PATCH_NO_AO_VOLUMES = 16;
     private static final String PREFS = "performance-settings";
     private static final String PATCH_SCHEMA = "android-patches-v2";
     private static final String GRAPHICS_PATCH_SCHEMA = "android-patches-v3";
+    private static final String EXTENDED_GRAPHICS_PATCH_SCHEMA = "android-patches-v4";
     private static final String LEGACY_PATCH_SCHEMA = "android-patches-v1";
     static final int[] INTERNAL_HEIGHTS = {540, 720, 900, 1080};
     static final int[] OUTPUT_HEIGHTS = {720, 1080};
@@ -43,7 +45,7 @@ final class PerformanceSettings {
                         int graphicsPatches) {
         if (frameMode < ORIGINAL_30 || frameMode > VARIABLE
                 || !contains(INTERNAL_HEIGHTS, internalHeight) || !contains(OUTPUT_HEIGHTS, outputHeight)
-                || !contains(VARIABLE_FPS_LIMITS, variableFpsLimit) || graphicsPatches < 0 || graphicsPatches > 7)
+                || !contains(VARIABLE_FPS_LIMITS, variableFpsLimit) || graphicsPatches < 0 || graphicsPatches > 31)
             throw new IllegalArgumentException("Configuração de desempenho inválida");
         this.frameMode = frameMode;
         this.internalHeight = internalHeight;
@@ -79,7 +81,7 @@ final class PerformanceSettings {
 
     /** Include every patch option; a HUD preference never invalidates a game generation. */
     String preparationKey() {
-        return (graphicsPatches == 0 ? PATCH_SCHEMA : GRAPHICS_PATCH_SCHEMA)
+        return (graphicsPatches == 0 ? PATCH_SCHEMA : graphicsPatches > 7 ? EXTENDED_GRAPHICS_PATCH_SCHEMA : GRAPHICS_PATCH_SCHEMA)
                 + "\nframe_mode=" + frameMode + "\ninternal_height=" + internalHeight
                 + "\noutput_height=" + outputHeight + "\ndisable_motion_blur=" + (disableMotionBlur ? 1 : 0)
                 + "\nvariable_fps_limit=" + variableFpsLimit
@@ -102,7 +104,7 @@ final class PerformanceSettings {
             String[] lines = value.split("\n");
             if (lines.length == 0) throw new IllegalArgumentException();
             boolean legacy = LEGACY_PATCH_SCHEMA.equals(lines[0]);
-            boolean hasGraphics = GRAPHICS_PATCH_SCHEMA.equals(lines[0]);
+            boolean hasGraphics = GRAPHICS_PATCH_SCHEMA.equals(lines[0]) || EXTENDED_GRAPHICS_PATCH_SCHEMA.equals(lines[0]);
             if (lines.length != (legacy ? 5 : hasGraphics ? 9 : 8)
                     || (!legacy && !hasGraphics && !PATCH_SCHEMA.equals(lines[0])))
                 throw new IllegalArgumentException();
@@ -156,6 +158,8 @@ final class PerformanceSettings {
         if (hasPatch(PATCH_NO_SSR)) disabled.add("SSR");
         if (hasPatch(PATCH_NO_HEAT_HAZE)) disabled.add("miragem de calor");
         if (hasPatch(PATCH_NO_FXAA)) disabled.add("FXAA adicional");
+        if (hasPatch(PATCH_NO_LENS_DUST)) disabled.add("poeira na lente");
+        if (hasPatch(PATCH_NO_AO_VOLUMES)) disabled.add("volumes de oclusão ambiente");
         return "Desfoque de movimento e profundidade: " + (disableMotionBlur ? "desativados" : "originais")
                 + (disabled.length() == 0 ? "" : "\nDesativados: " + disabled)
                 + "\nModo foto: processamento " + (disablePhotomodeProcessing ? "reduzido" : "original")
@@ -174,15 +178,18 @@ final class PerformanceSettings {
     }
 
     static final class RenderOptions {
+        static final int FSR_PERFORMANCE = 4;
         static final String[] FSR_LABELS = {"Desativado", "FSR 3.1 · AA nativo", "FSR 3.1 · Qualidade",
-                "FSR 3.1 · Equilibrado", "FSR 3.1 · Desempenho", "FSR 3.1 · Ultra desempenho"};
+                "FSR 3.1 · Equilibrado", "FSR 3.1 · Desempenho"};
         final boolean sceneVrs;
         final int fsrMode;
+        final boolean alternateMirrorDraws;
 
-        RenderOptions(boolean sceneVrs, int fsrMode) {
+        RenderOptions(boolean sceneVrs, int fsrMode, boolean alternateMirrorDraws) {
             if (fsrMode < 0 || fsrMode >= FSR_LABELS.length) throw new IllegalArgumentException("Modo FSR inválido");
             this.sceneVrs = sceneVrs;
             this.fsrMode = fsrMode;
+            this.alternateMirrorDraws = alternateMirrorDraws;
         }
 
         String fsrLabel() { return FSR_LABELS[fsrMode]; }
@@ -196,14 +203,16 @@ final class PerformanceSettings {
     static RenderOptions readRenderOptions(Context context) {
         try {
             String value = new String(renderOptionsFile(context).readFully(), StandardCharsets.US_ASCII);
-            if (value.matches("fsr31:[01]:[0-5]"))
-                return new RenderOptions(value.charAt(6) == '1', value.charAt(8) - '0');
-            if (value.matches("[01]:[012]")) return new RenderOptions(value.charAt(0) == '1', 0);
+            if (value.matches("fsr31:[01]:[0-5](:[01])?"))
+                return new RenderOptions(value.charAt(6) == '1',
+                        Math.min(value.charAt(8) - '0', RenderOptions.FSR_PERFORMANCE),
+                        value.length() == 11 && value.charAt(10) == '1');
+            if (value.matches("[01]:[012]")) return new RenderOptions(value.charAt(0) == '1', 0, false);
         } catch (IOException | RuntimeException missing) { /* Use the legacy VRS choice on upgrade. */ }
         AtomicFile legacy = new AtomicFile(new File(context.getNoBackupFilesDir(), "performance-scene-vrs"));
         try {
-            return new RenderOptions(!"0".equals(new String(legacy.readFully(), StandardCharsets.US_ASCII)), 0);
-        } catch (IOException | RuntimeException missing) { return new RenderOptions(true, 0); }
+            return new RenderOptions(!"0".equals(new String(legacy.readFully(), StandardCharsets.US_ASCII)), 0, false);
+        } catch (IOException | RuntimeException missing) { return new RenderOptions(true, 0, false); }
     }
 
     static void saveRenderOptions(Context context, RenderOptions options) throws IOException {
@@ -211,7 +220,8 @@ final class PerformanceSettings {
         FileOutputStream output = null;
         try {
             output = file.startWrite();
-            String value = "fsr31:" + (options.sceneVrs ? "1:" : "0:") + options.fsrMode;
+            String value = "fsr31:" + (options.sceneVrs ? "1:" : "0:") + options.fsrMode
+                    + (options.alternateMirrorDraws ? ":1" : ":0");
             output.write(value.getBytes(StandardCharsets.US_ASCII));
             file.finishWrite(output);
         } catch (IOException failure) {

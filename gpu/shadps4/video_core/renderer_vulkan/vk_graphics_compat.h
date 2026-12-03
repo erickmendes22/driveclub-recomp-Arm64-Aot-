@@ -33,4 +33,7 @@ constexpr bool ReducedPass(bool scene_started, bool has_attachments,
                            bool raster_scaling, std::uint32_t samples) {
     return scene_started && has_attachments && raster_scaling && samples == 1;
 }
+constexpr bool MirrorSceneExtent(std::uint32_t width, std::uint32_t height) {
+    return width == 768 && height == 512;
+}
 } // namespace Vulkan::GraphicsCompat

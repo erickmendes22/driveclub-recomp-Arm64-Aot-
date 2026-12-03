@@ -68,9 +68,15 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
                 "0:2".getBytes(StandardCharsets.US_ASCII));
         assertFalse(PerformanceSettings.readRenderOptions(context).sceneVrs);
         assertEquals(0, PerformanceSettings.readRenderOptions(context).fsrMode);
-        PerformanceSettings.saveRenderOptions(context, new PerformanceSettings.RenderOptions(true, 5));
+        Files.write(context.getNoBackupFilesDir().toPath().resolve("performance-render-options"),
+                "fsr31:0:5".getBytes(StandardCharsets.US_ASCII));
+        assertFalse(PerformanceSettings.readRenderOptions(context).sceneVrs);
+        assertEquals(4, PerformanceSettings.readRenderOptions(context).fsrMode);
+        assertFalse(PerformanceSettings.readRenderOptions(context).alternateMirrorDraws);
+        PerformanceSettings.saveRenderOptions(context, new PerformanceSettings.RenderOptions(true, 4, true));
         assertTrue(PerformanceSettings.readRenderOptions(context).sceneVrs);
-        assertEquals(5, PerformanceSettings.readRenderOptions(context).fsrMode);
+        assertEquals(4, PerformanceSettings.readRenderOptions(context).fsrMode);
+        assertTrue(PerformanceSettings.readRenderOptions(context).alternateMirrorDraws);
         assertTrue(PerformanceSettings.readRenderOptions(context).fsrScalesScene());
         assertEquals("An earlier preparation snapshot stays immutable", 1080, original.internalHeight);
         Path generation = generation();
@@ -216,11 +222,15 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
             internal.setSelection(1); output.setSelection(0);
             CheckBox blur = find(root, CheckBox.class, "Desativar desfoque de movimento e de profundidade");
             assertNotNull(blur); blur.setChecked(true);
-            assertEquals(6, findDescription(root, "Selecionar modo FSR").getCount());
+            assertEquals(5, findDescription(root, "Selecionar modo FSR").getCount());
             CheckBox reflections = find(root, CheckBox.class, "Desativar reflexos em espaço de tela (SSR)");
             CheckBox extraFxaa = find(root, CheckBox.class, "Desativar o passe adicional de FXAA");
             assertFalse(reflections.isChecked()); assertFalse(extraFxaa.isChecked());
             reflections.setChecked(true); extraFxaa.setChecked(true);
+            CheckBox lensDust = find(root, CheckBox.class, "Desativar poeira na lente");
+            CheckBox aoVolumes = find(root, CheckBox.class, "Desativar volumes de oclusão ambiente");
+            assertFalse(lensDust.isChecked()); assertFalse(aoVolumes.isChecked());
+            lensDust.setChecked(true); aoVolumes.setChecked(true);
             CheckBox processing = find(root, CheckBox.class, "Modo foto: desativar processamento adicional");
             CheckBox camera = find(root, CheckBox.class, "Modo foto: liberar limites da câmera");
             assertNotNull(processing); assertNotNull(camera);
@@ -247,7 +257,8 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
         assertTrue("The applied editor must close within 10 seconds", applyDismissed.await(10, TimeUnit.SECONDS));
         assertNotNull("The Apply callback must contain a settings snapshot", applied.get());
         PerformanceSettings expected = new PerformanceSettings(PerformanceSettings.VARIABLE, 720, 720, true, 120, true, true,
-                PerformanceSettings.PATCH_NO_SSR | PerformanceSettings.PATCH_NO_FXAA);
+                PerformanceSettings.PATCH_NO_SSR | PerformanceSettings.PATCH_NO_FXAA
+                        | PerformanceSettings.PATCH_NO_LENS_DUST | PerformanceSettings.PATCH_NO_AO_VOLUMES);
         assertTrue(expected.samePatches(applied.get()));
         applied.get().save(context);
         assertTrue(expected.samePatches(PerformanceSettings.read(context)));
