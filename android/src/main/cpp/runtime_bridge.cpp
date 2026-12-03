@@ -392,7 +392,8 @@ extern "C" int driveclub_android_resolve(const char *path, char *out, size_t siz
 
 extern "C" JNIEXPORT jint JNICALL Java_org_driveclub_port_GameActivity_runNative(
         JNIEnv *env, jobject activity, jstring prepared_dir, jstring user_dir, jstring log_path, jstring aot_path,
-        jobject provider, jobject surface, jboolean scene_vrs, jint fsr_mode, jboolean alternate_mirror_draws) {
+        jobject provider, jobject surface, jboolean scene_vrs, jint fsr_mode, jboolean alternate_mirror_draws,
+        jboolean original_shadow_culling) {
     if (started.exchange(true)) return EALREADY;
     const std::string prepared = utf(env, prepared_dir), user = utf(env, user_dir), log = utf(env, log_path);
     if (env->ExceptionCheck()) return ENOMEM;
@@ -409,8 +410,10 @@ extern "C" JNIEXPORT jint JNICALL Java_org_driveclub_port_GameActivity_runNative
         return error;
     }
     if (setenv("BB_ANDROID_SCENE_VRS", scene_vrs == JNI_TRUE ? "1" : "0", 1) ||
-        setenv("BB_MIRROR_RATE", alternate_mirror_draws == JNI_TRUE ? "2" : "1", 1)) return errno;
+        setenv("BB_MIRROR_RATE", alternate_mirror_draws == JNI_TRUE ? "2" : "1", 1) ||
+        setenv("BB_CULL_SCALE_SHADOW", original_shadow_culling == JNI_TRUE ? "1" : "0.25", 1)) return errno;
     std::printf("GPU_MIRROR rate=%d\n", alternate_mirror_draws == JNI_TRUE ? 2 : 1);
+    std::printf("GPU_SHADOWS caster_cull_scale=%s\n", original_shadow_culling == JNI_TRUE ? "1" : "0.25");
     if (!driveclub_vk_is_configured()) {
         std::fprintf(stderr, "Android: driver Vulkan não configurado: %s\n", driveclub_vk_last_error());
         return EINVAL;

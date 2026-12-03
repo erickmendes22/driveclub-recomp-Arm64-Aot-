@@ -28,7 +28,7 @@ import java.nio.file.StandardCopyOption;
 public final class GameActivity extends Activity implements SurfaceHolder.Callback {
     private native int runNative(String preparedDir, String userDir, String logPath, String aotPath,
                                  RuntimeFiles files, Surface surface, boolean sceneVrs, int fsrMode,
-                                 boolean alternateMirrorDraws);
+                                 boolean alternateMirrorDraws, boolean originalShadowCulling);
     private static native void inputNative(int buttons, float lx, float ly, float rx, float ry, float l2, float r2);
     private static native double[] performanceNative();
     private static native int graphicsCaptureNative(String archive);
@@ -219,7 +219,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                         : "Bionic + FEX; conteúdo aberto diretamente das pastas escolhidas");
                 PerformanceSettings.RenderOptions render = PerformanceSettings.readRenderOptions(this);
                 int result = runNative(prepared.toString(), user.toString(), current.toString(), aot,
-                        files, holder.getSurface(), render.sceneVrs, render.fsrMode, render.alternateMirrorDraws);
+                        files, holder.getSurface(), render.sceneVrs, render.fsrMode,
+                        render.alternateMirrorDraws, render.originalShadowCulling);
                 runOnUiThread(() -> {
                     Toast.makeText(this, "O jogo encerrou (" + result + "). Consulte os logs.", Toast.LENGTH_LONG).show();
                     endRuntime("Carregador retornou " + result);

@@ -73,10 +73,16 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
         assertFalse(PerformanceSettings.readRenderOptions(context).sceneVrs);
         assertEquals(4, PerformanceSettings.readRenderOptions(context).fsrMode);
         assertFalse(PerformanceSettings.readRenderOptions(context).alternateMirrorDraws);
-        PerformanceSettings.saveRenderOptions(context, new PerformanceSettings.RenderOptions(true, 4, true));
+        assertFalse(PerformanceSettings.readRenderOptions(context).originalShadowCulling);
+        Files.write(context.getNoBackupFilesDir().toPath().resolve("performance-render-options"),
+                "fsr31:1:4:1".getBytes(StandardCharsets.US_ASCII));
+        assertTrue(PerformanceSettings.readRenderOptions(context).alternateMirrorDraws);
+        assertFalse(PerformanceSettings.readRenderOptions(context).originalShadowCulling);
+        PerformanceSettings.saveRenderOptions(context, new PerformanceSettings.RenderOptions(true, 4, true, true));
         assertTrue(PerformanceSettings.readRenderOptions(context).sceneVrs);
         assertEquals(4, PerformanceSettings.readRenderOptions(context).fsrMode);
         assertTrue(PerformanceSettings.readRenderOptions(context).alternateMirrorDraws);
+        assertTrue(PerformanceSettings.readRenderOptions(context).originalShadowCulling);
         assertTrue(PerformanceSettings.readRenderOptions(context).fsrScalesScene());
         assertEquals("An earlier preparation snapshot stays immutable", 1080, original.internalHeight);
         Path generation = generation();

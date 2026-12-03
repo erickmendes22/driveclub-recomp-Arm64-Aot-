@@ -105,20 +105,23 @@ final class PerformanceSettingsDialog {
                 current.hasPatch(PerformanceSettings.PATCH_NO_AO_VOLUMES));
         CheckBox mirrors = checkbox(form, "Alternar atualizações dos objetos menores nos reflexos", render.alternateMirrorDraws);
         label(form, "Experimental. Alguns detalhes dos retrovisores e reflexos se atualizam com metade da frequência.", false);
+        CheckBox shadows = checkbox(form, "Reduzir sombras de objetos pequenos e distantes", render.originalShadowCulling);
+        label(form, "Usa o limiar original do jogo para selecionar quais objetos projetam sombras.", false);
         label(form, "Modo foto", true);
         label(form, "As duas opções abaixo afetam somente o modo foto.", false);
         CheckBox photoProcessing = checkbox(form, "Modo foto: desativar processamento adicional", current.disablePhotomodeProcessing);
         label(form, "Reduz o processamento do modo foto e pode mudar a aparência da captura.", false);
         CheckBox photoCamera = checkbox(form, "Modo foto: liberar limites da câmera", current.freePhotomodeCamera);
         label(form, "Remove os limites de distância, altura e colisão da câmera do modo foto.", false);
-        label(form, "Alterar patches prepara o jogo neste aparelho. FSR, VRS e a frequência dos reflexos valem na próxima abertura.", false);
+        label(form, "Os patches do executável são aplicados na preparação local. As demais opções valem na próxima abertura.", false);
         return new AlertDialog.Builder(activity).setTitle("Gráficos e desempenho").setView(scroll)
                 .setNegativeButton("Cancelar", null)
                 .setPositiveButton("Aplicar", (dialog, which) -> {
                     int fsrMode = fsr.getSelectedItemPosition();
                     try {
                         PerformanceSettings.saveRenderOptions(activity,
-                                new PerformanceSettings.RenderOptions(vrs.isChecked(), fsrMode, mirrors.isChecked()));
+                                new PerformanceSettings.RenderOptions(vrs.isChecked(), fsrMode,
+                                        mirrors.isChecked(), shadows.isChecked()));
                     } catch (java.io.IOException failure) {
                         android.widget.Toast.makeText(activity, "Não foi possível salvar as opções de renderização",
                                 android.widget.Toast.LENGTH_LONG).show();
