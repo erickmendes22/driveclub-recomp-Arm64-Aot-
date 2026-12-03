@@ -39,7 +39,7 @@ constexpr std::array names{"00-cena-entrada.png", "00-cena-auxiliar.png", "00-co
                            "10-apos-63b26ca4.png", "11-apos-e40b5f55.png", "12-apos-6c96ab56.png",
                            "passo-1.png", "passo-2.png",
                            "passo-3.png", "passo-4.png", "origem-1.png", "origem-2.png",
-                           "origem-3.png", "origem-4.png"};
+                           "origem-3.png", "origem-4.png", "13-fsr-entrada.png", "14-fsr-saida.png"};
 static_assert(names.size() == static_cast<size_t>(AndroidGraphicsCapture::Stage::Count));
 static_assert(names.size() < 32);
 constexpr size_t first_optional = static_cast<size_t>(AndroidGraphicsCapture::Stage::SourceCopyInput);
@@ -392,7 +392,7 @@ void AndroidGraphicsCapture::Write(std::shared_ptr<AndroidGraphicsCapture> captu
     auto temporary = capture->archive;
     temporary += ".tmp";
     std::ostringstream description;
-    description << "schema=6\ncontent_frame=" << capture->frame << '\n'
+    description << "schema=7\ncontent_frame=" << capture->frame << '\n'
                 << "presentation=" << capture->presentation << '\n'
                 << "00-cena-entrada: textura principal lida pelo primeiro passe de composicao encontrado\n"
                 << "00-cena-auxiliar: segunda textura de cena do mesmo passe, quando disponivel\n"
@@ -406,6 +406,7 @@ void AndroidGraphicsCapture::Write(std::shared_ptr<AndroidGraphicsCapture> captu
                 << "08-temporal-movimento: RGB da textura de movimento lida pelo shader\n"
                 << "09-origem-entrada: HDR lido antes de um escritor da textura de origem\n"
                 << "10 a 12: HDR imediatamente apos cada draw investigado\n"
+                << "13 e 14: cena imediatamente antes e depois do FSR 3.1, antes do HUD\n"
                 << "origem: draws/dispatches que escreveram a textura lida por 9eff1777\n"
                 << "Texturas float usam sqrt(linear/(1+linear)) em PNG, demais formatos usam os valores armazenados.\n"
                 << "As imagens internas exigem leitura GPU e podem alterar o agrupamento de passes.\n";
@@ -446,7 +447,7 @@ void AndroidGraphicsCapture::Write(std::shared_ptr<AndroidGraphicsCapture> captu
                 description << names[stage] << " saved=0 source UID differs from 9eff1777 input\n";
                 continue;
             }
-            if (stage >= first_producer &&
+            if (stage >= first_producer && stage < static_cast<size_t>(Stage::FsrInput) &&
                 std::ranges::none_of(capture->producers, [&](const auto& producer) {
                     return matches(producer) && producer.picture == static_cast<Stage>(stage);
                 })) {

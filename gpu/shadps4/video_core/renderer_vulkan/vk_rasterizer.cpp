@@ -4931,6 +4931,11 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 vk::ImageLayout redirected_layout;
                 drive_aa->Redirect(image_view.info.mapping, redirected, redirected_layout);
                 NoteDepthCopyTexture(image, stage.pgm_hash, true);
+#ifdef __ANDROID__
+                if (trace_textures) {
+                    FindSceneCaptureInput(image_id, image_view.info, binding_index);
+                }
+#endif
                 image.usage.texture = 1u;
                 image_infos.emplace_back(VK_NULL_HANDLE, redirected, redirected_layout);
                 set_ok = false;

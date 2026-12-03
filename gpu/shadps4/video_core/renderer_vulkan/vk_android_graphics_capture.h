@@ -24,7 +24,8 @@ public:
                        SourceCopyInput, TemporalInput, TemporalOutput, TemporalDepth,
                        TemporalMotion, SourceWriterInput, LateDraw0, LateDraw1, LateDraw2,
                        Producer0, Producer1, Producer2, Producer3,
-                       SourceProducer0, SourceProducer1, SourceProducer2, SourceProducer3, Count };
+                       SourceProducer0, SourceProducer1, SourceProducer2, SourceProducer3,
+                       FsrInput, FsrOutput, Count };
     static bool Request(std::filesystem::path archive);
     static int Status();
     static bool WantsComposite();
