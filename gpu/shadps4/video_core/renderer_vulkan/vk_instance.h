@@ -384,7 +384,8 @@ public:
 
     bool PreferFastRecordingCores() const {
 #ifdef __ANDROID__
-        return driver_id == vk::DriverId::eQualcommProprietary && GetModelName() == "Adreno (TM) 840";
+        return (driver_id == vk::DriverId::eQualcommProprietary || driver_id == vk::DriverId::eMesaTurnip) &&
+               GetModelName() == "Adreno (TM) 840";
 #else
         return false;
 #endif
