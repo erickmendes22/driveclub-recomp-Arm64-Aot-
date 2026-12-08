@@ -251,6 +251,7 @@ struct Runtime {
 PRODUCTION_CACHE
     bool SelfTestFormCopy(vk::Format format);
     void FlushBarriers() { ++flushes; }
+    void FlushImageBarriers() { ++flushes; }
     bool Transit(VideoCore::Image*, vk::ImageLayout, vk::PipelineStageFlags2, vk::AccessFlags2) { return false; }
     void VerifyFormCopy(VideoCore::Image*, VideoCore::Image*) {}
     void CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,

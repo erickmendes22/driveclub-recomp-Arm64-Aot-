@@ -207,7 +207,8 @@ struct Runtime {
     void AccessBuffer(const Buffer*,u64 at,u64 n,vk::PipelineStageFlags2,vk::AccessFlags2 access){
         record.registered_buffer=true;record.tracked_offset=at;record.tracked_size=n;record.tracked_access=access;
     }
-    void FlushBarriers(){++record.flushes;}
+    void FlushBarriers(bool = true){++record.flushes;}
+    void FlushImageBarriers(){++record.flushes;}
     void CopyImage(Image*,Image*,bool preserve_stencil=false);
     void CopyImageWithBuffer(Image*,Image*,const Buffer*,u64);
     void CopyDepthStencil(Image*,Image*,vk::ImageAspectFlags,const VideoCore::SubresourceRange&);

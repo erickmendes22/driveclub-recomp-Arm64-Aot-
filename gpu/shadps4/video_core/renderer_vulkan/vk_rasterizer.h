@@ -480,6 +480,7 @@ private:
     void ApplySceneVrs(const GraphicsPipeline& pipeline, const RenderState& state);
 #endif
 
+    void FlushDrawBarriers();
     void ResetBindings(bool is_compute);
 
     bool IsComputeMetaClear(const Pipeline* pipeline);
@@ -726,7 +727,8 @@ private:
     boost::container::static_vector<ImageDescCacheEntry*, Shader::NUM_IMAGES> image_binding_entries;
     bool fault_process_pending{};
     bool attachment_feedback_loop{};
-    bool needs_barrier{};
+    bool needs_buffer_barrier{};
+    bool needs_image_barrier{};
     // bbport: two-stage draw pipeline (stage B state; the thread is the last member so it
     // stops first).
     static inline thread_local const AmdGpu::Regs* stage_regs = nullptr;

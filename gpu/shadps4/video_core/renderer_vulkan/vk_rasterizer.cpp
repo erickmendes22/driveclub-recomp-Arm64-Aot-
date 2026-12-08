@@ -1703,9 +1703,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         EmitIndexBuffer();
     }
 
-    if (needs_barrier) {
-        runtime.FlushBarriers();
-    }
+    FlushDrawBarriers();
 
     // bbport: screen-space (clip disabled) draws into the upscaler's output-size images.
     push_data.xscale *= target_scale[0];
@@ -2509,18 +2507,16 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
 
     const auto [buffer, base] =
         buffer_cache.ObtainBuffer(indirect.args, stride * max_count, false);
-    needs_barrier |= runtime.IsBufferAccessed(buffer, base, stride * max_count);
+    needs_buffer_barrier |= runtime.IsBufferAccessed(buffer, base, stride * max_count);
 
     const VideoCore::Buffer* count_buffer;
     u64 count_offset;
     if (count_address != 0) {
         std::tie(count_buffer, count_offset) = buffer_cache.ObtainBuffer(count_address, 4, false);
-        needs_barrier |= runtime.IsBufferAccessed(count_buffer, count_offset, 4);
+        needs_buffer_barrier |= runtime.IsBufferAccessed(count_buffer, count_offset, 4);
     }
 
-    if (needs_barrier) {
-        runtime.FlushBarriers();
-    }
+    FlushDrawBarriers();
 
     // bbport: screen-space (clip disabled) draws into the upscaler's output-size images.
     push_data.xscale *= target_scale[0];
@@ -2784,9 +2780,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     }
 #endif
 
-    if (needs_barrier) {
-        runtime.FlushBarriers();
-    }
+    FlushDrawBarriers();
 
     scheduler.EndRendering();
     mark();
@@ -2903,11 +2897,9 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
     }
 
     const auto [buffer, base] = buffer_cache.ObtainBuffer(address + offset, size, false);
-    needs_barrier |= runtime.IsBufferAccessed(buffer, base, size);
+    needs_buffer_barrier |= runtime.IsBufferAccessed(buffer, base, size);
 
-    if (needs_barrier) {
-        runtime.FlushBarriers();
-    }
+    FlushDrawBarriers();
 
     scheduler.EndRendering();
     pipeline->BindResources(set_writes, push_data);
@@ -3146,7 +3138,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
             stage->PushUd(binding, push_data);
             const PreparedStage* prepared = FindPreparedStage(*stage);
             BindBuffers(*stage, prepared, binding, push_data, set_write_index);
-            BindTextures(*stage, prepared, binding, set_write_index, needs_barrier);
+            BindTextures(*stage, prepared, binding, set_write_index, needs_image_barrier);
             uses_dma |= stage->uses_dma;
         }
     } else {
@@ -3199,19 +3191,19 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
             draw_inputs.resolved = true;
         }
         bind_helper.Join();
-        needs_barrier |= task.barrier;
+        needs_image_barrier |= task.barrier;
         ++(task.completed == task.count ? helper_full
                                         : task.completed ? helper_partial : helper_serial);
         // Stages the helper left (an image needing work that records commands).
         for (u32 i = task.completed; i < task.count; ++i) {
             auto& stage = task.stages[i];
             u32 write_index = stage.write_index;
-            BindTextures(*stage.info, stage.prepared, stage.binding, write_index, needs_barrier);
+            BindTextures(*stage.info, stage.prepared, stage.binding, write_index, needs_image_barrier);
         }
     }
 
     if (uses_dma) {
-        needs_barrier |= buffer_cache.SynchronizeDmaBuffers();
+        needs_buffer_barrier |= buffer_cache.SynchronizeDmaBuffers();
         bound_dma_reads = true;
         fault_process_pending = true;
     }
@@ -3491,7 +3483,7 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
         const u64 size = memory->ClampRangeSize(range.base_address, range.GetSize());
         std::tie(range.buffer, range.offset) =
             buffer_cache.ObtainBuffer(range.base_address, size, false);
-        needs_barrier |= runtime.IsBufferAccessed(range.buffer, range.offset, size);
+        needs_buffer_barrier |= runtime.IsBufferAccessed(range.buffer, range.offset, size);
     }
 
     // Bind vertex buffers
@@ -3560,8 +3552,14 @@ void Rasterizer::ResolveIndexBuffer(u32 index_offset) {
     const u32 index_buffer_size = regs.num_indices * index_size;
     const auto [buffer, offset] =
         buffer_cache.ObtainBuffer(index_address, index_buffer_size, false);
-    needs_barrier |= runtime.IsBufferAccessed(buffer, offset, index_buffer_size);
+    needs_buffer_barrier |= runtime.IsBufferAccessed(buffer, offset, index_buffer_size);
     index_bind = {buffer->Handle(), offset, index_type};
+}
+
+void Rasterizer::FlushDrawBarriers() {
+    if (needs_buffer_barrier || needs_image_barrier) {
+        runtime.FlushBarriers(needs_buffer_barrier);
+    }
 }
 
 void Rasterizer::ResetBindings(bool is_compute) {
@@ -3584,7 +3582,8 @@ void Rasterizer::ResetBindings(bool is_compute) {
     }
     bound_images.clear();
     bound_buffers.clear();
-    needs_barrier = false;
+    needs_buffer_barrier = false;
+    needs_image_barrier = false;
 }
 
 bool Rasterizer::IsComputeMetaClear(const Pipeline* pipeline) {
@@ -4252,7 +4251,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
             if (desc.buffer_type == Shader::BufferType::GdsBuffer) {
                 const auto* gds_buf = buffer_cache.GetGdsBuffer();
                 buffer_infos.emplace_back(gds_buf->Handle(), 0, gds_buf->SizeBytes());
-                needs_barrier |= runtime.IsBufferAccessed(gds_buf, 0, gds_buf->SizeBytes(), desc.is_written);
+                needs_buffer_barrier |= runtime.IsBufferAccessed(gds_buf, 0, gds_buf->SizeBytes(), desc.is_written);
                 // The GDS writes of a shader (the count of rain drops) are noted like any other buffer's, so the
                 // copy that reads the count into memory waits for that shader.
                 bound_buffers.emplace_back(gds_buf, 0, gds_buf->SizeBytes(), desc.is_written);
@@ -4286,13 +4285,13 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 // EmitContext's BDA resolver only OpLoads this table. The storage
                 // descriptor is conservatively marked writable, but there is no
                 // shader store to order against another table read.
-                needs_barrier |= runtime.IsBufferAccessed(bda_buffer, 0, bda_buffer->SizeBytes());
+                needs_buffer_barrier |= runtime.IsBufferAccessed(bda_buffer, 0, bda_buffer->SizeBytes());
                 bound_buffers.emplace_back(bda_buffer, 0, bda_buffer->SizeBytes(), false);
             } else if (desc.buffer_type == Shader::BufferType::FaultBuffer) {
                 const auto* fault_buffer = buffer_cache.GetFaultBuffer();
                 buffer_infos.emplace_back(fault_buffer->Handle(), 0, fault_buffer->SizeBytes());
                 // EmitBdaPageFault performs an atomic OR into this bitmap.
-                needs_barrier |= runtime.IsBufferAccessed(fault_buffer, 0, fault_buffer->SizeBytes(),
+                needs_buffer_barrier |= runtime.IsBufferAccessed(fault_buffer, 0, fault_buffer->SizeBytes(),
                                                           true);
                 bound_buffers.emplace_back(fault_buffer, 0, fault_buffer->SizeBytes(), true);
             } else if (desc.buffer_type == Shader::BufferType::SharedMemory) {
@@ -4503,7 +4502,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 }();
                 if (track_stream || desc.is_written || !buffer_cache.IsHostWrittenBuffer(buffer)) {
                     bound_buffers.emplace_back(buffer, offset, size, desc.is_written);
-                    needs_barrier |=
+                    needs_buffer_barrier |=
                         runtime.IsBufferAccessed(buffer, offset, size, desc.is_written);
                 }
                 if (desc.is_written && !host_lighting_list) {
@@ -5591,8 +5590,8 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         } else if (image->binding.is_bound) {
             ASSERT_MSG(!image->binding.force_general,
                        "Having image both as storage and render target is unsupported");
-            runtime.FlushBarriers();
-            needs_barrier |=
+            runtime.FlushImageBarriers();
+            needs_image_barrier |=
                 runtime.Transit(image,
                                 instance.IsAttachmentFeedbackLoopLayoutSupported()
                                     ? vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT
@@ -5602,7 +5601,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
                                     vk::AccessFlagBits2::eColorAttachmentRead);
             attachment_feedback_loop = true;
         } else {
-            needs_barrier |= runtime.Transit(image, vk::ImageLayout::eColorAttachmentOptimal,
+            needs_image_barrier |= runtime.Transit(image, vk::ImageLayout::eColorAttachmentOptimal,
                                              vk::PipelineStageFlagBits2::eColorAttachmentOutput,
                                              vk::AccessFlagBits2::eColorAttachmentWrite |
                                                  vk::AccessFlagBits2::eColorAttachmentRead,
@@ -5690,7 +5689,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         const bool depth_read_only = VideoCore::FewerBarriers() &&
                                      (new_layout == vk::ImageLayout::eDepthStencilReadOnlyOptimal ||
                                       new_layout == vk::ImageLayout::eDepthReadOnlyOptimal);
-        if (!reduced) needs_barrier |= runtime.Transit(&image, new_layout,
+        if (!reduced) needs_image_barrier |= runtime.Transit(&image, new_layout,
                                          vk::PipelineStageFlagBits2::eEarlyFragmentTests |
                                              vk::PipelineStageFlagBits2::eLateFragmentTests,
                                          depth_read_only ? vk::AccessFlagBits2::eDepthStencilAttachmentRead

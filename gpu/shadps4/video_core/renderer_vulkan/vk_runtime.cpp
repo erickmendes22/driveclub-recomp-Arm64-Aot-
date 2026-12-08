@@ -451,15 +451,16 @@ void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
     scheduler.EndRendering();
     const TransferMark mark{*this, "image upload", *dst};
 
-    bool needs_flush =
+    bool image_barrier =
         Transit(dst, vk::ImageLayout::eTransferDstOptimal, vk::PipelineStageFlagBits2::eCopy,
                 vk::AccessFlagBits2::eTransferWrite);
+    bool buffer_barrier = false;
     for (const auto& copy : upload_copies) {
         const auto copy_size = BufferImageCopySize(copy, dst->info.pixel_format);
-        needs_flush |= IsBufferAccessed(src, copy.bufferOffset, copy_size);
+        buffer_barrier |= IsBufferAccessed(src, copy.bufferOffset, copy_size);
     }
-    if (needs_flush) {
-        FlushBarriers();
+    if (image_barrier || buffer_barrier) {
+        FlushBarriers(buffer_barrier);
     }
 
     scheduler.Record([src_handle = src->Handle(), image = dst->GetImage(),
@@ -497,15 +498,16 @@ void Runtime::DownloadImage(VideoCore::Image* src, const VideoCore::Buffer* dst,
     scheduler.EndRendering();
     const TransferMark mark{*this, "image download", *src};
 
-    bool needs_flush =
+    bool image_barrier =
         Transit(src, vk::ImageLayout::eTransferSrcOptimal, vk::PipelineStageFlagBits2::eCopy,
                 vk::AccessFlagBits2::eTransferRead);
+    bool buffer_barrier = false;
     for (const auto& copy : download_copies) {
         const auto copy_size = BufferImageCopySize(copy, src->info.pixel_format);
-        needs_flush |= IsBufferAccessed(dst, copy.bufferOffset, copy_size, true);
+        buffer_barrier |= IsBufferAccessed(dst, copy.bufferOffset, copy_size, true);
     }
-    if (needs_flush) {
-        FlushBarriers();
+    if (image_barrier || buffer_barrier) {
+        FlushBarriers(buffer_barrier);
     }
 
     scheduler.Record([image = src->GetImage(), buffer = dst->Handle(),
@@ -628,7 +630,7 @@ void Runtime::CopyImage(VideoCore::Image* src, VideoCore::Image* dst, bool prese
     needs_flush |= Transit(dst, vk::ImageLayout::eTransferDstOptimal,
                            vk::PipelineStageFlagBits2::eCopy, vk::AccessFlagBits2::eTransferWrite);
     if (needs_flush) {
-        FlushBarriers();
+        FlushImageBarriers();
     }
 
     scheduler.Record([src_image = src->GetImage(), dst_image = dst->GetImage(),
@@ -678,15 +680,15 @@ void Runtime::CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,
 
     scheduler.EndRendering();
 
-    bool needs_flush =
+    bool image_barrier =
         Transit(src, vk::ImageLayout::eTransferSrcOptimal, vk::PipelineStageFlagBits2::eCopy,
                 vk::AccessFlagBits2::eTransferRead);
-    needs_flush |= Transit(dst, vk::ImageLayout::eTransferDstOptimal,
+    image_barrier |= Transit(dst, vk::ImageLayout::eTransferDstOptimal,
                            vk::PipelineStageFlagBits2::eCopy, vk::AccessFlagBits2::eTransferWrite);
     // The scratch buffer is written before it is read, so prior reads matter too.
-    needs_flush |= IsBufferAccessed(buffer, offset, copy_size, true);
-    if (needs_flush) {
-        FlushBarriers();
+    const bool buffer_barrier = IsBufferAccessed(buffer, offset, copy_size, true);
+    if (image_barrier || buffer_barrier) {
+        FlushBarriers(buffer_barrier);
     }
 
     const auto download_copy = buffer_copy;
@@ -758,7 +760,7 @@ void Runtime::CopyMip(VideoCore::Image* src, VideoCore::Image* dst, u32 mip, u32
     needs_flush |= Transit(dst, vk::ImageLayout::eTransferDstOptimal,
                            vk::PipelineStageFlagBits2::eCopy, vk::AccessFlagBits2::eTransferWrite);
     if (needs_flush) {
-        FlushBarriers();
+        FlushImageBarriers();
     }
 
     scheduler.Record([src_image = src->GetImage(), dst_image = dst->GetImage(),
@@ -1184,7 +1186,7 @@ bool Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
                                vk::PipelineStageFlagBits2::eColorAttachmentOutput,
                                vk::AccessFlagBits2::eColorAttachmentWrite);
         if (needs_flush) {
-            FlushBarriers();
+            FlushImageBarriers();
         }
         blit_helper->CopyDepthToColor(dst->info.size.width, dst->info.size.height, src->backing->image.image_ci.format,
                                       dst->backing->image.image_ci.format, src->GetImage(), dst->GetImage());
@@ -1233,7 +1235,7 @@ bool Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
                                    vk::PipelineStageFlagBits2::eLateFragmentTests,
                                vk::AccessFlagBits2::eDepthStencilAttachmentWrite);
         if (needs_flush) {
-            FlushBarriers();
+            FlushImageBarriers();
         }
 
         blit_helper->ReinterpretColorAsMsDepth(
@@ -1253,7 +1255,7 @@ bool Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
                                vk::PipelineStageFlagBits2::eColorAttachmentOutput,
                                vk::AccessFlagBits2::eColorAttachmentWrite);
         if (needs_flush) {
-            FlushBarriers();
+            FlushImageBarriers();
         }
 
         blit_helper->ReinterpretMsDepthAsColor(dst->info.size.width, dst->info.size.height,
@@ -1284,7 +1286,7 @@ void Runtime::CopyDepthStencil(VideoCore::Image* src, VideoCore::Image* dst, vk:
     needs_flush |= Transit(dst, vk::ImageLayout::eTransferDstOptimal,
                            vk::PipelineStageFlagBits2::eCopy, vk::AccessFlagBits2::eTransferWrite);
     if (needs_flush) {
-        FlushBarriers();
+        FlushImageBarriers();
     }
 
     const auto aspect_mask = src->aspect_mask & dst->aspect_mask & aspects;
@@ -1354,7 +1356,7 @@ void Runtime::ResolveImage(VideoCore::Image* src, VideoCore::Image* dst,
     needs_flush |= Transit(dst, vk::ImageLayout::eTransferDstOptimal, dst_stage,
                            vk::AccessFlagBits2::eTransferWrite);
     if (needs_flush) {
-        FlushBarriers();
+        FlushImageBarriers();
     }
 
     const auto [src_layers, dst_layers] = SanitizeCopyLayers(src->info, dst->info, 1);
@@ -1416,7 +1418,7 @@ void Runtime::ClearDepth(VideoCore::Image* dst, const VideoCore::SubresourceRang
     scheduler.EndRendering();
     if (Transit(dst, vk::ImageLayout::eTransferDstOptimal,
                 vk::PipelineStageFlagBits2::eClear, vk::AccessFlagBits2::eTransferWrite, range)) {
-        FlushBarriers();
+        FlushImageBarriers();
     }
     const vk::ImageSubresourceRange vk_range{
         .aspectMask = vk::ImageAspectFlagBits::eDepth,
@@ -1442,7 +1444,7 @@ void Runtime::ClearImage(VideoCore::Image* dst, const VideoCore::SubresourceRang
         Transit(dst, vk::ImageLayout::eTransferDstOptimal, vk::PipelineStageFlagBits2::eClear,
                 vk::AccessFlagBits2::eTransferWrite, range);
     if (needs_flush) {
-        FlushBarriers();
+        FlushImageBarriers();
     }
 
     const vk::ImageSubresourceRange vk_range = {
@@ -1523,7 +1525,7 @@ void Runtime::SetBackingSamples(VideoCore::Image* image, u32 num_samples, bool c
                 .layerCount = image->info.resources.layers,
             },
         });
-        FlushBarriers();
+        FlushImageBarriers();
 
         // Copy between ms and non ms backing images
         blit_helper->CopyBetweenMsImages(
@@ -1610,11 +1612,11 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size
     memory_barrier.srcAccessMask |= src_access & WRITE_MASK;
 }
 
-void Runtime::FlushBarriers() {
+void Runtime::FlushBarriers(bool include_buffers) {
     BeforeImageAccess();
     vk::DependencyInfo dep_info{};
 
-    if (memory_barrier.srcStageMask) {
+    if (include_buffers && memory_barrier.srcStageMask) {
         dep_info.pMemoryBarriers = &memory_barrier;
         dep_info.memoryBarrierCount = 1U;
     }
@@ -1658,12 +1660,13 @@ void Runtime::FlushBarriers() {
         cmdbuf.pipelineBarrier2(info);
     });
 
-    memory_barrier.srcStageMask = vk::PipelineStageFlagBits2::eNone;
-    memory_barrier.srcAccessMask = vk::AccessFlagBits2::eNone;
-
     image_barriers.clear();
-    barrier_tracker.Clear();
-    ++access_epoch;
+    if (dep_info.memoryBarrierCount) {
+        memory_barrier.srcStageMask = vk::PipelineStageFlagBits2::eNone;
+        memory_barrier.srcAccessMask = vk::AccessFlagBits2::eNone;
+        barrier_tracker.Clear();
+        ++access_epoch;
+    }
     if (resume) {
         profiler->Resume(resume);
     }

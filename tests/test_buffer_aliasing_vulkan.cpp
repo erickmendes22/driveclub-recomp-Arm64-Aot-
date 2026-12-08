@@ -280,7 +280,7 @@ struct Runtime {
     bool IsBufferAccessed(const VideoCore::Buffer*, u64, u64, bool = false);
     void AccessBuffer(const VideoCore::Buffer*, u64, u64, vk::PipelineStageFlags2, vk::AccessFlags2);
     void BeforeImageAccess() {}
-    void FlushBarriers();
+    void FlushBarriers(bool include_buffers = true);
     unsigned FlushCount() const { return access_epoch - 1; }
 };
 #include "buffer_alias_runtime.inc"
@@ -351,10 +351,52 @@ void DependencyCase(Context& context) {
     VideoCore::Buffer original(context, Bytes, MemoryType::Sparse, Guest);
     VideoCore::Buffer migrated(context, Bytes - 4096, MemoryType::Sparse, Guest + 4096, &original, 4096);
     VideoCore::Buffer readback(context, 8192, MemoryType::DeviceLocal);
+    struct UnrelatedImage {
+        VkDevice device;
+        VkImage image{};
+        VkDeviceMemory memory{};
+        ~UnrelatedImage() {
+            if (image) vkDestroyImage(device, image, nullptr);
+            if (memory) vkFreeMemory(device, memory, nullptr);
+        }
+    } image{context.device};
+    auto create = Structure<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
+    create.imageType = VK_IMAGE_TYPE_2D;
+    create.format = VK_FORMAT_R8G8B8A8_UNORM;
+    create.extent = {32, 32, 1};
+    create.mipLevels = 1;
+    create.arrayLayers = 1;
+    create.samples = VK_SAMPLE_COUNT_1_BIT;
+    create.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    Check(vkCreateImage(context.device, &create, nullptr, &image.image), "vkCreateImage");
+    VkMemoryRequirements requirements{};
+    vkGetImageMemoryRequirements(context.device, image.image, &requirements);
+    auto allocate = Structure<VkMemoryAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
+    allocate.allocationSize = requirements.size;
+    allocate.memoryTypeIndex = context.MemoryType(requirements.memoryTypeBits);
+    Check(vkAllocateMemory(context.device, &allocate, nullptr, &image.memory), "image allocation");
+    Check(vkBindImageMemory(context.device, image.image, image.memory, 0), "vkBindImageMemory");
     context.Begin();
     Vulkan::Runtime runtime(context);
     vkCmdFillBuffer(context.command, original.buffer, 8192, 4096, 0x5a1bc3d7);
     runtime.AccessBuffer(&original, 8192, 4096, vk::PipelineStageFlagBits2::eClear, vk::AccessFlagBits2::eTransferWrite);
+    runtime.image_barriers.push_back(vk::ImageMemoryBarrier2{
+        .dstStageMask = vk::PipelineStageFlagBits2::eClear,
+        .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+        .oldLayout = vk::ImageLayout::eUndefined,
+        .newLayout = vk::ImageLayout::eTransferDstOptimal,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = image.image,
+        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+    });
+    runtime.FlushBarriers(false);
+    Require(runtime.FlushCount() == 0 && runtime.image_barriers.empty(),
+            "image transition synchronized unrelated buffers");
+    const VkClearColorValue clear{.uint32 = {17, 31, 47, 63}};
+    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdClearColorImage(context.command, image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         &clear, 1, &range);
     Require(runtime.IsBufferAccessed(&migrated, 4096, 4096), "migrated sparse alias missed prior write");
     const vk::BufferCopy copy{4096, 128, 4096};
     runtime.CopyBuffer(&migrated, &readback, std::span{&copy, 1});
@@ -367,7 +409,7 @@ void DependencyCase(Context& context) {
         std::memcpy(&value, readback.mapped + i, sizeof(value));
         Require(value == 0x5a1bc3d7, "alias readback bytes differ");
     }
-    std::puts("PASS migrated alias dependency: production tracker, emitted barrier and GPU bytes");
+    std::puts("PASS migrated alias dependency across an unrelated image transition");
 }
 void Negative(Context& context, bool distinct_handles) {
     using VideoCore::MemoryType;

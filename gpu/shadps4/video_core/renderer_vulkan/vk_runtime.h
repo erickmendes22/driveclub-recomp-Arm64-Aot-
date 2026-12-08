@@ -124,7 +124,9 @@ public:
     bool IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 size,
                           bool check_read_access = false);
 
-    void FlushBarriers();
+    // Image layout transitions don't satisfy or retire pending buffer hazards.
+    void FlushBarriers(bool include_buffers = true);
+    void FlushImageBarriers() { FlushBarriers(false); }
 
     /// bbport: runs before this thread changes image state (layouts, pending image
     /// barriers): the rasterizer joins its texture binding helper there (BindHelper).

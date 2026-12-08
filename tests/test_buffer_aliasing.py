@@ -79,7 +79,7 @@ struct Memory { std::unordered_map<u64, u8> bytes; };
 struct Access { Memory* memory; u64 first, last; bool write; };
 std::vector<Access> pending;
 std::string gpu_error;
-unsigned barriers{}, copies{};
+unsigned barriers{}, image_barriers{}, copies{};
 bool Overlap(u64 a, u64 a_size, u64 b, u64 b_size) {
     return a < b + b_size && b < a + a_size;
 }
@@ -118,6 +118,11 @@ std::vector<u8> Snapshot(const VideoCore::Buffer& buffer, u64 offset, u64 size) 
     return result;
 }
 void BarrierImpl(const VkDependencyInfo* info) {
+    if (!info->memoryBarrierCount) {
+        Require(info->imageMemoryBarrierCount > 0, "empty Vulkan dependency");
+        ++image_barriers;
+        return;
+    }
     Require(info->memoryBarrierCount == 1, "copy hazard lacks global memory barrier");
     const auto& barrier = info->pMemoryBarriers[0];
     Require(barrier.srcStageMask != 0 &&
@@ -234,7 +239,7 @@ public:
     void CopyBuffer(const VideoCore::Buffer*, const VideoCore::Buffer*, std::span<const vk::BufferCopy>);
     bool IsBufferAccessed(const VideoCore::Buffer*, u64, u64, bool = false);
     void AccessBuffer(const VideoCore::Buffer*, u64, u64, vk::PipelineStageFlags2, vk::AccessFlags2);
-    void FlushBarriers();
+    void FlushBarriers(bool include_buffers = true);
     void BeforeImageAccess() {}
     Test::Scheduler scheduler;
     Test::Pool staging_pool;
@@ -275,10 +280,30 @@ int main(int argc, char** argv) {
     unsigned passed = 0, failed = 0;
     const auto run = [&](const char* name, auto test) {
         if (argc > 1 && std::string(name).find(argv[1]) == std::string::npos) return;
-        Test::pending.clear(); Test::gpu_error.clear(); Test::barriers = Test::copies = 0;
+        Test::pending.clear(); Test::gpu_error.clear();
+        Test::barriers = Test::image_barriers = Test::copies = 0;
         try { test(); ++passed; }
         catch (const std::exception& error) { ++failed; std::printf("FAIL %s: %s\n", name, error.what()); }
     };
+    run("image-only transitions preserve unrelated buffer writes", [] {
+        Runtime runtime;
+        Buffer src(1024), dst(1024);
+        Test::Initialize(src, 0, 512);
+        Test::pending.push_back({src.backing.get(), 0, 511, true});
+        runtime.AccessBuffer(&src, 0, 512, vk::PipelineStageFlagBits2::eCopy,
+                             vk::AccessFlagBits2::eTransferWrite);
+        runtime.image_barriers.emplace_back();
+        runtime.FlushBarriers(false);
+        runtime.scheduler.Drain();
+        Require(Test::image_barriers == 1 && Test::barriers == 0,
+                "an image dependency flushed an unrelated buffer");
+        Require(runtime.IsBufferAccessed(&src, 0, 512),
+                "image dependency lost an outstanding buffer write");
+        Require(runtime.image_barriers.empty(), "image dependency remained pending");
+        const std::array copy{vk::BufferCopy{.srcOffset = 0, .dstOffset = 16, .size = 512}};
+        CheckCopies(runtime, src, dst, copy);
+        Require(Test::barriers == 1, "subsequent buffer consumer missed its dependency");
+    });
     run("sparse migration RAW and WAR identity", [] {
         for (unsigned flags = 0; flags < 4; ++flags) {
             BbToggle::disabled[0] = flags & 1; BbToggle::disabled[1] = flags & 2;
