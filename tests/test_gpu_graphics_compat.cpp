@@ -21,6 +21,17 @@ static_assert(!IsScaledVrsScene(640, 360, 360, false, true));
 static_assert(DefaultDrawBatch("Adreno (TM) 840", true) == 256);
 static_assert(DefaultDrawBatch("Adreno (TM) 830", true) == 96);
 static_assert(DefaultDrawBatch("Adreno (TM) 840", false) == 96);
+static_assert(!ExtendDrawBatch(256, 256, true, true, false)); // GPU starved
+static_assert(ExtendDrawBatch(256, 256, true, true, true));
+static_assert(ExtendDrawBatch(256, 383, true, true, false));
+static_assert(!ExtendDrawBatch(256, 384, true, true, true));
+static_assert(!ExtendDrawBatch(256, 256, true, false, true));
+static_assert(!ExtendDrawBatch(256, 256, false, true, true));
+static_assert(!ExtendDrawBatch(96, 96, true, true, true));
+static_assert(LimitCompositionViewport(2688, 1216, 1280, 720) == CompositionViewport{1280, 720});
+static_assert(LimitCompositionViewport(2688, 1216, 1920, 1080) == CompositionViewport{1920, 1080});
+static_assert(LimitCompositionViewport(960, 540, 1280, 720) == CompositionViewport{960, 540});
+static_assert(LimitCompositionViewport(2688, 1216, 0, 0) == CompositionViewport{2688, 1216});
 static_assert(CubeLodMode(nullptr, true) == 0);
 static_assert(CubeLodMode(nullptr, false) == 2);
 static_assert(CubeLodMode("1", true) == 1);

@@ -60,6 +60,7 @@ inline std::atomic<std::uint64_t> prefetched_readback_hits{}, prefetched_readbac
 inline std::atomic<std::uint64_t> pm4_write_faults_avoided{};
 inline std::atomic<std::uint64_t> deferred_compute{};
 inline std::atomic<std::uint64_t> range_order_scopes{};
+inline std::atomic<std::uint64_t> draw_batch_extensions{};
 inline std::atomic<std::uint64_t> compute_fence_waits_avoided{};
 inline std::atomic<std::uint64_t> stream_spill_bytes{};
 inline std::atomic<std::uint64_t> stream_spills{};

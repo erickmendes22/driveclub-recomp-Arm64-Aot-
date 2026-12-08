@@ -28,6 +28,7 @@
 #include "video_core/renderer_vulkan/vk_android_graphics_capture.h"
 #include "video_core/renderer_vulkan/vk_frame_generation.h"
 #include "video_core/renderer_vulkan/vk_graphics_forensics.h"
+#include "video_core/renderer_vulkan/vk_graphics_compat.h"
 #include "bbport_overlay.h"
 #include "bbport_neural_settings.h"
 #include "bbport_settings.h"
@@ -43,6 +44,8 @@
 #include <atomic>
 #include <thread>
 #include <cctype>
+#include <cstdio>
+#include <cstdlib>
 #include <chrono>
 #include <cmath>
 #include <csetjmp>
@@ -557,6 +560,9 @@ void ReportDrawBudget(Scheduler& scheduler, u32 batch_limit,
     const auto take = [](auto& counter) {
         return static_cast<unsigned long long>(counter.exchange(0, std::memory_order_relaxed));
     };
+    std::printf("PERF_GPU_BATCH frames=%u extended_batches=%llu soft_limit=%u maximum_extension_limit=%u\n",
+                frames, take(BbAndroidPerf::draw_batch_extensions), batch_limit,
+                batch_limit == 256 ? 384u : batch_limit);
     std::printf("PERF_DEPTH_ATLAS frames=%u candidates=%llu partial_passes=%llu "
                 "full_area_reopens=%llu pixels_excluded=%llu fragment_binds_elided=%llu\n", frames,
                 take(BbAndroidPerf::depth_atlas_area_candidates),
@@ -2638,6 +2644,31 @@ void Presenter::SetExpectedGameSize(s32 width, s32 height) {
     if (width <= 0 || height <= 0) {
         return; // no surface (minimized window): keep the last frame size
     }
+#ifdef __ANDROID__
+    // The explicit Android output size is the requested intermediate render
+    // target, not just the guest display buffer. The final swapchain blit
+    // already scales/letterboxes it to the physical surface and draws the HUD.
+    static const auto output = [] {
+        GraphicsCompat::CompositionViewport size{};
+        if (const char* res = std::getenv("BB_OUTPUT_RES")) {
+            unsigned w = 0, h = 0;
+            if (std::sscanf(res, "%ux%u", &w, &h) == 2 && w && h) {
+                size = {w, h};
+            }
+        }
+        return size;
+    }();
+    static const bool constrain = [] {
+        const char* setting = std::getenv("BB_ANDROID_COMPOSITION_LIMIT");
+        return !setting || setting[0] != '0';
+    }();
+    if (constrain) {
+        const auto viewport = GraphicsCompat::LimitCompositionViewport(
+            u32(width), u32(height), output.width, output.height);
+        width = s32(viewport.width);
+        height = s32(viewport.height);
+    }
+#endif
     const float ratio = (float)width / (float)height;
 
     expected_frame_height = height;

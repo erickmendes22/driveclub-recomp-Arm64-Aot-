@@ -167,8 +167,12 @@ public:
     [[nodiscard]] u64 Head() const noexcept {
         return head;
     }
+    [[nodiscard]] u64 ConsumedPosition() const noexcept {
+        return consumed.load(std::memory_order_acquire);
+    }
+
     [[nodiscard]] bool Reached(u64 position) const noexcept {
-        return consumed.load(std::memory_order_acquire) >= position;
+        return ConsumedPosition() >= position;
     }
 
     /// Stage A: waits until stage B has run everything before `position` (it keeps going after it).

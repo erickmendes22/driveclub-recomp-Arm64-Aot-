@@ -44,6 +44,7 @@ on:
       - 'tests/test_shader_atomic_minmax.cpp'
       - 'tests/test_shader_specialization.cpp'
       - 'tests/test_shader_memo.py'
+      - 'tests/test_ordered_guest_reads.py'
       - 'tests/test_pipeline_preload.py'
       - 'tests/test_buffer_aliasing*'
       - 'tests/test_dma*'
@@ -268,6 +269,7 @@ jobs:
           c++ -std=c++20 -O1 -DFMT_HEADER_ONLY -Iout/android-gpu/prefix/include -Igpu/shim -Igpu/shadps4 -Igpu/third_party/magic_enum/include tests/test_shader_specialization.cpp gpu/shadps4/video_core/amdgpu/pixel_format.cpp -o out/test-shader-specialization
           out/test-shader-specialization
           python3 tests/test_shader_memo.py
+          python3 tests/test_ordered_guest_reads.py
           python3 tests/test_pipeline_preload.py
           python3 tests/test_dma_buffer_reads.py
           c++ -std=c++20 -O2 -Wall -Wextra -Werror -Igpu/shadps4 tests/test_lighting_diagnostics.cpp -o out/test-lighting-diagnostics

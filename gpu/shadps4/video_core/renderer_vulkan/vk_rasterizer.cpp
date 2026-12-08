@@ -1024,8 +1024,9 @@ bool Rasterizer::RunInOrder(OrderedTask task, const void* data, u32 size, u64 to
             if (all_tasks || !write || write->bytes > ~VAddr{0} - write->address) {
                 last_unknown_memory_task = last_memory_task;
             } else if (write->bytes) {
+                const u64 consumed = draw_pipe->ConsumedPosition();
                 std::erase_if(ordered_guest_writes, [&](const PendingWrite& pending) {
-                    return draw_pipe->Reached(pending.position);
+                    return pending.position <= consumed;
                 });
                 ordered_guest_writes.push_back(
                     {write->address, write->address + write->bytes, last_memory_task});
@@ -1057,11 +1058,17 @@ void Rasterizer::WaitGuestRange(VAddr address, u64 bytes, BbAndroidPerf::MemoryW
     // Positions are in submission order. Waiting for the last overlapping
     // producer observes all earlier writes to the same bytes as well.
     const VAddr end = address + std::min<u64>(bytes, ~VAddr{0} - address);
-    if (end <= ordered_guest_min || draw_pipe->Reached(last_memory_task)) {
+    if (end <= ordered_guest_min) {
+        return;
+    }
+    // A single acquire snapshot is sufficient: producer positions increase
+    // monotonically. WaitFor rechecks progress before actually parking.
+    const u64 consumed = draw_pipe->ConsumedPosition();
+    if (consumed >= last_memory_task) {
         return;
     }
     for (auto it = ordered_guest_writes.rbegin(); it != ordered_guest_writes.rend(); ++it) {
-        if (draw_pipe->Reached(it->position)) {
+        if (it->position <= consumed) {
             break;
         }
         if (it->begin < end && address < it->end) {
@@ -1076,11 +1083,19 @@ Common::OrderedGuestReads Rasterizer::OrderGuestReads(BbAndroidPerf::MemoryWait 
         WaitQueuedMemoryWrites(source);
         return {};
     }
-    if (!draw_pipe || !OnStageA() || draw_pipe->Reached(last_memory_task)) {
+    if (!draw_pipe || !OnStageA()) {
         return {};
     }
-    draw_pipe->WaitFor(last_unknown_memory_task, source);
-    if (draw_pipe->Reached(last_memory_task)) {
+    u64 consumed = draw_pipe->ConsumedPosition();
+    if (consumed >= last_memory_task) {
+        return {};
+    }
+    if (last_unknown_memory_task > consumed) {
+        draw_pipe->WaitFor(last_unknown_memory_task, source);
+        consumed = draw_pipe->ConsumedPosition();
+    }
+    if (consumed >= last_memory_task || ordered_guest_writes.empty() ||
+        ordered_guest_writes.back().position <= consumed) {
         return {};
     }
     current_guest_read_source = source;
@@ -2377,17 +2392,36 @@ void Rasterizer::FlushLongBatch() {
         batch_tick = tick;
         batch_draws = 0;
     }
-    if (++batch_draws >= interval) {
-        batch_draws = 0;
-#ifdef __ANDROID__
-        GraphicsForensics::Note(GraphicsForensics::Event::DrawBatchFlush);
-        if (scheduler.HasOpenRendering()) {
-            GraphicsForensics::Note(GraphicsForensics::Event::DrawBatchPassSplit);
-        }
-#endif
-        scheduler.Flush();
-        batch_tick = scheduler.CurrentTick();
+    if (++batch_draws < interval) {
+        return;
     }
+#ifdef __ANDROID__
+    static const bool extend_batch = [] {
+        const char* setting = std::getenv("BB_ANDROID_BATCH_EXTEND");
+        return !setting || setting[0] != '0';
+    }();
+    const bool can_extend = extend_batch && batch_at_render_boundary &&
+                            interval == draw_batch_limit && interval == 256;
+    const bool open_pass = scheduler.HasOpenRendering();
+    // Check the previous submission only at the soft threshold. If the GPU
+    // has already drained its work, submit promptly rather than starve it.
+    const bool previous_busy = can_extend && open_pass && batch_draws == interval &&
+                               tick > 1 && !scheduler.IsFree(tick - 1);
+    if (GraphicsCompat::ExtendDrawBatch(interval, batch_draws, can_extend, open_pass,
+                                        previous_busy)) {
+        if (batch_draws == interval) {
+            BbAndroidPerf::draw_batch_extensions.fetch_add(1, std::memory_order_relaxed);
+        }
+        return;
+    }
+    GraphicsForensics::Note(GraphicsForensics::Event::DrawBatchFlush);
+    if (open_pass) {
+        GraphicsForensics::Note(GraphicsForensics::Event::DrawBatchPassSplit);
+    }
+#endif
+    batch_draws = 0;
+    scheduler.Flush();
+    batch_tick = scheduler.CurrentTick();
 }
 
 void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u32 stride,

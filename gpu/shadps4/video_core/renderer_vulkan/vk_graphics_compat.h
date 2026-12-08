@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <string_view>
 namespace Vulkan::GraphicsCompat {
@@ -30,6 +31,25 @@ constexpr bool IsScaledVrsScene(unsigned width, unsigned height, int planned_hei
 
 constexpr std::uint32_t DefaultDrawBatch(std::string_view model, bool android = AndroidBuild) {
     return android && model == "Adreno (TM) 840" ? 256 : ReferenceDrawBatch;
+}
+// Extend only the measured Adreno default, never the reference or an explicit override.
+// The first decision requires outstanding GPU work; once extended, the hard cap is fixed.
+constexpr bool ExtendDrawBatch(std::uint32_t soft, std::uint32_t draws, bool enabled,
+                               bool open_pass, bool previous_submit_busy) {
+    return enabled && open_pass && soft == 256 && draws >= soft &&
+           draws < soft + soft / 2 && (draws > soft || previous_submit_busy);
+}
+struct CompositionViewport {
+    std::uint32_t width, height;
+    constexpr bool operator==(const CompositionViewport&) const = default;
+};
+// The presenter fits the game's aspect ratio into this viewport afterwards.
+// Do not resize the swapchain or enlarge a smaller surface.
+constexpr CompositionViewport LimitCompositionViewport(std::uint32_t width, std::uint32_t height,
+                                                        std::uint32_t output_width,
+                                                        std::uint32_t output_height) {
+    if (!output_width || !output_height) return {width, height};
+    return {std::min(width, output_width), std::min(height, output_height)};
 }
 constexpr int CubeLodMode(const char* env, bool android = AndroidBuild) {
     return env ? env[0] == '0' ? 0 : env[0] == '1' ? 1 : 2 : android ? 0 : 2;

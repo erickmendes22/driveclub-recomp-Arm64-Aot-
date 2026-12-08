@@ -1034,7 +1034,12 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
             const size_t idx = program->last_used;
             const auto probe = program->memo_validation.Probe(spec_memo, [&] {
                 checked_spec.emplace(info, runtime_info, profile, binding);
-                return program->modules[idx].spec == *checked_spec;
+                if (!(program->modules[idx].spec == *checked_spec)) {
+                    return false;
+                }
+                auto checked_end = memo_start;
+                info.AddBindings(checked_end);
+                return checked_end == program->memo_end;
             });
             if (probe == Shader::SpecializationMemoProbe::Checked ||
                 probe == Shader::SpecializationMemoProbe::Mismatch) {
@@ -1051,7 +1056,10 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
                 }
             } else if (probe != Shader::SpecializationMemoProbe::Disabled) {
                 ++memo_hits;
-                info.AddBindings(binding);
+                // The exact memo key includes the starting binding and all
+                // image mip-level ranges. Reuse the validated end instead of
+                // fetching every image descriptor again on an ordinary hit.
+                binding = program->memo_end;
                 return select(*program, idx, info);
             }
         }
@@ -1069,7 +1077,8 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     if (it != program->modules.end()) {
         program->last_used = std::distance(program->modules.begin(), it);
     }
-    if (it == program->modules.end()) {
+    const bool new_permutation = it == program->modules.end();
+    if (new_permutation) {
         auto new_info = Shader::Info(hw_stage, sw_stage, params);
         const auto [module, binary_hash] =
             CompileModule(new_info, runtime_info, params.code, perm_idx, binding);
@@ -1083,6 +1092,13 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     }
     if (keyed && !program->memo_validation.disabled) {
         program->memo_key.Build(info, runtime_info, memo_start);
+        program->memo_end = binding;
+        if (new_permutation) {
+            // Compilation advances a separate Info; match the established
+            // cache-hit behavior for the persistent program's Info exactly.
+            program->memo_end = memo_start;
+            info.AddBindings(program->memo_end);
+        }
         program->memo_valid = true;
         program->last_used = perm_idx;
     }

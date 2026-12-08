@@ -55,6 +55,7 @@ struct Program {
     size_t last_used = 0; ///< bbport: permutation of the previous lookup, compared first
     /// bbport (BB_SPEC_MEMO): the specialization inputs of the lookup that chose `last_used`.
     Shader::StageSpecializationKey memo_key;
+    Shader::Backend::Bindings memo_end{};
     bool memo_valid = false;
     Shader::SpecializationMemoValidation memo_validation;
     /// bbport: `info` as translated, for draw-preparation workers (they must not read `info`,

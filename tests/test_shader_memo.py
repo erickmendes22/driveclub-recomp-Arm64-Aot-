@@ -61,6 +61,7 @@ struct Program {
     std::vector<Module> modules;
     size_t last_used{};
     Shader::StageSpecializationKey memo_key{55};
+    unsigned memo_end{1};
     bool memo_valid{true};
     Shader::SpecializationMemoValidation memo_validation;
     void AddPermut(vk::ShaderModule module, Shader::StageSpecialization spec, u64 hash) {
@@ -85,12 +86,18 @@ struct Harness {
         return {100 + info.value, 200 + info.value};
     }
     using Result = std::tuple<const Shader::Info*, vk::ShaderModule, std::optional<int>, u64>;
+    unsigned last_binding{};
     Result Lookup(std::unique_ptr<Program>& program) {
         auto& info = program->info;
         const int runtime_info = 0, profile = 0, hw_stage = 0;
         const SwStage sw_stage = SwStage::Vertex;
         const Shader::Params params{info.value};
         unsigned binding{};
+        struct SaveBinding {
+            unsigned& output;
+            const unsigned& binding;
+            ~SaveBinding() { output = binding; }
+        } save{last_binding, binding};
 '''
 
 TEST = r'''
@@ -134,6 +141,19 @@ int main() {
     unaffected->AddPermut(77, Shader::StageSpecialization{}, 7);
     Check(std::get<1>(harness.Lookup(unaffected)) == 77 && !unaffected->memo_validation.disabled,
           "an unrelated correct program retains memo reuse");
+    Check(harness.last_binding == 1, "checked cache hit advances the complete binding range");
+    const unsigned before_hit = bindings_added;
+    Check(std::get<1>(harness.Lookup(unaffected)) == 77 && harness.last_binding == 1,
+          "ordinary cache hit preserves the binding range");
+    if (std::atoi(std::getenv("BB_SPEC_MEMO")) == 3) {
+        Check(bindings_added == before_hit, "ordinary unsampled hit avoids descriptor recount");
+    }
+    auto bad_end = std::make_unique<Program>();
+    bad_end->AddPermut(88, Shader::StageSpecialization{}, 8);
+    bad_end->memo_end = 99;
+    Check(std::get<1>(harness.Lookup(bad_end)) == 88 && harness.last_binding == 1 &&
+              bad_end->memo_validation.disabled && !bad_end->memo_valid,
+          "sampled hit repairs incorrect cached end bindings immediately");
     std::printf("%s: %u actual GetProgram memo-repair checks, %u failures\n",
                 failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;
