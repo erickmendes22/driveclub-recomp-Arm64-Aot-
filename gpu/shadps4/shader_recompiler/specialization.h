@@ -293,16 +293,15 @@ struct StageSpecializationKey {
         if (start != bindings || runtime_info != current) {
             return false;
         }
-        size_t offset = 0;
-        const bool equal = Visit(info, [&](const auto& value) {
-            if (sizeof(value) > bytes.size() - offset ||
-                std::memcmp(bytes.data() + offset, &value, sizeof(value)) != 0) {
-                return false;
-            }
-            offset += sizeof(value);
-            return true;
-        });
-        return equal && offset == bytes.size();
+        const auto* fetch = Gcn::ViewFetchShader(info);
+        const size_t size = Size(info, fetch);
+        if (bytes.size() != size) {
+            return false;
+        }
+        thread_local boost::container::small_vector<u8, 1024> scratch;
+        scratch.resize(size, boost::container::default_init);
+        Encode(info, fetch, scratch.data());
+        return std::memcmp(bytes.data(), scratch.data(), size) == 0;
     }
 
     static bool Supported(const Info& info) {
@@ -310,60 +309,73 @@ struct StageSpecializationKey {
     }
 
     void Build(const Info& info, const RuntimeInfo& runtime_info_, Backend::Bindings start_) {
-        bytes.clear();
         runtime_info = runtime_info_;
         start = start_;
-        Visit(info, [this](const auto& value) {
-            const auto* raw = reinterpret_cast<const u8*>(&value);
-            bytes.insert(bytes.end(), raw, raw + sizeof(value));
-            return true;
-        });
+        const auto* fetch = Gcn::ViewFetchShader(info);
+        bytes.resize(Size(info, fetch), boost::container::default_init);
+        Encode(info, fetch, bytes.data());
     }
 
 private:
-    // Compare directly with the saved key on a hit. Only a miss builds a new
-    // byte sequence. Keep the descriptor normalization shared by both paths.
-    template <typename Put>
-    static bool Visit(const Info& info, Put&& put) {
+    static size_t Size(const Info& info, const Gcn::FetchShaderData* fetch) {
+        size_t bytes = sizeof(u8) + info.buffers.size() * sizeof(AmdGpu::Buffer) +
+                       (info.images.size() + info.fmasks.size()) * (sizeof(AmdGpu::Image) + sizeof(u8)) +
+                       info.samplers.size() * sizeof(AmdGpu::Sampler);
+        if (fetch) {
+            bytes += sizeof(fetch->size) + sizeof(fetch->vertex_offset_sgpr) +
+                     sizeof(fetch->instance_offset_sgpr) + sizeof(u32) +
+                     fetch->attributes.size() * sizeof(Gcn::VertexAttribute);
+            if (info.sw_stage == SwStage::Vertex) {
+                bytes += fetch->attributes.size() * sizeof(AmdGpu::Buffer);
+            }
+        }
+        return bytes;
+    }
+
+    // Reserve once, then pack all descriptors contiguously for a bulk comparison.
+    static void Encode(const Info& info, const Gcn::FetchShaderData* fetch, u8* out) {
+        const auto put = [&](const auto& value) {
+            std::memcpy(out, &value, sizeof(value));
+            out += sizeof(value);
+        };
         const auto buffer = [&](AmdGpu::Buffer sharp) {
             sharp.base_address = 0;
             sharp.num_records = sharp.num_records != 0; // operator bool
-            return put(sharp);
+            put(sharp);
         };
         const auto image = [&](AmdGpu::Image sharp) {
             const u8 valid = static_cast<bool>(sharp);
             sharp.base_address = 0;
-            return put(sharp) && put(valid);
+            put(sharp);
+            put(valid);
         };
-        const auto* fetch = Gcn::ViewFetchShader(info);
-        if (!put(u8(fetch != nullptr))) return false;
+        put(u8(fetch != nullptr));
         if (fetch) {
-            if (!put(fetch->size) || !put(fetch->vertex_offset_sgpr) ||
-                !put(fetch->instance_offset_sgpr) || !put(u32(fetch->attributes.size()))) {
-                return false;
-            }
+            put(fetch->size);
+            put(fetch->vertex_offset_sgpr);
+            put(fetch->instance_offset_sgpr);
+            put(u32(fetch->attributes.size()));
             for (const auto& attrib : fetch->attributes) {
-                if (!put(attrib)) return false;
+                put(attrib);
             }
             if (info.sw_stage == SwStage::Vertex) {
                 for (const auto& attrib : fetch->attributes) {
-                    if (!buffer(attrib.GetSharp(info))) return false;
+                    buffer(attrib.GetSharp(info));
                 }
             }
         }
         for (const auto& desc : info.buffers) {
-            if (!buffer(desc.GetSharp(info))) return false;
+            buffer(desc.GetSharp(info));
         }
         for (const auto& desc : info.images) {
-            if (!image(desc.GetSharp(info))) return false;
+            image(desc.GetSharp(info));
         }
         for (const auto& desc : info.fmasks) {
-            if (!image(desc.GetSharp(info))) return false;
+            image(desc.GetSharp(info));
         }
         for (const auto& desc : info.samplers) {
-            if (!put(desc.GetSharp(info))) return false;
+            put(desc.GetSharp(info));
         }
-        return true;
     }
 };
 
