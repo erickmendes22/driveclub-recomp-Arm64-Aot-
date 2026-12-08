@@ -554,6 +554,16 @@ void ReportDrawBudget(Scheduler& scheduler, u32 batch_limit,
     std::printf("PERF_GPU_BOUNDARY frames=%u disjoint_skips=%llu continued_after_clear=%llu\n",
                 frames, static_cast<unsigned long long>(disjoint_boundaries - previous_disjoint_boundaries),
                 static_cast<unsigned long long>(continued_clears - previous_continued_clears));
+    const auto take = [](auto& counter) {
+        return static_cast<unsigned long long>(counter.exchange(0, std::memory_order_relaxed));
+    };
+    std::printf("PERF_DEPTH_ATLAS frames=%u candidates=%llu partial_passes=%llu "
+                "full_area_reopens=%llu pixels_excluded=%llu fragment_binds_elided=%llu\n", frames,
+                take(BbAndroidPerf::depth_atlas_area_candidates),
+                take(BbAndroidPerf::depth_atlas_area_passes),
+                take(BbAndroidPerf::depth_atlas_area_reopens),
+                take(BbAndroidPerf::depth_atlas_pixels_excluded),
+                take(BbAndroidPerf::depth_fragment_bindings_elided));
     std::printf("PERF_VRS frames=%u draws=%llu scaled_draws=%llu scaled_candidates=%llu\n", frames,
                 static_cast<unsigned long long>(vrs_draws - previous_vrs_draws),
                 static_cast<unsigned long long>(vrs_scaled_draws - previous_vrs_scaled_draws),

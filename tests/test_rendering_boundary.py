@@ -46,17 +46,25 @@ def main():
 #include <bit>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
 #include "video_core/renderer_vulkan/rendering_boundary.h"
+#define __ANDROID__ 1
 using u16=uint16_t; using u32=uint32_t; using u64=uint64_t;
 namespace Common { template<size_t N> bool BytesEqual(const void* a,const void* b){return std::memcmp(a,b,N)==0;} }
 namespace VideoCore { bool fewer{}; bool FewerBarriers(){return fewer;} }
 namespace BbFrame { void NoteRender(u32,u32){} }
+namespace BbAndroidPerf {
+std::atomic<u64> contiguous_clear_passes, disjoint_render_boundaries;
+std::atomic<u64> depth_atlas_area_candidates, depth_atlas_area_passes, depth_atlas_area_reopens;
+std::atomic<u64> depth_atlas_pixels_excluded;
+}
 #define BB_PIPE_CHECK_OBJ(...) ((void)0)
 namespace Vulkan {
 PRODUCTION_TYPES
@@ -87,14 +95,30 @@ struct FakeCommandBuffer {
 };
 struct Scheduler {
     bool is_rendering{},recording_threaded{};
+    bool is_out_of_band{};
     u64 graphics_binding_epoch{};
     RenderState render_state{};
+    struct DepthAreaReopen { vk::ImageView view{}; vk::Rect2D area{}; };
+    std::array<DepthAreaReopen, 8> depth_area_reopens{};
+    u32 depth_area_reopen_cursor{};
+    vk::Rect2D open_depth_area{};
+    RenderingAttachmentHistory color_history, depth_stencil_history;
+    struct Instance { auto GetDriverID() const { return vk::DriverId::eMesaTurnip; } } instance;
+    enum class SampledWork { NoColorPass, ColorPass, MultiColorPass };
+    struct QueueTiming {
+        struct PassKey { u64 hash; u32 width,height,colors; bool partial; };
+        std::optional<u32> BeginSample(Scheduler&, SampledWork, u32) { return std::nullopt; }
+        void NamePass(u32, PassKey) {}
+        void EndSample(Scheduler&, u32) {}
+    }* queue_timing{};
+    std::optional<u32> render_timing_slot;
     std::vector<Event> events;
     std::vector<std::function<void(FakeCommandBuffer)>> queue;
     FakeCommandBuffer current_cmdbuf{&events};
     template<class F>void Record(F&& f){if(recording_threaded)queue.emplace_back(std::forward<F>(f));else f(current_cmdbuf);}
     void Drain(){for(auto& f:queue)f(current_cmdbuf);queue.clear();}
-    void BeginRendering(const RenderState&, u64 fragment_hash = 0);
+    void BeginRendering(const RenderState&, u64 fragment_hash = 0,
+                        const vk::Rect2D* draw_scissor = nullptr);
     void EndRendering();
 };
 PRODUCTION_BEGIN
@@ -260,6 +284,54 @@ void AttachmentSlotCases() {
     Check(!state.MatchesAttachmentSlots(3, 0b101, false), "detaching depth/stencil changes the pass");
     Check(RenderState{}.MatchesAttachmentSlots(0, 0, false), "attachmentless draws can continue");
 }
+void DepthAtlasCases() {
+    Scheduler scheduler;
+    RenderState state{};
+    state.width = 2048;
+    state.height = 4096;
+    state.num_layers = 1;
+    state.depth_stencil_attachment.has_depth = true;
+    state.depth_stencil_attachment.image = vk::Image{(VkImage)1};
+    state.depth_stencil_attachment.image_view = View(1);
+    state.depth_stencil_attachment.image_layout = vk::ImageLayout::eDepthAttachmentOptimal;
+    const vk::Rect2D first{{1027, 2053}, {996, 2016}};
+    const vk::Rect2D region{{1024, 2048}, {1024, 2048}};
+    const vk::Rect2D full{{0, 0}, {2048, 4096}};
+    const vk::Rect2D contained{{1050, 2100}, {880, 1900}};
+    const vk::Rect2D elsewhere{{0, 0}, {1024, 1024}};
+    const vk::Rect2D negative{{-1, 0}, {9, 9}};
+    const vk::Rect2D empty{{0, 0}, {0, 8}};
+    Check(DepthAtlasRenderArea(full.extent, negative) == full, "negative scissor uses full atlas");
+    Check(DepthAtlasRenderArea(full.extent, empty) == full, "empty scissor uses full atlas");
+    Check(DepthAtlasRenderArea(full.extent, full) == full, "full coverage uses full atlas");
+    auto cleared = state;
+    cleared.depth_stencil_attachment.depth_clear = true;
+    scheduler.BeginRendering(cleared, 0, &first);
+    Check(scheduler.events.back().area == full, "depth load-op clears still cover the whole atlas");
+    scheduler.EndRendering();
+    scheduler.BeginRendering(state, 0, &first);
+    Check(scheduler.events.back().area == region, "depth LOAD uses the aligned scissor area");
+    Check(scheduler.events.back().db.loadOp == vk::AttachmentLoadOp::eLoad &&
+          scheduler.events.back().db.storeOp == vk::AttachmentStoreOp::eStore,
+          "existing pixels are loaded and stored within the restricted area");
+    const size_t before = scheduler.events.size();
+    scheduler.BeginRendering(state, 0, &contained);
+    Check(scheduler.events.size() == before, "contained draws stay in one Vulkan render pass");
+    scheduler.BeginRendering(state, 0, &elsewhere);
+    Check(scheduler.events.size() == before + 3 && scheduler.events.back().area == full,
+          "draw outside the region reopens the full atlas with an attachment barrier");
+    scheduler.EndRendering();
+    scheduler.BeginRendering(state, 0, &first);
+    Check(scheduler.events.back().area == full, "known crossing does not split subsequent passes");
+    scheduler.EndRendering();
+    scheduler.BeginRendering(state, 0, &elsewhere);
+    Check(scheduler.events.back().area == elsewhere, "a different atlas region can still be restricted");
+    scheduler.BeginRendering(state);
+    Check(scheduler.events.back().area == full, "draws without proven bounds use the whole atlas");
+    Check(BbAndroidPerf::depth_atlas_area_passes == 2 &&
+          BbAndroidPerf::depth_atlas_area_reopens == 2,
+          "diagnostic distinguishes clipped passes from corrective reopens");
+}
 }
 int main(){
     const Case cases[]={
@@ -285,6 +357,7 @@ int main(){
     AttachmentHistoryCases();
     ClearContinuationCases();
     AttachmentSlotCases();
+    DepthAtlasCases();
     std::printf("Rendering boundaries: %u scheduler scenarios, %u helper cases, %u/%u checks passed\n",
                 scenarios,helper_cases,checks-failures,checks);
     return failures?1:0;
@@ -300,7 +373,9 @@ int main(){
                         "-Wno-missing-field-initializers", "-Wno-misleading-indentation",
                         "-I", str(root / "gpu/shadps4"), "-I", str(headers),
                         str(source_file), "-o", str(tmp / "test")], check=True)
-        subprocess.run([str(tmp / "test")], check=True)
+        subprocess.run([str(tmp / "test")], check=True,
+                       env={**os.environ, "BB_ANDROID_ATTACHMENT_BOUNDARIES": "0",
+                            "BB_ANDROID_DEPTH_ATLAS_AREA": "1"})
 
 
 if __name__ == "__main__":

@@ -266,6 +266,7 @@ private:
     template <bool physical>
     bool IsMappedRange(VAddr addr, u64 size);
     void PrepareRenderState(const GraphicsPipeline* pipeline);
+    void BeginDrawPass(const GraphicsPipeline& pipeline, const RenderState& state);
     RenderState BeginRendering(const GraphicsPipeline* pipeline);
     RenderState BeginRenderingFull(const GraphicsPipeline* pipeline);
     /// bbport: a draw continuing the open render pass with the same inputs gets the same render

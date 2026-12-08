@@ -5,6 +5,7 @@
 
 #include <vector>
 
+#include "shader_recompiler/backend/bindings.h"
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/runtime_info.h"
 #include "video_core/renderer_vulkan/vk_common.h"
@@ -66,6 +67,17 @@ public:
         return *stages[u32(stage)];
     }
 
+    auto GetBoundStages() const {
+        static_assert(u32(Shader::SwStage::Fragment) == 0);
+        return GetStages().subspan(omits_fragment_stage ? 1 : 0);
+    }
+
+    bool OmitsFragmentStage() const { return omits_fragment_stage; }
+
+    Shader::Backend::Bindings InitialResourceBinding() const {
+        return omits_fragment_stage ? fragment_binding_end : Shader::Backend::Bindings{};
+    }
+
     bool IsCompute() const {
         return is_compute;
     }
@@ -84,6 +96,8 @@ protected:
     vk::UniquePipelineLayout pipeline_layout;
     vk::UniqueDescriptorSetLayout desc_layout;
     std::array<const Shader::Info*, Shader::MaxStageTypes> stages{};
+    Shader::Backend::Bindings fragment_binding_end{};
+    bool omits_fragment_stage{};
     bool uses_push_descriptors{};
     bool is_compute;
 };

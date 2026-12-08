@@ -3,10 +3,39 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <span>
 #include <vulkan/vulkan.hpp>
 
 namespace Vulkan {
+
+inline bool RenderingAreaContains(vk::Rect2D area, vk::Rect2D scissor) {
+    return scissor.offset.x >= area.offset.x && scissor.offset.y >= area.offset.y &&
+           int64_t(scissor.offset.x) + scissor.extent.width <=
+               int64_t(area.offset.x) + area.extent.width &&
+           int64_t(scissor.offset.y) + scissor.extent.height <=
+               int64_t(area.offset.y) + area.extent.height;
+}
+
+inline vk::Rect2D DepthAtlasRenderArea(vk::Extent2D extent, vk::Rect2D scissor) {
+    const vk::Rect2D full{{0, 0}, extent};
+    if (!scissor.extent.width || !scissor.extent.height || !RenderingAreaContains(full, scissor)) {
+        return full;
+    }
+    // Group slightly different scissors over the same atlas tile. The stricter
+    // guest scissor still controls rasterization.
+    constexpr uint32_t alignment = 64;
+    const uint32_t x = uint32_t(scissor.offset.x) / alignment * alignment;
+    const uint32_t y = uint32_t(scissor.offset.y) / alignment * alignment;
+    const uint32_t right = std::min(full.extent.width,
+        (uint32_t(scissor.offset.x) + scissor.extent.width + alignment - 1) / alignment * alignment);
+    const uint32_t bottom = std::min(full.extent.height,
+        (uint32_t(scissor.offset.y) + scissor.extent.height + alignment - 1) / alignment * alignment);
+    if (uint64_t(right - x) * (bottom - y) * 2 > uint64_t(full.extent.width) * full.extent.height) {
+        return full;
+    }
+    return {{int32_t(x), int32_t(y)}, {right - x, bottom - y}};
+}
 
 // Keep each attachment stage's history until a dependency includes both its
 // reads and writes in the destination scope. A -> B -> A is still a hazard.

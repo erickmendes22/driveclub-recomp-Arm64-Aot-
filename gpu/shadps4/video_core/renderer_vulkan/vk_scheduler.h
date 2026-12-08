@@ -758,7 +758,8 @@ public:
     void PopPendingOperations();
 
     /// Starts a new rendering scope with provided state.
-    void BeginRendering(const RenderState& new_state, u64 fragment_hash = 0);
+    void BeginRendering(const RenderState& new_state, u64 fragment_hash = 0,
+                        const vk::Rect2D* draw_scissor = nullptr);
 
     /// Ends current rendering scope.
     void EndRendering();
@@ -1088,6 +1089,15 @@ private:
     std::condition_variable_any priority_pending_ops_cv;
     std::jthread priority_pending_ops_thread;
     RenderState render_state;
+#ifdef __ANDROID__
+    struct DepthAreaReopen {
+        vk::ImageView view{};
+        vk::Rect2D area{};
+    };
+    std::array<DepthAreaReopen, 8> depth_area_reopens{};
+    u32 depth_area_reopen_cursor{};
+    vk::Rect2D open_depth_area{};
+#endif
     bool is_rendering = false;
     // bbport: threaded recording
     std::unique_ptr<RecordChunk> record_chunk;

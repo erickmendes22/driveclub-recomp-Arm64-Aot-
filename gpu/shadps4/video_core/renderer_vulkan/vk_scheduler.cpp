@@ -85,6 +85,7 @@ public:
         u32 width;
         u32 height;
         u32 colors;
+        bool partial_area;
         bool operator==(const PassKey&) const = default;
     };
 
@@ -189,10 +190,10 @@ public:
         for (const auto& timing : std::span{pass_timings}.first(std::min<size_t>(8, pass_timings.size()))) {
             const auto& pass = timing.pass;
             std::printf("PERF_GPU_PASS_DETAIL frames=%u size=%ux%u colors=%u ps=%016llx "
-                        "sample_ms=%.3f samples=%u\n",
+                        "sample_ms=%.3f samples=%u partial_area=%u\n",
                         frames, pass.width, pass.height, pass.colors,
                         static_cast<unsigned long long>(pass.fragment_hash),
-                        timing.ms / timing.count, timing.count);
+                        timing.ms / timing.count, timing.count, u32(pass.partial_area));
         }
         pass_timings.clear();
     }
@@ -311,25 +312,72 @@ Scheduler::~Scheduler() {
 #endif
 }
 
-void Scheduler::BeginRendering(const RenderState& new_state, [[maybe_unused]] u64 fragment_hash) {
+void Scheduler::BeginRendering(const RenderState& new_state, [[maybe_unused]] u64 fragment_hash,
+                               [[maybe_unused]] const vk::Rect2D* draw_scissor) {
     BB_PIPE_CHECK_OBJ("Scheduler::BeginRendering", static_cast<const void*>(this));
-    if (is_rendering && render_state == new_state) {
+    const bool same_state = is_rendering && render_state == new_state;
+    const vk::Rect2D full_area{{0, 0}, {new_state.width, new_state.height}};
+    auto area = full_area;
+#ifdef __ANDROID__
+    const bool area_compatible = !open_depth_area.extent.width ||
+        (draw_scissor && RenderingAreaContains(open_depth_area, *draw_scissor));
+    if (same_state && !area_compatible) {
+        // This scissor sequence needs the full attachment. Remember the failed
+        // area so it doesn't repeatedly open an extra STORE/LOAD boundary.
+        depth_area_reopens[depth_area_reopen_cursor++ % depth_area_reopens.size()] =
+            {new_state.depth_stencil_attachment.image_view, open_depth_area};
+        BbAndroidPerf::depth_atlas_area_reopens.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (same_state && area_compatible) {
         return;
     }
-#ifdef __ANDROID__
     static const bool attachment_order = [] {
         const char* value = std::getenv("BB_ANDROID_ATTACHMENT_BOUNDARIES");
         return !value || value[0] != '0';
     }();
-    if (attachment_order && is_rendering && render_state.CanContinueAfterClear(new_state)) {
+    if (attachment_order && is_rendering && area_compatible &&
+        render_state.CanContinueAfterClear(new_state)) {
         render_state = new_state;
         BbAndroidPerf::contiguous_clear_passes.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    const auto& target = new_state.depth_stencil_attachment;
+    if (draw_scissor && new_state.num_color_attachments == 0 && new_state.num_layers == 1 &&
+        target.image && target.image_view && target.has_depth && !target.depth_clear &&
+        !target.stencil_clear && new_state.width == 2048 && new_state.height == 4096) {
+        BbAndroidPerf::depth_atlas_area_candidates.fetch_add(1, std::memory_order_relaxed);
+        static const bool restrict_atlas = [] {
+            const char* value = std::getenv("BB_ANDROID_DEPTH_ATLAS_AREA");
+            return !value || value[0] != '0';
+        }();
+        if (!same_state && restrict_atlas && !is_out_of_band &&
+            (instance.GetDriverID() == vk::DriverId::eMesaTurnip ||
+             instance.GetDriverID() == vk::DriverId::eQualcommProprietary)) {
+            const auto tile_area = DepthAtlasRenderArea(full_area.extent, *draw_scissor);
+            const auto reopened = [&](const DepthAreaReopen& entry) {
+                return entry.view == target.image_view && entry.area == tile_area;
+            };
+            if (tile_area != full_area && std::ranges::none_of(depth_area_reopens, reopened)) {
+                area = tile_area;
+                BbAndroidPerf::depth_atlas_area_passes.fetch_add(1, std::memory_order_relaxed);
+                BbAndroidPerf::depth_atlas_pixels_excluded.fetch_add(
+                    u64(full_area.extent.width) * full_area.extent.height -
+                        u64(area.extent.width) * area.extent.height,
+                    std::memory_order_relaxed);
+            }
+        }
+    }
+#else
+    if (same_state) {
         return;
     }
 #endif
     EndRendering();
     is_rendering = true;
     render_state = new_state;
+#ifdef __ANDROID__
+    open_depth_area = area != full_area ? area : vk::Rect2D{};
+#endif
     if (render_state.num_color_attachments > 0) {
         BbFrame::NoteRender(render_state.width, render_state.height);
     }
@@ -452,11 +500,7 @@ void Scheduler::BeginRendering(const RenderState& new_state, [[maybe_unused]] u6
     }
 
     const vk::RenderingInfo rendering_info = {
-        .renderArea =
-            {
-                .offset = {0, 0},
-                .extent = {render_state.width, render_state.height},
-            },
+        .renderArea = area,
         .layerCount = render_state.num_layers,
         .colorAttachmentCount = render_state.num_color_attachments,
         .pColorAttachments = color_attachments.data(),
@@ -473,7 +517,7 @@ void Scheduler::BeginRendering(const RenderState& new_state, [[maybe_unused]] u6
         if (render_timing_slot) {
             queue_timing->NamePass(
                 *render_timing_slot, {fragment_hash, render_state.width, render_state.height,
-                                      color_count});
+                                      color_count, area != full_area});
         }
     }
 #endif

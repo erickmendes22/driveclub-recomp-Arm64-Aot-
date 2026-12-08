@@ -244,6 +244,7 @@ GraphicsPipeline::GraphicsPipeline(
         key.depth_samples == 1 && !sdata.multisampling.alphaToCoverageEnable &&
         !sdata.multisampling.sampleShadingEnable && !clip_distance_emulation;
     if (omit_depth_fragment) {
+        omits_fragment_stage = true;
         GraphicsForensics::Note(GraphicsForensics::Event::DepthFragmentStageOmitted);
     }
 #endif
@@ -561,6 +562,13 @@ void GraphicsPipeline::BuildDescSetLayout(
                 .descriptorCount = 1,
                 .stageFlags = stage_bit,
             });
+        }
+        if (stage->sw_stage == Shader::SwStage::Fragment) {
+            // Other SPIR-V stages were compiled after these slots. Preserve
+            // their numbering even when Vulkan doesn't run the fragment stage.
+            fragment_binding_end.buffer = stage->buffers.size();
+            fragment_binding_end.unified = binding;
+            fragment_binding_end.user_data = stage->ud_mask.NumRegs();
         }
     }
     uses_push_descriptors = binding < instance.MaxPushDescriptors();

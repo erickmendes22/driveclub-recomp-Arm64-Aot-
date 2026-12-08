@@ -832,7 +832,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     u32 num_blocks = 0;
     dirty.blocks.ForEach([&](u32 block) { blocks[num_blocks++] = static_cast<u16>(block); });
     const auto stages =
-        pipeline ? pipeline->GetStages() : std::span<const Shader::Info* const>{};
+        pipeline ? pipeline->GetBoundStages() : std::span<const Shader::Info* const>{};
     // Constants: copied here into the ring, the recording thread only binds them.
     thread_local std::array<boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>,
                             Shader::MaxStageTypes>
@@ -845,8 +845,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     if (pipeline && !cs) {
         const auto* graphics = static_cast<const GraphicsPipeline*>(pipeline);
         const auto& fetch = graphics->GetFetchShader();
-        const auto* vs = stages.size() > u32(Shader::SwStage::Vertex)
-                             ? stages[u32(Shader::SwStage::Vertex)] : nullptr;
+        const auto* vs = graphics->GetStages()[u32(Shader::SwStage::Vertex)];
         if (fetch && vs && fetch->attributes.size() <= pointer_reads.capacity()) {
             fetch_stage = vs;
             for (const auto& attrib : fetch->attributes) {
@@ -1814,8 +1813,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     }
     UpdateDynamicState(pipeline, is_indexed);
     MarkPass(pipeline, state);
-    const auto* fragment = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-    scheduler.BeginRendering(state, fragment ? fragment->pgm_hash : 0);
+    BeginDrawPass(*pipeline, state);
 #ifdef __ANDROID__
     ApplySceneVrs(*pipeline, state);
 #endif
@@ -2497,8 +2495,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     }
     UpdateDynamicState(pipeline, is_indexed);
     MarkPass(pipeline, state);
-    const auto* fragment = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-    scheduler.BeginRendering(state, fragment ? fragment->pgm_hash : 0);
+    BeginDrawPass(*pipeline, state);
 #ifdef __ANDROID__
     ApplySceneVrs(*pipeline, state);
 #endif
@@ -2957,7 +2954,7 @@ bool Rasterizer::HelperEligible(const Pipeline* pipeline) const {
         BbToggle::Disabled(BbToggle::UpdateImageFastPath)) {
         return false;
     }
-    for (const auto* stage : pipeline->GetStages()) {
+    for (const auto* stage : pipeline->GetBoundStages()) {
         if (!stage) {
             continue;
         }
@@ -3090,11 +3087,16 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     }
 
     // Bind resource buffers and textures.
-    Shader::Backend::Bindings binding{};
+    auto binding = pipeline->InitialResourceBinding();
     push_data = MakeUserData(Regs());
+#ifdef __ANDROID__
+    if (pipeline->OmitsFragmentStage()) {
+        BbAndroidPerf::depth_fragment_bindings_elided.fetch_add(1, std::memory_order_relaxed);
+    }
+#endif
     if (!HelperEligible(pipeline)) {
         ++helper_serial;
-        for (const auto* stage : pipeline->GetStages()) {
+        for (const auto* stage : pipeline->GetBoundStages()) {
             if (!stage) {
                 continue;
             }
@@ -3121,7 +3123,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
         task.count = 0;
         task.completed = 0;
         task.barrier = false;
-        for (const auto* stage : pipeline->GetStages()) {
+        for (const auto* stage : pipeline->GetBoundStages()) {
             if (!stage) {
                 continue;
             }
@@ -5329,6 +5331,21 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
     }
     (void)first_image_idx;
     return true;
+}
+
+void Rasterizer::BeginDrawPass(const GraphicsPipeline& pipeline, const RenderState& state) {
+    const auto* fragment = pipeline.GetStages()[u32(Shader::SwStage::Fragment)];
+    const vk::Rect2D* scissor = nullptr;
+#ifdef __ANDROID__
+    if (state.num_color_attachments == 0 && pipeline.GetGraphicsKey().num_samples == 1 &&
+        pipeline.GetGraphicsKey().depth_samples == 1) {
+        const auto& scissors = scheduler.GetDynamicState().scissors;
+        if (scissors.size() == 1) {
+            scissor = &scissors.front();
+        }
+    }
+#endif
+    scheduler.BeginRendering(state, fragment ? fragment->pgm_hash : 0, scissor);
 }
 
 RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
