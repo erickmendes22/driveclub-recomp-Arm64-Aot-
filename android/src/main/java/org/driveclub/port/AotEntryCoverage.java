@@ -18,12 +18,26 @@ final class AotEntryCoverage {
         for (String line : Files.readAllLines(path, StandardCharsets.US_ASCII)) {
             line = line.trim();
             if (line.isEmpty() || line.startsWith("#")) continue;
-            if (!line.matches("0x[0-9a-fA-F]+")) throw new IOException("Entrada AOT invalida: " + line);
-            try {
-                long entry = Long.parseLong(line.substring(2), 16);
-                if (entry >= (512L << 20)) throw new NumberFormatException();
-                entries.add(entry);
-            } catch (NumberFormatException bad) { throw new IOException("Entrada AOT fora dos limites: " + line); }
+            entries.add(parseEntry(line));
+        }
+        return entries;
+    }
+
+    private static long parseEntry(String line) throws IOException {
+        if (!line.matches("0x[0-9a-fA-F]+")) throw new IOException("Entrada AOT invalida: " + line);
+        try {
+            long entry = Long.parseLong(line.substring(2), 16);
+            if (entry >= (512L << 20)) throw new NumberFormatException();
+            return entry;
+        } catch (NumberFormatException bad) { throw new IOException("Entrada AOT fora dos limites: " + line); }
+    }
+
+    static List<Long> readHookEntries(Path catalog) throws IOException {
+        // `resume=` alone does not create a callable entry for a native hook jump.
+        String prefix = "# require-entry ";
+        List<Long> entries = new ArrayList<>();
+        for (String line : Files.readAllLines(catalog, StandardCharsets.US_ASCII)) {
+            if (line.startsWith(prefix)) entries.add(parseEntry(line.substring(prefix.length()).trim()));
         }
         return entries;
     }

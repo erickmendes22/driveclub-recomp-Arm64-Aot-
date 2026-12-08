@@ -145,8 +145,12 @@ final class LocalAot {
         try {
             progress.update(76, "Preparando a imagem ARM64 local");
             List<Long> patchedEntries = AotBootImage.write(prep.resolve("boot-linked.bin"), prep.resolve("patches.bin"), input, modules);
-            List<String> entries = AotEntryCoverage.write(requiredEntries, patchedEntries, prep.resolve("entries-masked.txt"));
-            log.write("ARM64 AOT", "Entradas obrigatorias: " + entries.size() + " (" + patchedEntries.size() + " em codigo injetado nos segmentos)");
+            List<Long> hookEntries = AotEntryCoverage.readHookEntries(variants.resolve("hooks-driveclub.txt"));
+            List<Long> nativeTargets = new ArrayList<>(patchedEntries);
+            nativeTargets.addAll(hookEntries);
+            List<String> entries = AotEntryCoverage.write(requiredEntries, nativeTargets, prep.resolve("entries-masked.txt"));
+            log.write("ARM64 AOT", "Entradas obrigatorias: " + entries.size() + " (" + patchedEntries.size()
+                    + " em codigo injetado; " + hookEntries.size() + " destinos de hooks)");
             List<String> command = new ArrayList<>(Arrays.asList(compiler.toString(), "--boot", input.toString(),
                     "--game-dir", game.toString(), "--prx-dir", game.toString(),
                     "--so", work.resolve(LIBRARY).toString(), "--stats", compileLog.toString(),

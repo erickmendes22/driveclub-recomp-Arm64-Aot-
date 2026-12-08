@@ -34,5 +34,8 @@ hook 0xd84805 8 regs
 hook 0x66306e 2 regs resume=0x1551b00
 hook 0x6109f3 3 regs
 hook 0x5bdd65 9 regs resume=0x1551b40
+# Camera-limit hooks jump to instruction starts inside existing guest functions.
+# require-entry 0xce92b2
+# require-entry 0xce8dd5
 hook 0xce9098 6 regs resume=0xce92b2
 hook 0xce8d96 2 regs resume=0xce8dd5

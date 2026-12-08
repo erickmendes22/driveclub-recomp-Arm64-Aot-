@@ -40,8 +40,12 @@ public final class TestAotBootCoverage {
                     root.resolve("boot5.bin"),root.resolve("link.json"));
             Path mask = root.resolve("empty-mask.txt");
             Files.writeString(mask,"");
-            AotEntryCoverage.write(root.resolve("required.txt"),entries,mask);
             check(entries.size()==2,"fixture must contain two independent padding entries");
+            List<Long> hookEntries = AotEntryCoverage.readHookEntries(root.resolve("hooks.txt"));
+            long target = Long.decode(Files.readString(root.resolve("branch-target.txt")));
+            check(hookEntries.equals(List.of(target)), "branch needs an explicit executable entry");
+            entries.addAll(hookEntries);
+            AotEntryCoverage.write(root.resolve("required.txt"),entries,mask);
             return;
         }
         if (args.length == 2 && args[0].equals("--verify")) {

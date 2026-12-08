@@ -76,5 +76,6 @@ for a,b in records:
 (p/"runtime-image.bin").write_bytes(image)
 (p/"entry.txt").write_text(hex(entry))
 (p/"branch-target.txt").write_text(hex(second+8))
-(p/"hooks.txt").write_text(f"hook {entry+5:#x} 3 regs\nhook {entry+14:#x} 3 regs resume={second+8:#x}\n")
+(p/"hooks.txt").write_text(
+    f"# require-entry {second+8:#x}\nhook {entry+5:#x} 3 regs\nhook {entry+14:#x} 3 regs resume={second+8:#x}\n")
 print(f"fixture: entry {entry:#x}, padding {first:#x}, {second:#x}, expected 42")
