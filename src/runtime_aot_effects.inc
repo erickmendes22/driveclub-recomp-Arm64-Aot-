@@ -1,3 +1,5 @@
+#include <stdbool.h>
+
 /* Runtime equivalents of the five guarded ViewportQuality patches.
  * The original instruction is movzx eax, al. An enabled hook replaces it
  * with the same zero result and defined flags as xor eax, eax in DriveClub.xml. */
