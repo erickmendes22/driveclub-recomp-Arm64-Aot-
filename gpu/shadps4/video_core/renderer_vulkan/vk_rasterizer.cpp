@@ -1,3 +1,4 @@
+#include "bbport_android_adpf.h"
 #include "../../../shim/bbport_diagnostics.h"
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
@@ -1436,6 +1437,9 @@ static bool SkipMirrorDraw(const AmdGpu::Regs& regs, AmdGpu::CbDbExtent color_ex
 
 void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* prepared) {
     RENDERER_TRACE;
+#ifdef __ANDROID__
+    if (BbAdpf::NeedsWorkStart()) BbAdpf::BeginFrame(scheduler.TimelineWaitNanoseconds());
+#endif
     if constexpr (BB_DIAGNOSTICS || GraphicsCompat::AndroidBuild) {
         BbStats::draws.fetch_add(1, std::memory_order_relaxed);
     }
@@ -2428,6 +2432,9 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
                               u32 max_count, VAddr count_address, u16 vertex_sgpr_offset,
                               u16 instance_sgpr_offset) {
     RENDERER_TRACE;
+#ifdef __ANDROID__
+    if (BbAdpf::NeedsWorkStart()) BbAdpf::BeginFrame(scheduler.TimelineWaitNanoseconds());
+#endif
     if constexpr (GraphicsCompat::AndroidBuild) {
         BbStats::draws.fetch_add(1, std::memory_order_relaxed);
     }

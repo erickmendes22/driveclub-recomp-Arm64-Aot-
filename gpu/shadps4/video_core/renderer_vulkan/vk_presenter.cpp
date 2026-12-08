@@ -1557,6 +1557,9 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     frame->source_scheduler = &draw_scheduler;
     SubmitInfo info{};
     draw_scheduler.Flush(info);
+#ifdef __ANDROID__
+    if (BbAdpf::Enabled()) BbAdpf::ReportFrame(draw_scheduler.TimelineWaitNanoseconds());
+#endif
 
     if (frame_dump) {
         ++frame_dump_index;
@@ -1593,7 +1596,6 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     }
 #ifdef __ANDROID__
     const auto end = FrameClock::now();
-    BbAdpf::ReportFrame();
     ReportDrawBudget(draw_scheduler,
                      rasterizer->DrawBatchLimit(), image_size, {frame->width, frame->height},
                      std::chrono::duration<double, std::milli>(end - prepare_start).count(),

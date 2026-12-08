@@ -430,9 +430,11 @@ extern "C" JNIEXPORT jint JNICALL Java_org_driveclub_port_GameActivity_runNative
         setenv("BB_MIRROR_RATE", alternate_mirror_draws == JNI_TRUE ? "2" : "1", 1) ||
         setenv("BB_CULL_SCALE_SHADOW", original_shadow_culling == JNI_TRUE ? "1" : "0.25", 1)) return errno;
     const auto target_fps = std::to_string(hint_fps > 0 ? hint_fps : 60);
-    if (setenv("BB_ANDROID_ADPF", adpf == JNI_TRUE ? "1" : "0", 1) ||
+    const bool adpf_available = adpf == JNI_TRUE && BbAdpf::Supported();
+    const bool fixed_affinity = recording_affinity == JNI_TRUE && !adpf_available;
+    if (setenv("BB_ANDROID_ADPF", adpf_available ? "1" : "0", 1) ||
         setenv("BB_ANDROID_ADPF_FPS", target_fps.c_str(), 1) ||
-        setenv("BB_ANDROID_RECORD_AFFINITY", recording_affinity == JNI_TRUE ? "1" : "0", 1))
+        setenv("BB_ANDROID_RECORD_AFFINITY", fixed_affinity ? "1" : "0", 1))
         return errno;
 #ifdef BB_ANDROID_PGO_CAPTURE
     const auto profile = utf(env, profile_path);
@@ -441,8 +443,8 @@ extern "C" JNIEXPORT jint JNICALL Java_org_driveclub_port_GameActivity_runNative
 #else
     (void)profile_path;
 #endif
-    std::printf("PERF_ADPF requested=%d recording_affinity=%d\n", adpf == JNI_TRUE,
-                recording_affinity == JNI_TRUE);
+    std::printf("PERF_ADPF requested=%d supported=%d recording_affinity=%d\n",
+                adpf == JNI_TRUE, adpf_available, fixed_affinity);
     std::printf("GPU_MIRROR rate=%d\n", alternate_mirror_draws == JNI_TRUE ? 2 : 1);
     std::printf("GPU_SHADOWS caster_cull_scale=%s\n", original_shadow_culling == JNI_TRUE ? "1" : "0.25");
     if (!driveclub_vk_is_configured()) {

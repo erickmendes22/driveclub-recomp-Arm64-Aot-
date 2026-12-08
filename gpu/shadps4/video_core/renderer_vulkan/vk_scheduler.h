@@ -995,6 +995,7 @@ public:
     };
     void EnableQueueTiming();
     QueueTimingStats ReadQueueTiming();
+    u64 TimelineWaitNanoseconds() const;
     void ReportSampledRenderPasses(u32 frames);
     std::optional<u32> BeginDepthCopyTiming(bool reused_linear, bool visible_coverage);
     void EndDepthCopyTiming(u32 slot);

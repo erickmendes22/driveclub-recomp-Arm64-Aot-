@@ -6,33 +6,51 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
-#include <ctime>
 #include <dlfcn.h>
-#include <pthread.h>
 #include <sys/types.h>
 #include <unistd.h>
 
 namespace BbAdpf {
 enum Worker { Pm4, DrawRecorder, VulkanRecorder, WorkerCount };
-struct Thread {
-    std::atomic<pid_t> tid{};
-    std::atomic<clockid_t> clock{};
-};
-inline std::array<Thread, WorkerCount> threads;
+inline std::array<std::atomic<pid_t>, WorkerCount> threads;
 inline std::atomic<bool> foreground{true};
+inline std::atomic<int64_t> begin_ns{};
+inline std::atomic<uint64_t> begin_wait_ns{};
+
+inline bool Enabled() {
+    static const bool enabled = [] {
+        const char* option = std::getenv("BB_ANDROID_ADPF");
+        return option && option[0] == '1';
+    }();
+    return enabled;
+}
+
+inline int64_t NowNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 inline void SetForeground(bool active) {
     foreground.store(active, std::memory_order_release);
+    if (!active) begin_ns.store(0, std::memory_order_release);
 }
 
 inline void RegisterWorker(Worker worker) {
-    clockid_t clock;
-    if (pthread_getcpuclockid(pthread_self(), &clock) == 0) {
-        threads[worker].clock.store(clock, std::memory_order_relaxed);
-        threads[worker].tid.store(gettid(), std::memory_order_release);
-    }
+    threads[worker].store(gettid(), std::memory_order_release);
+}
+
+// Called by the PM4 producer before the first draw/dispatch in a display frame.
+inline bool NeedsWorkStart() {
+    return Enabled() && foreground.load(std::memory_order_relaxed) &&
+           !begin_ns.load(std::memory_order_relaxed);
+}
+
+inline void BeginFrame(uint64_t gpu_wait_ns) {
+    begin_wait_ns.store(gpu_wait_ns, std::memory_order_relaxed);
+    begin_ns.store(NowNs(), std::memory_order_release);
 }
 
 // The native API is resolved at runtime so Android 11 and unsupported devices
@@ -56,38 +74,50 @@ struct Api {
     bool Supported() const { return get && create && report && close; }
 };
 
-inline void ReportFrame() {
-    static const bool requested = [] {
-        const char* option = std::getenv("BB_ANDROID_ADPF");
-        return option && option[0] == '1';
-    }();
-    if (!requested) return;
-
+inline const Api& HintApi() {
     static const Api api;
+    return api;
+}
+
+inline bool Supported() {
+    const auto& api = HintApi();
+    return api.Supported() && api.get() != nullptr;
+}
+
+inline void ReportFrame(uint64_t gpu_wait_ns) {
+    if (!Enabled()) return;
+    const auto& api = HintApi();
     struct State {
         HintSession* session{};
-        std::array<int64_t, WorkerCount> previous{};
-        std::array<pid_t, WorkerCount> tids{};
         unsigned reports{};
-        bool attempted{}, baseline{};
+        bool attempted{};
     };
     static thread_local State state;
     if (!foreground.load(std::memory_order_acquire)) {
         if (state.session) api.close(state.session);
         state = {};
+        begin_ns.store(0, std::memory_order_release);
         return;
     }
-    // These workers form a pipeline. Report its slowest actively running
-    // stage across a guest frame, excluding time blocked on the Vulkan queue.
+    auto first = begin_ns.load(std::memory_order_acquire);
+    if (!first) return;
+    const auto first_wait = begin_wait_ns.load(std::memory_order_relaxed);
+    if (!begin_ns.compare_exchange_strong(first, 0, std::memory_order_acq_rel)) return;
+    const int64_t render_span = NowNs() - first;
+    const uint64_t gpu_wait = gpu_wait_ns >= first_wait ? gpu_wait_ns - first_wait : 0;
+    // Once the frame has been submitted, the real producer-to-submit interval
+    // includes runnable time and hand-offs. Exclude explicit GPU waits.
+    if (render_span <= 0 || render_span >= 100000000 || gpu_wait >= uint64_t(render_span)) return;
+    const int64_t duration = render_span - static_cast<int64_t>(gpu_wait);
     if (!state.session) {
         if (state.attempted) return;
         std::array<pid_t, WorkerCount> tids{};
         size_t count = 0;
         for (size_t i = 0; i < threads.size(); ++i) {
-            state.tids[i] = threads[i].tid.load(std::memory_order_acquire);
-            if (state.tids[i]) tids[count++] = state.tids[i];
+            const auto tid = threads[i].load(std::memory_order_acquire);
+            if (tid) tids[count++] = tid;
         }
-        if (!state.tids[Pm4]) return;
+        if (!threads[Pm4].load(std::memory_order_acquire)) return;
         int fps = 60;
         if (const char* option = std::getenv("BB_ANDROID_ADPF_FPS"))
             fps = std::clamp(std::atoi(option), 30, 60);
@@ -101,26 +131,14 @@ inline void ReportFrame() {
         if (!state.session) return;
     }
 
-    int64_t duration = 0;
-    for (size_t i = 0; i < threads.size(); ++i) {
-        if (!state.tids[i]) continue;
-        timespec sample{};
-        if (clock_gettime(threads[i].clock.load(std::memory_order_relaxed), &sample) != 0) continue;
-        const int64_t now = int64_t(sample.tv_sec) * 1000000000 + sample.tv_nsec;
-        if (state.previous[i] > 0) duration = std::max(duration, now - state.previous[i]);
-        state.previous[i] = now;
+    if (int error = api.report(state.session, duration); error != 0) {
+        std::printf("PERF_ADPF status=report_error code=%d\n", error);
+        api.close(state.session);
+        state.session = nullptr;
+    } else if (++state.reports % 300 == 0) {
+        std::printf("PERF_ADPF reports=%u work_ns=%lld gpu_wait_ns=%llu\n", state.reports,
+                    static_cast<long long>(duration), static_cast<unsigned long long>(gpu_wait));
     }
-    if (state.baseline && duration > 0 && duration < 100000000) {
-        if (int error = api.report(state.session, duration); error != 0) {
-            std::printf("PERF_ADPF status=report_error code=%d\n", error);
-            api.close(state.session);
-            state.session = nullptr;
-        } else if (++state.reports % 300 == 0) {
-            std::printf("PERF_ADPF reports=%u cpu_stage_ns=%lld\n", state.reports,
-                        static_cast<long long>(duration));
-        }
-    }
-    state.baseline = true;
 }
 } // namespace BbAdpf
 #endif

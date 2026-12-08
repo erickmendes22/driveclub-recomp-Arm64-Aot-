@@ -246,6 +246,10 @@ Scheduler::QueueTimingStats Scheduler::ReadQueueTiming() {
     return queue_timing ? queue_timing->Read(work_semaphore) : QueueTimingStats{};
 }
 
+u64 Scheduler::TimelineWaitNanoseconds() const {
+    return queue_timing ? queue_timing->waiting_ns.load(std::memory_order_relaxed) : 0;
+}
+
 void Scheduler::ReportSampledRenderPasses(u32 frames) {
     if (queue_timing) {
         queue_timing->ReportPasses(frames);

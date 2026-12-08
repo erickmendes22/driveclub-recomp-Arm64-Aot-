@@ -86,7 +86,9 @@ final class PerformanceSettingsDialog {
         CheckBox adpf = checkbox(form, "ADPF · dicas de desempenho ao Android", render.adpf);
         adpf.setEnabled(android.os.Build.VERSION.SDK_INT >= 31);
         CheckBox affinity = checkbox(form, "Afinidade dos gravadores (Adreno)", render.recordingAffinity);
-        label(form, "As opções de CPU valem na próxima abertura.", false);
+        adpf.setOnCheckedChangeListener((button, checked) -> affinity.setEnabled(!checked));
+        affinity.setEnabled(!adpf.isChecked());
+        label(form, "O ADPF assume o escalonamento dos gravadores quando o aparelho oferece suporte.", false);
         label(form, "Patches de desempenho", true);
         CheckBox blur = checkbox(form, "Desativar desfoque de movimento e de profundidade", current.disableMotionBlur);
         TextView blurNote = label(form, "Ao aplicar FSR 3.1, o patch de desfoque é desativado para preservar os dados temporais da cena.", false);
