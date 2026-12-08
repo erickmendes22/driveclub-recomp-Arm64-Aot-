@@ -3231,7 +3231,8 @@ void Rasterizer::ApplySceneVrs(const GraphicsPipeline& pipeline, const RenderSta
     }
 
     const auto& key = pipeline.GetGraphicsKey();
-    const auto& depth = Regs().depth_control;
+    const auto& regs = Regs();
+    const auto& depth = regs.depth_control;
     // Use coarse shading on opaque scene geometry. The HUD, postprocessing,
     // alpha-tested foliage, blended surfaces and shader side effects stay 1x1.
     const bool scaled_scene = GraphicsCompat::IsScaledVrsScene(
@@ -3243,8 +3244,20 @@ void Rasterizer::ApplySceneVrs(const GraphicsPipeline& pipeline, const RenderSta
     if (scaled_scene && opaque_gbuffer) {
         GraphicsForensics::Note(GraphicsForensics::Event::SceneVrsScaledCandidate);
     }
+    const auto& color_extent = CbExtent(0);
+    // The 768x512 reflection G-buffer is independent of the scaled main
+    // scene. Check the guest extent too: padded main targets may share its pitch.
+    const bool reflection = state.num_color_attachments == 3 &&
+        (key.mrt_mask & 0x7f) == 0b111 && color_extent.Valid() &&
+        GraphicsCompat::MirrorSceneExtent(color_extent.width, color_extent.height) &&
+        GraphicsCompat::MirrorSceneExtent(state.width, state.height) &&
+        regs.color_control.mode == AmdGpu::ColorControl::OperationMode::Normal &&
+        regs.num_indices > 6 &&
+        std::ranges::all_of(std::span{state.color_attachments}.first(3),
+                           [](const auto& color) { return bool(color.image_view); });
     const bool eligible = pipeline.AllowsCoarseShading() && !attachment_feedback_loop &&
-        opaque_gbuffer && (scaled_scene || (state.width >= 960 && state.height >= 540)) &&
+        opaque_gbuffer &&
+        (scaled_scene || reflection || (state.width >= 960 && state.height >= 540)) &&
         key.num_samples == 1 && key.depth_samples == 1 &&
         key.logic_op == AmdGpu::ColorControl::LogicOp::Copy &&
         std::ranges::none_of(std::span{key.blend_controls}.first(key.num_color_attachments),

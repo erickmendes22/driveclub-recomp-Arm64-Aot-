@@ -64,12 +64,24 @@ const FetchShaderData* ViewFetchShader(const Shader::Info& info) {
         FetchShaderData data;
     };
     thread_local std::unordered_map<const u32*, CachedParse> cache;
-    if (const auto it = cache.find(code); !BbToggle::Disabled(BbToggle::FetchShaderCache) &&
-                                          it != cache.end()) {
-        const auto bytes = it->second.code.size() * sizeof(u32);
-        Common::OrderedGuestReads::Before(code, bytes);
-        if (std::memcmp(code, it->second.code.data(), bytes) == 0) {
-            return &it->second.data;
+    thread_local const u32* last_address = nullptr;
+    thread_local const CachedParse* last_parse = nullptr;
+    if (!BbToggle::Disabled(BbToggle::FetchShaderCache)) {
+        const CachedParse* cached = code == last_address ? last_parse : nullptr;
+        if (!cached) {
+            const auto it = cache.find(code);
+            if (it != cache.end()) {
+                cached = &it->second;
+            }
+        }
+        if (cached) {
+            const auto bytes = cached->code.size() * sizeof(u32);
+            Common::OrderedGuestReads::Before(code, bytes);
+            if (std::memcmp(code, cached->code.data(), bytes) == 0) {
+                last_address = code;
+                last_parse = cached;
+                return &cached->data;
+            }
         }
     }
 
@@ -132,11 +144,15 @@ const FetchShaderData* ViewFetchShader(const Shader::Info& info) {
     }
 
     if (cache.size() >= 4096) {
+        last_address = nullptr;
+        last_parse = nullptr;
         cache.clear();
     }
     const auto it = cache.insert_or_assign(
         code, CachedParse{std::vector<u32>(code, code_slice.position()), std::move(data)});
-    return &it.first->second.data;
+    last_address = code;
+    last_parse = &it.first->second;
+    return &last_parse->data;
 }
 
 std::optional<FetchShaderData> ParseFetchShader(const Shader::Info& info) {

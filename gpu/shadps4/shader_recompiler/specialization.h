@@ -298,10 +298,12 @@ struct StageSpecializationKey {
         if (bytes.size() != size) {
             return false;
         }
-        thread_local boost::container::small_vector<u8, 1024> scratch;
-        scratch.resize(size, boost::container::default_init);
-        Encode(info, fetch, scratch.data());
-        return std::memcmp(bytes.data(), scratch.data(), size) == 0;
+        const u8* expected = bytes.data();
+        return Visit(info, fetch, [&](const auto& value) {
+            const bool same = std::memcmp(expected, &value, sizeof(value)) == 0;
+            expected += sizeof(value);
+            return same;
+        });
     }
 
     static bool Supported(const Info& info) {
@@ -313,7 +315,12 @@ struct StageSpecializationKey {
         start = start_;
         const auto* fetch = Gcn::ViewFetchShader(info);
         bytes.resize(Size(info, fetch), boost::container::default_init);
-        Encode(info, fetch, bytes.data());
+        u8* out = bytes.data();
+        Visit(info, fetch, [&](const auto& value) {
+            std::memcpy(out, &value, sizeof(value));
+            out += sizeof(value);
+            return true;
+        });
     }
 
 private:
@@ -332,50 +339,59 @@ private:
         return bytes;
     }
 
-    // Reserve once, then pack all descriptors contiguously for a bulk comparison.
-    static void Encode(const Info& info, const Gcn::FetchShaderData* fetch, u8* out) {
-        const auto put = [&](const auto& value) {
-            std::memcpy(out, &value, sizeof(value));
-            out += sizeof(value);
-        };
+    struct ResourceInputs {
+        std::span<const u32> flat;
+        VAddr pgm_base;
+
+        std::span<const u32> FlatUserData() const { return flat; }
+        VAddr ProgramBase() const { return pgm_base; }
+
+        template <typename T>
+        T ReadUdSharp(u32 index) const {
+            T value;
+            std::memcpy(&value, flat.data() + index, sizeof(T));
+            return value;
+        }
+    };
+
+    template <typename Field>
+    static bool Visit(const Info& info, const Gcn::FetchShaderData* fetch, Field&& field) {
         const auto buffer = [&](AmdGpu::Buffer sharp) {
             sharp.base_address = 0;
             sharp.num_records = sharp.num_records != 0; // operator bool
-            put(sharp);
+            return field(sharp);
         };
         const auto image = [&](AmdGpu::Image sharp) {
             const u8 valid = static_cast<bool>(sharp);
             sharp.base_address = 0;
-            put(sharp);
-            put(valid);
+            return field(sharp) && field(valid);
         };
-        put(u8(fetch != nullptr));
+        if (!field(u8(fetch != nullptr))) {
+            return false;
+        }
         if (fetch) {
-            put(fetch->size);
-            put(fetch->vertex_offset_sgpr);
-            put(fetch->instance_offset_sgpr);
-            put(u32(fetch->attributes.size()));
-            for (const auto& attrib : fetch->attributes) {
-                put(attrib);
+            if (!field(fetch->size) || !field(fetch->vertex_offset_sgpr) ||
+                !field(fetch->instance_offset_sgpr) || !field(u32(fetch->attributes.size())) ||
+                !std::ranges::all_of(fetch->attributes, field)) {
+                return false;
             }
-            if (info.sw_stage == SwStage::Vertex) {
-                for (const auto& attrib : fetch->attributes) {
-                    buffer(attrib.GetSharp(info));
-                }
+            if (info.sw_stage == SwStage::Vertex &&
+                !std::ranges::all_of(fetch->attributes, [&](const auto& attrib) {
+                    return buffer(attrib.GetSharp(info));
+                })) {
+                return false;
             }
         }
-        for (const auto& desc : info.buffers) {
-            buffer(desc.GetSharp(info));
-        }
-        for (const auto& desc : info.images) {
-            image(desc.GetSharp(info));
-        }
-        for (const auto& desc : info.fmasks) {
-            image(desc.GetSharp(info));
-        }
-        for (const auto& desc : info.samplers) {
-            put(desc.GetSharp(info));
-        }
+        // Resolve the current draw's flattened resource table once. Fetch-program
+        // vertex descriptors still use the ordered guest reads above.
+        const ResourceInputs inputs{info.FlatUserData(), info.ProgramBase()};
+        const auto matches = [&](const auto& resources, const auto& compare) {
+            return std::ranges::all_of(resources, [&](const auto& desc) {
+                return compare(desc.GetSharp(inputs));
+            });
+        };
+        return matches(info.buffers, buffer) && matches(info.images, image) &&
+               matches(info.fmasks, image) && matches(info.samplers, field);
     }
 };
 

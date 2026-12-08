@@ -37,6 +37,20 @@ struct SharpFetch {
         requires(num_dwords <= N)
     constexpr bool Fetch(const u32* flatbuf, T* out) const {
         u8 mask = load_mask;
+        constexpr u32 full_mask = (1u << num_dwords) - 1;
+        const u32 first = offsets[0];
+        if ((mask & full_mask) == full_mask && first + num_dwords <= UNKNOWN_LOCATION) {
+            // Ordinary V#, S# and T# loads occupy one contiguous run in the
+            // flattened table. Copy that run directly when every word agrees.
+            bool contiguous = true;
+            for (u32 i = 1; i < num_dwords; ++i) {
+                contiguous &= offsets[i] == first + i;
+            }
+            if (contiguous) {
+                std::memcpy(out, flatbuf + first, num_dwords * sizeof(u32));
+                return true;
+            }
+        }
         for (u32 i = 0; i < num_dwords; i++) {
             if (offsets[i] == UNKNOWN_LOCATION) {
                 return false;

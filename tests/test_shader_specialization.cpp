@@ -107,6 +107,31 @@ int main() {
     extra_buffer.buffers.push_back(ordinary.buffers.front());
     Check(!saved.Matches(extra_buffer, runtime, {}) && !saved.Matches({}, runtime, {}),
           "streamed memo rejects longer and shorter descriptor layouts");
+    auto from_table = ordinary;
+    auto& table_sharp = from_table.buffers.front().sharp_fetch;
+    table_sharp.offsets = {0, 1, 2, 3};
+    table_sharp.load_mask = 0xf;
+    from_table.flattened_ud_buf.resize(4);
+    const auto base_sharp = ordinary.buffers[0].GetSharp(ordinary);
+    std::memcpy(from_table.flattened_ud_buf.data(), &base_sharp, sizeof(base_sharp));
+    saved.Build(from_table, runtime, {});
+    std::array<u32, 4> recorded{};
+    const auto lane_sharp = lane.buffers[0].GetSharp(lane);
+    std::memcpy(recorded.data(), &lane_sharp, sizeof(lane_sharp));
+    Shader::Info::UdSnapshots()[0] = {
+        .info = &from_table, .flat = recorded.data(), .flat_size = u32(recorded.size()),
+    };
+    Shader::Info::NumUdSnapshots() = 1;
+    Check(!saved.Matches(from_table, runtime, {}),
+          "shader key resolves descriptors from the recorded draw's resource table");
+    Shader::Info::NumUdSnapshots() = 0;
+    Check(saved.Matches(from_table, runtime, {}),
+          "shader key uses the current table again after the draw snapshot");
+    table_sharp.offsets = {3, 2, 1, 0};
+    std::reverse(from_table.flattened_ud_buf.begin(), from_table.flattened_ud_buf.end());
+    Check(saved.Matches(from_table, runtime, {}), "noncontiguous descriptor fetch preserves word order");
+    table_sharp.offsets[2] = Shader::UNKNOWN_LOCATION;
+    Check(!saved.Matches(from_table, runtime, {}), "unknown descriptor word invalidates memo hit");
     sharp.mtype = 2;
     rebound.buffers[0] = Resource(sharp);
     Check(base == Spec(rebound), "noncoherent memory classes remain equivalent");

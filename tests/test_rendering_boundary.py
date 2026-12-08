@@ -314,6 +314,16 @@ void GbufferCases() {
     state.color_attachments[0].is_clear = 1;
     scheduler.BeginRendering(state, 0, &clipped);
     Check(scheduler.events.back().area == full, "color clear covers the entire G-buffer");
+    scheduler.EndRendering();
+    state.color_attachments[0].is_clear = 0;
+    state.depth_stencil_attachment = {};
+    scheduler.BeginRendering(state, 0, &clipped);
+    Check(scheduler.events.back().area == clipped, "color-only MRT loads and stores the scissor region");
+    Check(scheduler.events.back().colors.size() == 3, "color-only MRT retains all three attachments");
+    scheduler.EndRendering();
+    state.color_attachments[2] = {};
+    scheduler.BeginRendering(state, 0, &clipped);
+    Check(scheduler.events.back().area == full, "an inactive MRT slot keeps the full render area");
 }
 void DepthAtlasCases() {
     Scheduler scheduler;

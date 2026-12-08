@@ -82,7 +82,7 @@ final class PerformanceSettingsDialog {
 
         CheckBox vrs = checkbox(form, "VRS 2×2 na geometria da cena (Adreno)",
                 render.sceneVrs);
-        label(form, "Reduz as amostras de sombreamento em superfícies opacas. Requer suporte do driver e vale na próxima abertura.", false);
+        label(form, "Reduz o sombreamento em superfícies opacas da pista e dos reflexos. Requer suporte do driver.", false);
         CheckBox adpf = checkbox(form, "ADPF · dicas de desempenho ao Android", render.adpf);
         adpf.setEnabled(android.os.Build.VERSION.SDK_INT >= 31);
         CheckBox affinity = checkbox(form, "Afinidade dos gravadores (Adreno)", render.recordingAffinity);
