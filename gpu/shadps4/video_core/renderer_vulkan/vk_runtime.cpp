@@ -15,6 +15,7 @@
 #include <span>
 #include <ctime>
 #include <boost/container/small_vector.hpp>
+#include "bbport_android_perf.h"
 #include "bbport_toggles.h"
 #include "common/scope_exit.h"
 #include "video_core/buffer_cache/buffer.h"
@@ -246,6 +247,29 @@ void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* 
     }
     const auto hazards = CheckBufferCopyHazards(src, dst, copies);
     if (hazards.source_destination) {
+        if (copies.size() == 1) {
+            // A contiguous move with a small overlap can use two ordered
+            // disjoint copies. The normal range tracker orders the second
+            // write after the first read of the shared bytes.
+            const auto& copy = copies.front();
+            const u64 src_start = BufferAccessRange(src, copy.srcOffset, copy.size).range_start;
+            const u64 dst_start = BufferAccessRange(dst, copy.dstOffset, copy.size).range_start;
+            const bool backwards = dst_start > src_start;
+            const u64 distance = backwards ? dst_start - src_start : src_start - dst_start;
+            if (distance && distance < copy.size && distance >= copy.size - distance &&
+                ((copy.srcOffset | copy.dstOffset | copy.size | distance) & 3) == 0) {
+                const vk::BufferCopy low{copy.srcOffset, copy.dstOffset, distance};
+                const vk::BufferCopy high{copy.srcOffset + distance, copy.dstOffset + distance,
+                                          copy.size - distance};
+                CopyBuffer(src, dst, std::span{backwards ? &high : &low, 1});
+                CopyBuffer(src, dst, std::span{backwards ? &low : &high, 1});
+#ifdef __ANDROID__
+                BbAndroidPerf::ordered_alias_copies.fetch_add(1, std::memory_order_relaxed);
+                BbAndroidPerf::alias_scratch_bytes_avoided.fetch_add(copy.size, std::memory_order_relaxed);
+#endif
+                return;
+            }
+        }
         // vkCmdCopyBuffer forbids ANY source/destination memory overlap, even
         // across different sparse handles or different entries of pRegions.
         // Snapshot every source before the first destination write. Pack only

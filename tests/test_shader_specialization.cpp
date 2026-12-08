@@ -89,6 +89,24 @@ int main() {
     sharp.num_records = 1024;
     rebound.buffers[0] = Resource(sharp);
     Check(base == Spec(rebound), "runtime address/size changes retain compatible shader");
+    Shader::RuntimeInfo runtime{};
+    runtime.Initialize(ordinary.hw_stage, ordinary.sw_stage);
+    Shader::StageSpecializationKey saved;
+    saved.Build(ordinary, runtime, {});
+    Check(saved.Matches(ordinary, runtime, {}), "streamed memo matches the saved descriptor key");
+    Check(saved.Matches(rebound, runtime, {}), "streamed memo ignores rebinding address and nonzero count");
+    Check(!saved.Matches(lane, runtime, {}) && !saved.Matches(coherent, runtime, {}),
+          "streamed memo rejects descriptor differences required by shader code");
+    Check(!saved.Matches(ordinary, runtime, {.unified = 1}),
+          "streamed memo rejects different input binding offsets");
+    auto changed_runtime = runtime;
+    changed_runtime.hw.cs.workgroup_size[0] = 16;
+    Check(!saved.Matches(ordinary, changed_runtime, {}),
+          "streamed memo rejects different shader runtime state");
+    auto extra_buffer = ordinary;
+    extra_buffer.buffers.push_back(ordinary.buffers.front());
+    Check(!saved.Matches(extra_buffer, runtime, {}) && !saved.Matches({}, runtime, {}),
+          "streamed memo rejects longer and shorter descriptor layouts");
     sharp.mtype = 2;
     rebound.buffers[0] = Resource(sharp);
     Check(base == Spec(rebound), "noncoherent memory classes remain equivalent");

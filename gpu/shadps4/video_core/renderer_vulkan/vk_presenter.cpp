@@ -219,7 +219,7 @@ public:
         constexpr std::array phase_labels{
             "graphics_lookup", "compute_lookup", "draw_packet", "targets", "resources",
             "rendering", "draw_pipe_drain", "draw_pipe_park", "recorder_join", "guest_upload_wait",
-            "stencil_transfer_cpu", "depth_transfer_cpu", "shader_metadata",
+            "stencil_transfer_cpu", "depth_transfer_cpu", "shader_metadata", "shader_specialization",
         };
         constexpr std::array wait_labels{
             "other", "guest_buffer_read", "guest_fault_read", "ahead", "finish",
@@ -430,9 +430,13 @@ void ReportDrawBudget(Scheduler& scheduler, u32 batch_limit,
     const u64 depth_copies = GraphicsForensics::Read(Event::Depth32Copy);
     const u64 depth_reuses = GraphicsForensics::Read(Event::Depth32LinearReuse);
     const u64 depth_visible = GraphicsForensics::Read(Event::Depth32VisibleTiling);
+    const u64 alias_copies = BbAndroidPerf::ordered_alias_copies.load(std::memory_order_relaxed);
+    const u64 alias_bytes = BbAndroidPerf::alias_scratch_bytes_avoided.load(std::memory_order_relaxed);
     static auto previous_depth_copies = depth_copies;
     static auto previous_depth_reuses = depth_reuses;
     static auto previous_depth_visible = depth_visible;
+    static auto previous_alias_copies = alias_copies;
+    static auto previous_alias_bytes = alias_bytes;
     const u64 disjoint_boundaries =
         BbAndroidPerf::disjoint_render_boundaries.load(std::memory_order_relaxed);
     const u64 continued_clears = BbAndroidPerf::contiguous_clear_passes.load(std::memory_order_relaxed);
@@ -456,6 +460,8 @@ void ReportDrawBudget(Scheduler& scheduler, u32 batch_limit,
         previous_forced_flushes = forced_flushes;
         previous_pass_splits = pass_splits;
         previous_boundary_flushes = boundary_flushes;
+        previous_alias_copies = alias_copies;
+        previous_alias_bytes = alias_bytes;
         previous_depth_copies = depth_copies;
         previous_depth_reuses = depth_reuses;
         previous_depth_visible = depth_visible;
@@ -535,6 +541,9 @@ void ReportDrawBudget(Scheduler& scheduler, u32 batch_limit,
                 static_cast<unsigned long long>(samples(Work::ReusedDepthCopy)),
                 sample_ms(Work::VisibleDepthCopy),
                 static_cast<unsigned long long>(samples(Work::VisibleDepthCopy)));
+    std::printf("PERF_GPU_COPY frames=%u ordered_alias_copies=%llu scratch_bytes_avoided=%llu\n",
+                frames, static_cast<unsigned long long>(alias_copies - previous_alias_copies),
+                static_cast<unsigned long long>(alias_bytes - previous_alias_bytes));
     std::printf("PERF_GPU_PASS frames=%u sampling=1/97 gpu_ms_per_sample "
                 "no_color=%.3f/%llu color=%.3f/%llu multi_color=%.3f/%llu\n", frames,
                 sample_ms(Work::NoColorPass),

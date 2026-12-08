@@ -27,6 +27,7 @@ enum Phase {
     StencilTransfer,
     DepthTransfer,
     ShaderMetadata,
+    ShaderSpecialization,
     PhaseCount,
 };
 
@@ -44,6 +45,7 @@ inline std::array<Counter, PipeReasonCount> pipe_waits;
 inline std::array<Counter, 256> pm4_drains;
 inline Counter pm4_label_producer_waits;
 inline std::atomic<std::uint64_t> label_producer_yields{};
+inline std::atomic<std::uint64_t> ordered_alias_copies{}, alias_scratch_bytes_avoided{};
 inline std::atomic<std::uint64_t> disjoint_render_boundaries{}, contiguous_clear_passes{};
 inline std::array<Counter, static_cast<unsigned>(MemoryWait::Count)> memory_waits;
 struct ReadbackVolume {

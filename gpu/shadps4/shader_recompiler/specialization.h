@@ -289,9 +289,20 @@ struct StageSpecializationKey {
     RuntimeInfo runtime_info{};
     Backend::Bindings start{};
 
-    bool operator==(const StageSpecializationKey& other) const {
-        return start == other.start && runtime_info == other.runtime_info && bytes.size() == other.bytes.size() &&
-               std::memcmp(bytes.data(), other.bytes.data(), bytes.size()) == 0;
+    bool Matches(const Info& info, const RuntimeInfo& current, Backend::Bindings bindings) const {
+        if (start != bindings || runtime_info != current) {
+            return false;
+        }
+        size_t offset = 0;
+        const bool equal = Visit(info, [&](const auto& value) {
+            if (sizeof(value) > bytes.size() - offset ||
+                std::memcmp(bytes.data() + offset, &value, sizeof(value)) != 0) {
+                return false;
+            }
+            offset += sizeof(value);
+            return true;
+        });
+        return equal && offset == bytes.size();
     }
 
     static bool Supported(const Info& info) {
@@ -302,49 +313,57 @@ struct StageSpecializationKey {
         bytes.clear();
         runtime_info = runtime_info_;
         start = start_;
-        const auto put = [this](const auto& value) {
+        Visit(info, [this](const auto& value) {
             const auto* raw = reinterpret_cast<const u8*>(&value);
             bytes.insert(bytes.end(), raw, raw + sizeof(value));
-        };
+            return true;
+        });
+    }
+
+private:
+    // Compare directly with the saved key on a hit. Only a miss builds a new
+    // byte sequence. Keep the descriptor normalization shared by both paths.
+    template <typename Put>
+    static bool Visit(const Info& info, Put&& put) {
         const auto buffer = [&](AmdGpu::Buffer sharp) {
             sharp.base_address = 0;
             sharp.num_records = sharp.num_records != 0; // operator bool
-            put(sharp);
+            return put(sharp);
         };
         const auto image = [&](AmdGpu::Image sharp) {
             const u8 valid = static_cast<bool>(sharp);
             sharp.base_address = 0;
-            put(sharp);
-            put(valid);
+            return put(sharp) && put(valid);
         };
         const auto* fetch = Gcn::ViewFetchShader(info);
-        put(u8(fetch != nullptr));
+        if (!put(u8(fetch != nullptr))) return false;
         if (fetch) {
-            put(fetch->size);
-            put(fetch->vertex_offset_sgpr);
-            put(fetch->instance_offset_sgpr);
-            put(u32(fetch->attributes.size()));
+            if (!put(fetch->size) || !put(fetch->vertex_offset_sgpr) ||
+                !put(fetch->instance_offset_sgpr) || !put(u32(fetch->attributes.size()))) {
+                return false;
+            }
             for (const auto& attrib : fetch->attributes) {
-                put(attrib);
+                if (!put(attrib)) return false;
             }
             if (info.sw_stage == SwStage::Vertex) {
                 for (const auto& attrib : fetch->attributes) {
-                    buffer(attrib.GetSharp(info));
+                    if (!buffer(attrib.GetSharp(info))) return false;
                 }
             }
         }
         for (const auto& desc : info.buffers) {
-            buffer(desc.GetSharp(info));
+            if (!buffer(desc.GetSharp(info))) return false;
         }
         for (const auto& desc : info.images) {
-            image(desc.GetSharp(info));
+            if (!image(desc.GetSharp(info))) return false;
         }
         for (const auto& desc : info.fmasks) {
-            image(desc.GetSharp(info));
+            if (!image(desc.GetSharp(info))) return false;
         }
         for (const auto& desc : info.samplers) {
-            put(desc.GetSharp(info));
+            if (!put(desc.GetSharp(info))) return false;
         }
+        return true;
     }
 };
 

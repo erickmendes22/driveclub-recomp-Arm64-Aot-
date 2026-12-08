@@ -51,6 +51,7 @@ struct StageSpecializationKey {
     unsigned value{};
     static bool Supported(const Info&) { return true; }
     void Build(const Info&, int, unsigned) { value = 55; }
+    bool Matches(const Info&, int, unsigned) const { return value == 55; }
     bool operator==(const StageSpecializationKey&) const = default;
 };
 }

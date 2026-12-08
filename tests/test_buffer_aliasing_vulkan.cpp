@@ -307,7 +307,8 @@ void HostReadBarrier(Context& context) {
     vkCmdPipelineBarrier2(context.command, &info);
 }
 void CopyCase(Context& context, const char* name, bool alias, u64 alias_offset,
-              std::vector<vk::BufferCopy> regions, bool snapshot, u64 allocation_size = Bytes) {
+              std::vector<vk::BufferCopy> regions, bool snapshot, u64 allocation_size = Bytes,
+              bool ordered_overlap = false) {
     using VideoCore::MemoryType;
     VideoCore::Buffer allocation(context, allocation_size, MemoryType::Sparse, Guest);
     std::unique_ptr<VideoCore::Buffer> second;
@@ -329,6 +330,9 @@ void CopyCase(Context& context, const char* name, bool alias, u64 alias_offset,
         for (const auto& region : regions) packed += (region.size + 3) & ~u64{3};
         Require(runtime.staging_pool.bytes == packed, "scratch must be bounded by packed bytes");
         Require(runtime.FlushCount() >= 1, "snapshot read/write dependency missing");
+    }
+    if (ordered_overlap) {
+        Require(runtime.FlushCount() >= 1, "overlap read/write dependency missing");
     }
     HostReadBarrier(context);
     context.Submit();
@@ -391,6 +395,10 @@ int main() {
         CopyCase(context, "sparse aliases with rebased offsets", true, 4096, {{4096, 16, 4096}}, true);
         CopyCase(context, "Driveclub 768x512 depth alias from the FSR race", true, 0x80000,
                  {{0, 0, 0x180000}}, true, 0x210000);
+        CopyCase(context, "Driveclub FSR depth alias with a 0x120000 shift", true, 0x120000,
+                 {{0, 0, 0x180000}}, false, 0x2a0000, true);
+        CopyCase(context, "backward destination depth alias", false, 0,
+                 {{0x120000, 0, 0x180000}}, false, 0x2a0000, true);
         CopyCase(context, "overlapping destinations retain region order", false, 0,
                  {{0, 32768, 512}, {8192, 33024, 512}}, false);
         CopyCase(context, "cross-region snapshot and destination ordering", true, 0,
@@ -404,7 +412,7 @@ int main() {
                   {32768, 32896, 32}, {65536, 65664, 0}}, false);
         DependencyCase(context);
         context.validation.Clean();
-        std::puts("PASS buffer aliases: 2 invalid controls rejected, 11 production GPU cases passed");
+        std::puts("PASS buffer aliases: 2 invalid controls rejected, 13 production GPU cases passed");
         std::puts("Coverage: real VkDeviceMemory aliases; sparse arena metadata modeled; no vkQueueBindSparse claim.");
         return 0;
     } catch (const std::exception& error) {

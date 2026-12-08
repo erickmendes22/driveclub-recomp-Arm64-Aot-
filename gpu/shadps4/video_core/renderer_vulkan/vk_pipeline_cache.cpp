@@ -914,6 +914,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
                                                 SwStage sw_stage,
                                                 const Shader::ShaderParams& params,
                                                 Shader::Backend::Bindings& binding) {
+    [[maybe_unused]] BbAndroidPerf::Scope<BbAndroidPerf::ShaderSpecialization> timing;
     const auto& runtime_info = BuildRuntimeInfo(sel, hw_stage, sw_stage);
     const auto select = [&](const Program& program, size_t permutation,
                             const Shader::Info& info) -> Result {
@@ -1016,12 +1017,11 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         return mode;
     }();
     static u64 memo_lookups = 0, memo_hits = 0, memo_checked = 0, memo_mismatches = 0;
-    thread_local Shader::StageSpecializationKey key;
     std::optional<Shader::StageSpecialization> checked_spec;
+    const auto memo_start = binding;
     const bool keyed = spec_memo != 0 && !program->memo_validation.disabled &&
                        Shader::StageSpecializationKey::Supported(info);
     if (keyed) {
-        key.Build(info, runtime_info, binding);
         if ((++memo_lookups & ((1u << 20) - 1)) == 0) {
             std::printf("Spec memo: mode=%d %.1f%% reused; checked=%llu mismatches=%llu "
                         "(mismatches use full lookup)\n", spec_memo,
@@ -1029,7 +1029,8 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
                         static_cast<unsigned long long>(memo_checked),
                         static_cast<unsigned long long>(memo_mismatches));
         }
-        if (program->memo_valid && program->last_used < program->modules.size() && program->memo_key == key) {
+        if (program->memo_valid && program->last_used < program->modules.size() &&
+            program->memo_key.Matches(info, runtime_info, memo_start)) {
             const size_t idx = program->last_used;
             const auto probe = program->memo_validation.Probe(spec_memo, [&] {
                 checked_spec.emplace(info, runtime_info, profile, binding);
@@ -1081,7 +1082,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         perm_idx = std::distance(program->modules.begin(), it);
     }
     if (keyed && !program->memo_validation.disabled) {
-        program->memo_key = key;
+        program->memo_key.Build(info, runtime_info, memo_start);
         program->memo_valid = true;
         program->last_used = perm_idx;
     }

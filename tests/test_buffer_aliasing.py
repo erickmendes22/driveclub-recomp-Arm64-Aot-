@@ -421,6 +421,17 @@ int main(int argc, char** argv) {
         const std::array<vk::BufferCopy, 2> regions{{{0, 4, 16}, {16, 8, 16}}};
         CheckCopies(runtime, buffer, buffer, regions);
     });
+    for (bool backwards : {false, true}) {
+        run(backwards ? "large shift towards higher offsets" : "large shift towards lower offsets", [backwards] {
+            Runtime runtime; Buffer buffer(64); Test::Initialize(buffer, 0, 64);
+            const std::array<vk::BufferCopy, 1> regions{{
+                {backwards ? 0u : 24u, backwards ? 24u : 0u, 32u},
+            }};
+            CheckCopies(runtime, buffer, buffer, regions);
+            Require(Test::copies == 2 && Test::barriers == 1, "overlap did not use two ordered commands");
+            Require(runtime.staging_pool.requests.empty(), "ordered copy allocated scratch");
+        });
+    }
     run("invalid range rejected before recording", [] {
         Runtime runtime; Buffer buffer(64);
         const std::array<vk::BufferCopy, 1> regions{{{63, 0, 4}}};
