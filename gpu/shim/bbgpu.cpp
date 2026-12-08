@@ -264,6 +264,9 @@ extern "C" void runtime_ffb_release(const char* why); // src/runtime_logiwheel.i
 #ifdef BB_PGO_GENERATE
 #ifdef __clang__
 extern "C" int __llvm_profile_write_file(void);
+#ifdef __ANDROID__
+extern "C" void __llvm_profile_set_filename(const char*);
+#endif
 extern "C" void __llvm_profile_reset_counters(void);
 #else // GCC (the Linux build's BB_CC=gcc)
 extern "C" void __gcov_dump(void);
@@ -274,16 +277,39 @@ static void __llvm_profile_reset_counters(void) { __gcov_reset(); }
 // Instrumented build (BB_PGO=generate): the game often ends through _exit (watchdog, guest
 // exit), which skips the profile write at exit. Write every 30 s and reset: the files sum the
 // intervals.
+#ifdef __ANDROID__
+static std::atomic<bool> pgo_path_ready;
+static std::mutex pgo_writer_mutex;
+
+extern "C" void bbgpu_write_pgo() {
+    if (!pgo_path_ready.load(std::memory_order_acquire)) return;
+    const std::scoped_lock lock(pgo_writer_mutex);
+    const int status = __llvm_profile_write_file();
+    if (status == 0) __llvm_profile_reset_counters();
+    std::printf("PGO: profile %s\n", status == 0 ? "written" : "write failed");
+}
+#endif
+
 static void StartProfileWriter() {
+#ifdef __ANDROID__
+    const char* path = std::getenv("BB_ANDROID_PGO_FILE");
+    if (!path || !path[0]) return;
+    __llvm_profile_set_filename(path);
+    pgo_path_ready.store(true, std::memory_order_release);
+#endif
     std::thread([] {
         Common::SetCurrentThreadName("bb:pgo");
         for (;;) {
             std::this_thread::sleep_for(std::chrono::seconds(30));
+#ifdef __ANDROID__
+            bbgpu_write_pgo();
+#else
             // Clang's profile runtime merges each write into the same file (%m), so the counters restart at zero.
             const int status = __llvm_profile_write_file();
             __llvm_profile_reset_counters();
             std::printf("PGO: profile %s\n", status == 0 ? "written" : "write failed");
             std::fflush(stdout);
+#endif
         }
     }).detach();
 }

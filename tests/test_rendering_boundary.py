@@ -64,6 +64,7 @@ namespace BbAndroidPerf {
 std::atomic<u64> contiguous_clear_passes, disjoint_render_boundaries;
 std::atomic<u64> depth_atlas_area_candidates, depth_atlas_area_passes, depth_atlas_area_reopens;
 std::atomic<u64> depth_atlas_pixels_excluded;
+std::atomic<u64> color_area_candidates, color_area_passes, color_area_reopens, color_area_pixels_excluded;
 }
 #define BB_PIPE_CHECK_OBJ(...) ((void)0)
 namespace Vulkan {
@@ -284,6 +285,36 @@ void AttachmentSlotCases() {
     Check(!state.MatchesAttachmentSlots(3, 0b101, false), "detaching depth/stencil changes the pass");
     Check(RenderState{}.MatchesAttachmentSlots(0, 0, false), "attachmentless draws can continue");
 }
+void GbufferCases() {
+    Scheduler scheduler;
+    RenderState state{};
+    state.width = 768;
+    state.height = 512;
+    state.num_layers = 1;
+    state.num_color_attachments = 3;
+    state.depth_stencil_attachment.has_depth = true;
+    state.depth_stencil_attachment.image_view = View(8);
+    state.depth_stencil_attachment.image_layout = vk::ImageLayout::eDepthAttachmentOptimal;
+    for (u32 i = 0; i < 3; ++i) {
+        state.color_attachments[i].image_view = View(1+i);
+        state.color_attachments[i].image_layout = vk::ImageLayout::eColorAttachmentOptimal;
+    }
+    const vk::Rect2D clipped{{0, 0}, {768, 448}};
+    const vk::Rect2D full{{0, 0}, {768, 512}};
+    scheduler.BeginRendering(state, 0, &clipped);
+    Check(scheduler.events.back().area == clipped, "G-buffer only loads and stores the scissor region");
+    Check(scheduler.events.back().colors.size() == 3, "all three original attachments stay bound");
+    scheduler.BeginRendering(state, 0, &full);
+    Check(scheduler.events.back().area == full, "larger G-buffer scissor falls back");
+    scheduler.EndRendering();
+    scheduler.BeginRendering(state, 0, &clipped);
+    Check(scheduler.events.back().area == full, "known crossing is suppressed on a later pass");
+    scheduler.EndRendering();
+    state.color_attachments[0].image_view = View(19);
+    state.color_attachments[0].is_clear = 1;
+    scheduler.BeginRendering(state, 0, &clipped);
+    Check(scheduler.events.back().area == full, "color clear covers the entire G-buffer");
+}
 void DepthAtlasCases() {
     Scheduler scheduler;
     RenderState state{};
@@ -358,6 +389,7 @@ int main(){
     ClearContinuationCases();
     AttachmentSlotCases();
     DepthAtlasCases();
+    GbufferCases();
     std::printf("Rendering boundaries: %u scheduler scenarios, %u helper cases, %u/%u checks passed\n",
                 scenarios,helper_cases,checks-failures,checks);
     return failures?1:0;

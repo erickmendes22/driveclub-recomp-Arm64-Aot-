@@ -1,3 +1,4 @@
+#include "bbport_android_adpf.h"
 #include "../../../shim/bbport_diagnostics.h"
 // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
@@ -325,8 +326,11 @@ void Scheduler::BeginRendering(const RenderState& new_state, [[maybe_unused]] u6
         // This scissor sequence needs the full attachment. Remember the failed
         // area so it doesn't repeatedly open an extra STORE/LOAD boundary.
         depth_area_reopens[depth_area_reopen_cursor++ % depth_area_reopens.size()] =
-            {new_state.depth_stencil_attachment.image_view, open_depth_area};
-        BbAndroidPerf::depth_atlas_area_reopens.fetch_add(1, std::memory_order_relaxed);
+            {new_state.num_color_attachments ? new_state.color_attachments[0].image_view :
+                                                new_state.depth_stencil_attachment.image_view,
+             open_depth_area};
+        (new_state.num_color_attachments ? BbAndroidPerf::color_area_reopens :
+             BbAndroidPerf::depth_atlas_area_reopens).fetch_add(1, std::memory_order_relaxed);
     }
     if (same_state && area_compatible) {
         return;
@@ -341,29 +345,48 @@ void Scheduler::BeginRendering(const RenderState& new_state, [[maybe_unused]] u6
         BbAndroidPerf::contiguous_clear_passes.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    const auto& target = new_state.depth_stencil_attachment;
-    if (draw_scissor && new_state.num_color_attachments == 0 && new_state.num_layers == 1 &&
-        target.image && target.image_view && target.has_depth && !target.depth_clear &&
-        !target.stencil_clear && new_state.width == 2048 && new_state.height == 4096) {
-        BbAndroidPerf::depth_atlas_area_candidates.fetch_add(1, std::memory_order_relaxed);
-        static const bool restrict_atlas = [] {
-            const char* value = std::getenv("BB_ANDROID_DEPTH_ATLAS_AREA");
-            return !value || value[0] != '0';
-        }();
-        if (!same_state && restrict_atlas && !is_out_of_band &&
-            (instance.GetDriverID() == vk::DriverId::eMesaTurnip ||
-             instance.GetDriverID() == vk::DriverId::eQualcommProprietary)) {
-            const auto tile_area = DepthAtlasRenderArea(full_area.extent, *draw_scissor);
-            const auto reopened = [&](const DepthAreaReopen& entry) {
-                return entry.view == target.image_view && entry.area == tile_area;
-            };
-            if (tile_area != full_area && std::ranges::none_of(depth_area_reopens, reopened)) {
-                area = tile_area;
-                BbAndroidPerf::depth_atlas_area_passes.fetch_add(1, std::memory_order_relaxed);
-                BbAndroidPerf::depth_atlas_pixels_excluded.fetch_add(
-                    u64(full_area.extent.width) * full_area.extent.height -
-                        u64(area.extent.width) * area.extent.height,
-                    std::memory_order_relaxed);
+    if (draw_scissor && !same_state && !is_out_of_band && new_state.num_layers == 1) {
+        const auto& target = new_state.depth_stencil_attachment;
+        const auto colors = std::span{new_state.color_attachments}.first(new_state.num_color_attachments);
+        const bool depth_atlas = colors.empty() && target.image && target.image_view &&
+            target.has_depth && new_state.width == 2048 && new_state.height == 4096;
+        const bool gbuffer = colors.size() == 3 && target.has_depth &&
+            ((new_state.width == 768 && new_state.height == 512) ||
+             (new_state.width == 640 && new_state.height == 360)) &&
+            std::ranges::all_of(colors, [](const RenderAttachment& color) {
+                return color.image_view && !color.is_clear;
+            });
+        if ((depth_atlas || gbuffer) && !target.depth_clear && !target.stencil_clear) {
+            auto& candidates = depth_atlas ? BbAndroidPerf::depth_atlas_area_candidates :
+                                             BbAndroidPerf::color_area_candidates;
+            candidates.fetch_add(1, std::memory_order_relaxed);
+            static const bool restrict_atlas = [] {
+                const char* value = std::getenv("BB_ANDROID_DEPTH_ATLAS_AREA");
+                return !value || value[0] != '0';
+            }();
+            static const bool restrict_gbuffer = [] {
+                const char* value = std::getenv("BB_ANDROID_GBUFFER_AREA");
+                return !value || value[0] != '0';
+            }();
+            const auto driver = instance.GetDriverID();
+            if ((depth_atlas ? restrict_atlas : restrict_gbuffer) &&
+                (driver == vk::DriverId::eMesaTurnip || driver == vk::DriverId::eQualcommProprietary)) {
+                const auto region = RestrictedRenderArea(full_area.extent, *draw_scissor, depth_atlas);
+                const auto view = depth_atlas ? target.image_view : colors[0].image_view;
+                const auto reopened = [&](const DepthAreaReopen& entry) {
+                    return entry.view == view && entry.area == region;
+                };
+                if (region != full_area && std::ranges::none_of(depth_area_reopens, reopened)) {
+                    area = region;
+                    auto& count = depth_atlas ? BbAndroidPerf::depth_atlas_area_passes :
+                                                BbAndroidPerf::color_area_passes;
+                    auto& pixels = depth_atlas ? BbAndroidPerf::depth_atlas_pixels_excluded :
+                                                 BbAndroidPerf::color_area_pixels_excluded;
+                    count.fetch_add(1, std::memory_order_relaxed);
+                    pixels.fetch_add(u64(full_area.extent.width) * full_area.extent.height -
+                                     u64(area.extent.width) * area.extent.height,
+                                     std::memory_order_relaxed);
+                }
             }
         }
     }
@@ -709,6 +732,9 @@ void Scheduler::SyncRecording() {
 
 void Scheduler::RecorderThread(std::stop_token stoken) {
     Common::SetCurrentThreadName("bb:VkRecorder");
+#ifdef __ANDROID__
+    BbAdpf::RegisterWorker(BbAdpf::VulkanRecorder);
+#endif
 #ifdef __ANDROID__
     if (instance.PreferFastRecordingCores()) {
         BbThreads::ApplyAndroidRecordingAffinity("VkRecorder");

@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include "bbport_android_adpf.h"
 #include <cstdlib>
 #include "bbport_android_perf.h"
 #include "bbport_threads.h"
@@ -304,6 +305,9 @@ private:
 
     void Run(std::stop_token stop, [[maybe_unused]] bool prefer_fast_cores) {
         Common::SetCurrentThreadName("bb:DrawRec");
+#ifdef __ANDROID__
+        BbAdpf::RegisterWorker(BbAdpf::DrawRecorder);
+#endif
 #ifdef __ANDROID__
         if (prefer_fast_cores) {
             BbThreads::ApplyAndroidRecordingAffinity("DrawRec");

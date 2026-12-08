@@ -28,7 +28,10 @@ import java.nio.file.StandardCopyOption;
 public final class GameActivity extends Activity implements SurfaceHolder.Callback {
     private native int runNative(String preparedDir, String userDir, String logPath, String aotPath,
                                  RuntimeFiles files, Surface surface, boolean sceneVrs, int fsrMode,
-                                 boolean alternateMirrorDraws, boolean originalShadowCulling);
+                                 boolean alternateMirrorDraws, boolean originalShadowCulling,
+                                 boolean adpf, boolean recordingAffinity, int hintFps, String profilePath);
+    private static native void adpfForegroundNative(boolean active);
+    private static native void savePgoNative();
     private static native void inputNative(int buttons, float lx, float ly, float rx, float ry, float l2, float r2);
     private static native double[] performanceNative();
     private static native int graphicsCaptureNative(String archive);
@@ -218,9 +221,15 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                 log.write("Runtime", BuildConfig.CPU_AOT ? "Bionic + ARM64 AOT local, TSO desativado"
                         : "Bionic + FEX; conteúdo aberto diretamente das pastas escolhidas");
                 PerformanceSettings.RenderOptions render = PerformanceSettings.readRenderOptions(this);
+                String profilePath = "";
+                if (BuildConfig.PGO_CAPTURE) {
+                    Path directory = Files.createDirectories(getFilesDir().toPath().resolve("pgo"));
+                    profilePath = directory.resolve("driveclub-" + System.currentTimeMillis() + "-%m.profraw").toString();
+                }
                 int result = runNative(prepared.toString(), user.toString(), current.toString(), aot,
                         files, holder.getSurface(), render.sceneVrs, render.fsrMode,
-                        render.alternateMirrorDraws, render.originalShadowCulling);
+                        render.alternateMirrorDraws, render.originalShadowCulling,
+                        render.adpf, render.recordingAffinity, applied.fpsLimit(), profilePath);
                 runOnUiThread(() -> {
                     Toast.makeText(this, "O jogo encerrou (" + result + "). Consulte os logs.", Toast.LENGTH_LONG).show();
                     endRuntime("Carregador retornou " + result);
@@ -330,11 +339,13 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     }
     @Override protected void onResume() {
         super.onResume();
+        if (loaded) adpfForegroundNative(true);
         if (performanceHud != null && !ending) performanceHud.start();
     }
     @Override protected void onPause() {
         clearInput();
         if (performanceHud != null) performanceHud.stop();
+        if (loaded) adpfForegroundNative(false);
         super.onPause();
     }
     @Override protected void onDestroy() {
@@ -347,6 +358,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         clearInput(); ending = true;
         if (performanceHud != null) performanceHud.stop();
         log.write("Runtime", reason);
+        if (loaded && BuildConfig.PGO_CAPTURE) savePgoNative();
         finish();
         // Native loader exit paths and global signal handlers are deliberately confined
         // to this process; a new game always receives fresh FEX, GPU and HLE state.

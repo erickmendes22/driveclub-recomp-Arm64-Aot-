@@ -45,6 +45,7 @@ on:
       - 'tests/test_shader_specialization.cpp'
       - 'tests/test_shader_memo.py'
       - 'tests/test_ordered_guest_reads.py'
+      - 'tests/test_android_hot_paths.py'
       - 'tests/test_pipeline_preload.py'
       - 'tests/test_buffer_aliasing*'
       - 'tests/test_dma*'
@@ -270,6 +271,7 @@ jobs:
           out/test-shader-specialization
           python3 tests/test_shader_memo.py
           python3 tests/test_ordered_guest_reads.py
+          python3 tests/test_android_hot_paths.py --vulkan-headers out/android-gpu/prefix/include
           python3 tests/test_pipeline_preload.py
           python3 tests/test_dma_buffer_reads.py
           c++ -std=c++20 -O2 -Wall -Wextra -Werror -Igpu/shadps4 tests/test_lighting_diagnostics.cpp -o out/test-lighting-diagnostics
@@ -360,6 +362,21 @@ jobs:
           path: |
             out/android-apk/signed/Driveclub-Android-AOT-arm64.apk
             out/android-apk/signed/certificate.txt
+          if-no-files-found: error
+      - name: Build the ARM64 PGO capture APK
+        if: github.ref_name == 'android-balanced-perf' || github.event_name == 'workflow_dispatch'
+        working-directory: android
+        run: |
+          rm -f build/outputs/apk/debug/*.apk
+          ./gradlew assembleDebug -PdriveclubCpu=aot -PdriveclubPgo=generate
+          python3 tools/verify-apk.py build/outputs/apk/debug/*.apk --expect-cpu aot
+          mkdir -p ../out/android-apk/pgo
+          cp build/outputs/apk/debug/*.apk ../out/android-apk/pgo/Driveclub-Android-AOT-PGO-capture.apk
+      - uses: actions/upload-artifact@v4
+        if: github.ref_name == 'android-balanced-perf' || github.event_name == 'workflow_dispatch'
+        with:
+          name: driveclub-android-aot-pgo-capture
+          path: out/android-apk/pgo/Driveclub-Android-AOT-PGO-capture.apk
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()

@@ -83,6 +83,10 @@ final class PerformanceSettingsDialog {
         CheckBox vrs = checkbox(form, "VRS 2×2 na geometria da cena (Adreno)",
                 render.sceneVrs);
         label(form, "Reduz as amostras de sombreamento em superfícies opacas. Requer suporte do driver e vale na próxima abertura.", false);
+        CheckBox adpf = checkbox(form, "ADPF · dicas de desempenho ao Android", render.adpf);
+        adpf.setEnabled(android.os.Build.VERSION.SDK_INT >= 31);
+        CheckBox affinity = checkbox(form, "Afinidade dos gravadores (Adreno)", render.recordingAffinity);
+        label(form, "As opções de CPU valem na próxima abertura.", false);
         label(form, "Patches de desempenho", true);
         CheckBox blur = checkbox(form, "Desativar desfoque de movimento e de profundidade", current.disableMotionBlur);
         TextView blurNote = label(form, "Ao aplicar FSR 3.1, o patch de desfoque é desativado para preservar os dados temporais da cena.", false);
@@ -121,7 +125,7 @@ final class PerformanceSettingsDialog {
                     try {
                         PerformanceSettings.saveRenderOptions(activity,
                                 new PerformanceSettings.RenderOptions(vrs.isChecked(), fsrMode,
-                                        mirrors.isChecked(), shadows.isChecked()));
+                                        mirrors.isChecked(), shadows.isChecked(), adpf.isChecked(), affinity.isChecked()));
                     } catch (java.io.IOException failure) {
                         android.widget.Toast.makeText(activity, "Não foi possível salvar as opções de renderização",
                                 android.widget.Toast.LENGTH_LONG).show();

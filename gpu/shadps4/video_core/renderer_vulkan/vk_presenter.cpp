@@ -1,3 +1,4 @@
+#include "bbport_android_adpf.h"
 #include "../../../shim/bbport_diagnostics.h"
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
@@ -570,6 +571,15 @@ void ReportDrawBudget(Scheduler& scheduler, u32 batch_limit,
                 take(BbAndroidPerf::depth_atlas_area_reopens),
                 take(BbAndroidPerf::depth_atlas_pixels_excluded),
                 take(BbAndroidPerf::depth_fragment_bindings_elided));
+    std::printf("PERF_GBUFFER_AREA frames=%u candidates=%llu partial_passes=%llu "
+                "reopens=%llu pixels_excluded=%llu\n", frames,
+                take(BbAndroidPerf::color_area_candidates), take(BbAndroidPerf::color_area_passes),
+                take(BbAndroidPerf::color_area_reopens), take(BbAndroidPerf::color_area_pixels_excluded));
+    std::printf("PERF_RESOURCE_REUSE frames=%u descriptor_writes=%llu\n", frames,
+                take(BbAndroidPerf::descriptor_writes_reused));
+    std::printf("PERF_READBACK_PRIORITY frames=%u reused_submits=%llu forced_submits=%llu "
+                "priority_submits=%llu\n", frames, take(BbAndroidPerf::readback_submitted_reused),
+                take(BbAndroidPerf::readback_forced_submit), take(BbAndroidPerf::readback_priority_submits));
     std::printf("PERF_VRS frames=%u draws=%llu scaled_draws=%llu scaled_candidates=%llu\n", frames,
                 static_cast<unsigned long long>(vrs_draws - previous_vrs_draws),
                 static_cast<unsigned long long>(vrs_scaled_draws - previous_vrs_scaled_draws),
@@ -1582,6 +1592,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     }
 #ifdef __ANDROID__
     const auto end = FrameClock::now();
+    BbAdpf::ReportFrame();
     ReportDrawBudget(draw_scheduler,
                      rasterizer->DrawBatchLimit(), image_size, {frame->width, frame->height},
                      std::chrono::duration<double, std::milli>(end - prepare_start).count(),

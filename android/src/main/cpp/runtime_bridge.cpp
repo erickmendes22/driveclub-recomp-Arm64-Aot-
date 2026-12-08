@@ -1,3 +1,9 @@
+#include "bbport_android_adpf.h"
+
+#ifdef BB_ANDROID_PGO_CAPTURE
+extern "C" void bbgpu_write_pgo();
+#endif
+
 #include "runtime_android.h"
 #include "gpu/bbgpu.h"
 #include <android/native_window_jni.h>
@@ -403,7 +409,8 @@ extern "C" int driveclub_android_resolve(const char *path, char *out, size_t siz
 extern "C" JNIEXPORT jint JNICALL Java_org_driveclub_port_GameActivity_runNative(
         JNIEnv *env, jobject activity, jstring prepared_dir, jstring user_dir, jstring log_path, jstring aot_path,
         jobject provider, jobject surface, jboolean scene_vrs, jint fsr_mode, jboolean alternate_mirror_draws,
-        jboolean original_shadow_culling) {
+        jboolean original_shadow_culling, jboolean adpf, jboolean recording_affinity,
+        jint hint_fps, jstring profile_path) {
     if (started.exchange(true)) return EALREADY;
     const std::string prepared = utf(env, prepared_dir), user = utf(env, user_dir), log = utf(env, log_path);
     if (env->ExceptionCheck()) return ENOMEM;
@@ -422,6 +429,20 @@ extern "C" JNIEXPORT jint JNICALL Java_org_driveclub_port_GameActivity_runNative
     if (setenv("BB_ANDROID_SCENE_VRS", scene_vrs == JNI_TRUE ? "1" : "0", 1) ||
         setenv("BB_MIRROR_RATE", alternate_mirror_draws == JNI_TRUE ? "2" : "1", 1) ||
         setenv("BB_CULL_SCALE_SHADOW", original_shadow_culling == JNI_TRUE ? "1" : "0.25", 1)) return errno;
+    const auto target_fps = std::to_string(hint_fps > 0 ? hint_fps : 60);
+    if (setenv("BB_ANDROID_ADPF", adpf == JNI_TRUE ? "1" : "0", 1) ||
+        setenv("BB_ANDROID_ADPF_FPS", target_fps.c_str(), 1) ||
+        setenv("BB_ANDROID_RECORD_AFFINITY", recording_affinity == JNI_TRUE ? "1" : "0", 1))
+        return errno;
+#ifdef BB_ANDROID_PGO_CAPTURE
+    const auto profile = utf(env, profile_path);
+    if (env->ExceptionCheck() || profile.empty()) return EINVAL;
+    if (setenv("BB_ANDROID_PGO_FILE", profile.c_str(), 1)) return errno;
+#else
+    (void)profile_path;
+#endif
+    std::printf("PERF_ADPF requested=%d recording_affinity=%d\n", adpf == JNI_TRUE,
+                recording_affinity == JNI_TRUE);
     std::printf("GPU_MIRROR rate=%d\n", alternate_mirror_draws == JNI_TRUE ? 2 : 1);
     std::printf("GPU_SHADOWS caster_cull_scale=%s\n", original_shadow_culling == JNI_TRUE ? "1" : "0.25");
     if (!driveclub_vk_is_configured()) {
@@ -485,6 +506,17 @@ extern "C" JNIEXPORT jint JNICALL Java_org_driveclub_port_GameActivity_runNative
     const int result = driveclub_runtime_main(static_cast<int>(args.size()), argv.data());
     std::fprintf(stderr, "Android: runtime returned %d\n", result);
     return result;
+}
+
+extern "C" JNIEXPORT void JNICALL Java_org_driveclub_port_GameActivity_adpfForegroundNative(
+        JNIEnv*, jclass, jboolean foreground) {
+    BbAdpf::SetForeground(foreground == JNI_TRUE);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_org_driveclub_port_GameActivity_savePgoNative(JNIEnv*, jclass) {
+#ifdef BB_ANDROID_PGO_CAPTURE
+    bbgpu_write_pgo();
+#endif
 }
 
 extern "C" JNIEXPORT jint JNICALL Java_org_driveclub_port_GameActivity_graphicsCaptureNative(

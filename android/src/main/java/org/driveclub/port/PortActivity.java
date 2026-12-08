@@ -30,7 +30,7 @@ public final class PortActivity extends Activity {
     private long hostPageSize;
 
     private static final int SFO = 1, BASE = 2, UPDATE = 3, EXPORT_LOG = 4, INSTALL_PKG = 5,
-            IMPORT_DRIVER = 6, EXPORT_GRAPHICS = 7, PKG_WRITE_ACCESS = 8;
+            IMPORT_DRIVER = 6, EXPORT_GRAPHICS = 7, PKG_WRITE_ACCESS = 8, EXPORT_PGO = 9;
     private static final int BG = 0xff101116, PANEL = 0xff202128, RED = 0xffff394e,
             WHITE = 0xfffafafa, MUTED = 0xffc0c1ca;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
@@ -255,6 +255,12 @@ public final class PortActivity extends Activity {
             action(logs, "Exportar logs", () -> startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
                     .addCategory(Intent.CATEGORY_OPENABLE).setType("text/plain")
                     .putExtra(Intent.EXTRA_TITLE, "driveclub-diagnostico.txt"), EXPORT_LOG));
+            if (BuildConfig.PGO_CAPTURE) {
+                action(logs, "Exportar perfil PGO", () -> startActivityForResult(
+                        new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                                .setType("application/zip").putExtra(Intent.EXTRA_TITLE,
+                                        "driveclub-pgo-arm64.zip"), EXPORT_PGO));
+            }
             action(logs, "Exportar diagnóstico gráfico", () -> {
                 if (!new java.io.File(getFilesDir(), PortLog.GRAPHICS_CAPTURE_FILE).isFile()) {
                     notice("Quadro", "Durante a corrida, toque em Quadro quando o defeito estiver visível.");
@@ -813,6 +819,8 @@ public final class PortActivity extends Activity {
         Uri uri = data.getData();
         if (request == EXPORT_LOG) {
             worker.execute(() -> exportLog(uri));
+        } else if (request == EXPORT_PGO && BuildConfig.PGO_CAPTURE) {
+            worker.execute(() -> exportPgo(uri));
         } else if (request == EXPORT_GRAPHICS) {
             worker.execute(() -> exportGraphicsCapture(uri));
         } else if (request == BASE || request == UPDATE) {
@@ -871,6 +879,31 @@ public final class PortActivity extends Activity {
         log.write("Exportação", result);
         String notice = result;
         runOnUiThread(() -> Toast.makeText(this, notice, Toast.LENGTH_LONG).show());
+    }
+
+    private void exportPgo(Uri uri) {
+        String message;
+        java.io.File[] profiles = new java.io.File(getFilesDir(), "pgo")
+                .listFiles(file -> file.isFile() && file.length() > 0 && file.getName().endsWith(".profraw"));
+        try {
+            if (profiles == null || profiles.length == 0) throw new IOException("Perfil vazio");
+            try (java.io.OutputStream out = getContentResolver().openOutputStream(uri, "wt")) {
+                if (out == null) throw new IOException("Destino indisponível");
+                try (java.util.zip.ZipOutputStream zip = new java.util.zip.ZipOutputStream(out)) {
+                    for (java.io.File profile : profiles) {
+                        zip.putNextEntry(new java.util.zip.ZipEntry(profile.getName()));
+                        java.nio.file.Files.copy(profile.toPath(), zip);
+                        zip.closeEntry();
+                    }
+                }
+            }
+            message = "Perfil PGO exportado.";
+        } catch (IOException | RuntimeException e) {
+            message = "Perfil PGO indisponível. Jogue uma corrida e volte à garagem.";
+        }
+        log.write("PGO", message);
+        final String result = message;
+        runOnUiThread(() -> Toast.makeText(this, result, Toast.LENGTH_LONG).show());
     }
 
     private void exportGraphicsCapture(Uri uri) {

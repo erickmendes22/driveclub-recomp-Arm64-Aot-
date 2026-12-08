@@ -2407,8 +2407,12 @@ void Rasterizer::FlushLongBatch() {
     // has already drained its work, submit promptly rather than starve it.
     const bool previous_busy = can_extend && open_pass && batch_draws == interval &&
                                tick > 1 && !scheduler.IsFree(tick - 1);
-    if (GraphicsCompat::ExtendDrawBatch(interval, batch_draws, can_extend, open_pass,
-                                        previous_busy)) {
+    const bool extend = GraphicsCompat::ExtendDrawBatch(interval, batch_draws, can_extend,
+                                                       open_pass, previous_busy);
+    const bool readback_pending = extend && buffer_cache.HasLatencySensitiveReadback();
+    if (readback_pending) {
+        BbAndroidPerf::readback_priority_submits.fetch_add(1, std::memory_order_relaxed);
+    } else if (extend) {
         if (batch_draws == interval) {
             BbAndroidPerf::draw_batch_extensions.fetch_add(1, std::memory_order_relaxed);
         }
@@ -5371,7 +5375,9 @@ void Rasterizer::BeginDrawPass(const GraphicsPipeline& pipeline, const RenderSta
     const auto* fragment = pipeline.GetStages()[u32(Shader::SwStage::Fragment)];
     const vk::Rect2D* scissor = nullptr;
 #ifdef __ANDROID__
-    if (state.num_color_attachments == 0 && pipeline.GetGraphicsKey().num_samples == 1 &&
+    if ((state.num_color_attachments == 0 ||
+         (state.num_color_attachments == 3 && !attachment_feedback_loop)) &&
+        pipeline.GetGraphicsKey().num_samples == 1 &&
         pipeline.GetGraphicsKey().depth_samples == 1) {
         const auto& scissors = scheduler.GetDynamicState().scissors;
         if (scissors.size() == 1) {

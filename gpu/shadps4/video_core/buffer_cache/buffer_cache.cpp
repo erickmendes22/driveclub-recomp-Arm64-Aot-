@@ -480,8 +480,14 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
     // Confirm the first synchronous mapped read against the transfer path on
     // this driver. Keep using the transfer if the bytes ever disagree here.
     const bool verify = mapped && !sync_direct_checked;
-    if (mapped) {
+    const u64 submitted_tick = mapped && !verify ?
+        SubmittedReadbackTick(device_addr, arena_base, size) : 0;
+    if (mapped && !submitted_tick) {
         scheduler.RequestHostReadBarrier();
+    }
+    if (!submitted_tick && size == READBACK_WINDOW_SIZE && device_addr % size == 0) {
+        const auto slot = (device_addr / size) & 4095;
+        latency_sensitive_reads[slot] = scheduler.CurrentTick();
     }
 #else
     constexpr bool mapped = false, verify = false;
@@ -494,7 +500,29 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
         }
         runtime.CopyBuffer(arena, download.buffer, copies);
     }
-    scheduler.Finish(1);
+#ifdef __ANDROID__
+    if (submitted_tick) {
+        scheduler.Wait(submitted_tick, 1);
+        BbAndroidPerf::readback_submitted_reused.fetch_add(1, std::memory_order_relaxed);
+    } else
+#endif
+    {
+        scheduler.Finish(1);
+#ifdef __ANDROID__
+        BbAndroidPerf::readback_forced_submit.fetch_add(1, std::memory_order_relaxed);
+        if (mapped && total_size_bytes >= 16_KB) {
+            const auto count = BbAndroidPerf::readback_large_misses.fetch_add(1, std::memory_order_relaxed);
+            if (count < 8 || count % 128 == 127) {
+                std::printf("PERF_READBACK_MISS addr=%#llx window_bytes=%llu payload_bytes=%llu "
+                            "generation=%llu tick=%llu\n",
+                            (unsigned long long)device_addr, (unsigned long long)size,
+                            (unsigned long long)total_size_bytes,
+                            (unsigned long long)memory_tracker->GpuWriteSeq(device_addr, size),
+                            (unsigned long long)scheduler.CurrentTick());
+            }
+        }
+#endif
+    }
     if (download.buffer) {
         download.Invalidate();
     }
@@ -1102,6 +1130,9 @@ void BufferCache::InvalidateEarlyReadbacks(VAddr address, u64 size) {
 
 void BufferCache::NoteReadbackDemand(VAddr window) {
     const u64 slot = (window / READBACK_WINDOW_SIZE) & 4095;
+#ifdef __ANDROID__
+    if (hot_window[slot] != window) latency_sensitive_reads[slot] = 0;
+#endif
     hot_window[slot] = window;
     hot_tick[slot] = scheduler.CurrentTick();
 }
@@ -1129,6 +1160,41 @@ std::optional<BufferCache::EarlyReadback> BufferCache::TakeEarlyReadback(
 #endif
     return result;
 }
+
+#ifdef __ANDROID__
+static bool PrioritizeReadback() {
+    static const bool enabled = [] {
+        const char* setting = std::getenv("BB_ANDROID_READBACK_PRIORITY");
+        return !setting || setting[0] != '0';
+    }();
+    return enabled;
+}
+
+bool BufferCache::HasLatencySensitiveReadback() const {
+    if (!early_readback || !early_binding_guard || !PrioritizeReadback()) return false;
+    const auto tick = scheduler.CurrentTick();
+    return std::ranges::any_of(early_pending, [&](VAddr window) {
+        const auto slot = (window / READBACK_WINDOW_SIZE) & 4095;
+        return hot_window[slot] == window && latency_sensitive_reads[slot] &&
+               tick - latency_sensitive_reads[slot] < 64 &&
+               std::ranges::find(unrecorded_windows, window) == unrecorded_windows.end();
+    });
+}
+
+u64 BufferCache::SubmittedReadbackTick(VAddr window, VAddr arena_base, u64 size) const {
+    if (!early_readback || !early_binding_guard || !PrioritizeReadback() ||
+        size != READBACK_WINDOW_SIZE || window % size != 0)
+        return 0;
+    const auto& ticket = submitted_readbacks[(window / size) & 4095];
+    // The recording thread owns the ranges while waiting. A new GPU write
+    // invalidates even a ticket for exactly the same arena and window.
+    if (!ticket.tick || ticket.window != window || ticket.arena_base != arena_base ||
+        ticket.tick >= scheduler.CurrentTick() ||
+        ticket.generation != memory_tracker->GpuWriteSeq(window, size))
+        return 0;
+    return ticket.tick;
+}
+#endif
 
 void BufferCache::RecordEarlyReadbacks(u64 tick) {
     if (!early_readback || (early_pending.empty() && early_readbacks.empty())) {
@@ -1158,19 +1224,30 @@ void BufferCache::RecordEarlyReadbacks(u64 tick) {
         if (hot_window[slot] != window || tick + 1 - hot_tick[slot] >= 64) {
             continue;
         }
-        if (scheduled == 4 || early_readbacks.size() >= 16) {
-            keep_pending.push_back(window);
-            continue;
-        }
 #endif
         if (std::ranges::find(unrecorded_windows, window) != unrecorded_windows.end()) {
             keep_pending.push_back(window); // the draw that writes it is not recorded yet: copy at a later submission
             if constexpr (BB_DIAGNOSTICS) BbStats::readback_paths[10].fetch_add(1, std::memory_order_relaxed);
             continue;
         }
-        DropEarlyReadback(window);
         const u64 block = window >> block_shift;
         const auto* arena = GetArena(block, block);
+#ifdef __ANDROID__
+        if (arena_host_visible && early_binding_guard && PrioritizeReadback()) {
+            auto& ticket = submitted_readbacks[slot];
+            const auto generation = memory_tracker->GpuWriteSeq(window, READBACK_WINDOW_SIZE);
+            if (!ticket.tick || ticket.window != window || ticket.arena_base != arena->cpu_addr ||
+                ticket.generation != generation) {
+                scheduler.RequestHostReadBarrier();
+                ticket = {window, arena->cpu_addr, generation, tick};
+            }
+        }
+        if (scheduled == 4 || early_readbacks.size() >= 16) {
+            keep_pending.push_back(window);
+            continue;
+        }
+#endif
+        DropEarlyReadback(window);
         EarlyReadback early{.window = window, .arena_base = arena->cpu_addr};
         u64 total_size_bytes = 0;
         memory_tracker->ForEachDownloadRange<false>(window, READBACK_WINDOW_SIZE, [&](u64 address, u64 size) {

@@ -1,3 +1,4 @@
+#include "bbport_android_adpf.h"
 #include "../../../shim/bbport_diagnostics.h"
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
@@ -260,6 +261,9 @@ void Liverpool::ProcessCommands() {
 
 void Liverpool::Process(std::stop_token stoken) {
     Common::SetCurrentThreadName("shadPS4:GpuCommandProcessor");
+#ifdef __ANDROID__
+    BbAdpf::RegisterWorker(BbAdpf::Pm4);
+#endif
     BbThreads::TuneProcess();
     BbThreads::MakeImportant();
     BbThreads::ReserveCoreForCurrentThread(BbThreads::kGpuCommandThread);

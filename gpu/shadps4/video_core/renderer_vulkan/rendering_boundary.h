@@ -17,7 +17,8 @@ inline bool RenderingAreaContains(vk::Rect2D area, vk::Rect2D scissor) {
                int64_t(area.offset.y) + area.extent.height;
 }
 
-inline vk::Rect2D DepthAtlasRenderArea(vk::Extent2D extent, vk::Rect2D scissor) {
+inline vk::Rect2D RestrictedRenderArea(vk::Extent2D extent, vk::Rect2D scissor,
+                                       bool depth_atlas) {
     const vk::Rect2D full{{0, 0}, extent};
     if (!scissor.extent.width || !scissor.extent.height || !RenderingAreaContains(full, scissor)) {
         return full;
@@ -31,10 +32,16 @@ inline vk::Rect2D DepthAtlasRenderArea(vk::Extent2D extent, vk::Rect2D scissor) 
         (uint32_t(scissor.offset.x) + scissor.extent.width + alignment - 1) / alignment * alignment);
     const uint32_t bottom = std::min(full.extent.height,
         (uint32_t(scissor.offset.y) + scissor.extent.height + alignment - 1) / alignment * alignment);
-    if (uint64_t(right - x) * (bottom - y) * 2 > uint64_t(full.extent.width) * full.extent.height) {
+    const uint64_t full_pixels = uint64_t(extent.width) * extent.height;
+    const uint64_t allowed = depth_atlas ? full_pixels / 2 : full_pixels * 7 / 8;
+    if (uint64_t(right - x) * (bottom - y) > allowed) {
         return full;
     }
     return {{int32_t(x), int32_t(y)}, {right - x, bottom - y}};
+}
+
+inline vk::Rect2D DepthAtlasRenderArea(vk::Extent2D extent, vk::Rect2D scissor) {
+    return RestrictedRenderArea(extent, scissor, true);
 }
 
 // Keep each attachment stage's history until a dependency includes both its
