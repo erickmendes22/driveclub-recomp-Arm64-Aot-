@@ -35,8 +35,8 @@ android {
         manifestPlaceholders = [driveclubLabel: 'Driveclub Android']
         minSdk 30
         targetSdk 35
-        versionCode (aotEnabled ? 74 : 48)
-        versionName (aotEnabled ? (pgoMode == 'generate' ? '0.74-AOT-PGO' : '0.74-AOT') : '0.48')
+        versionCode (aotEnabled ? 75 : 48)
+        versionName (aotEnabled ? (pgoMode == 'generate' ? '0.75-AOT-PGO' : '0.75-AOT') : '0.48')
         testInstrumentationRunner 'android.test.InstrumentationTestRunner'
         buildConfigField 'boolean', 'GAME_RUNTIME', (targetAbi == 'arm64-v8a').toString()
         buildConfigField 'boolean', 'CPU_AOT', aotEnabled.toString()

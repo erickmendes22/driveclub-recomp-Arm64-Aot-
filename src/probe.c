@@ -1295,16 +1295,22 @@ static void apply_cull_scale(unsigned char *image, uint64_t size) {
     unsigned char *site=image+0x60ffcb;
     if (memcmp(site,expect,sizeof expect)) { printf("Pop-in: the cull thresholds are not where eboot 1.28 has them; not changed\n"); return; }
 #ifdef DRIVECLUB_ANDROID_AOT
-    if (!guest_cpu_has_hook_slot((uintptr_t)site) || !guest_cpu_has_hook_slot((uintptr_t)(site + 13))) {
+    const int scale_shadows = scales[2] != 1.0f;
+    const int scale_objects = scales[0] != 1.0f || scales[1] != 1.0f;
+    if ((scale_shadows && !guest_cpu_has_hook_slot((uintptr_t)site)) ||
+        (scale_objects && !guest_cpu_has_hook_slot((uintptr_t)(site + 13)))) {
         puts("AOT: cull threshold hook slots unavailable");
         return;
     }
     static int shadow;
     memcpy(aot_cull_scales, scales, sizeof(scales));
-    if (!guest_cpu_hook_slot((uintptr_t)site, 6, aot_cull_update, &shadow) ||
-        !guest_cpu_hook_slot((uintptr_t)(site + 13), 6, aot_cull_update, NULL)) {
-        guest_cpu_hook_slot_clear((uintptr_t)site);
-        puts("AOT: cull threshold hook installation failed");
+    if (scale_shadows && !guest_cpu_hook_slot((uintptr_t)site, 6, aot_cull_update, &shadow)) {
+        puts("AOT: shadow cull threshold hook installation failed");
+        return;
+    }
+    if (scale_objects && !guest_cpu_hook_slot((uintptr_t)(site + 13), 6, aot_cull_update, NULL)) {
+        if (scale_shadows) guest_cpu_hook_slot_clear((uintptr_t)site);
+        puts("AOT: object cull threshold hook installation failed");
         return;
     }
 #else

@@ -4209,6 +4209,30 @@ void Rasterizer::CaptureLightingList() {
         }));
 }
 
+const VideoCore::Buffer* Rasterizer::ExpandedLightingDepthBounds(u64 bytes) {
+    constexpr u64 MaxBytes = 512 * 1024;
+    constexpr u64 AllocationStep = 64 * 1024;
+    if (!bytes || bytes % sizeof(u32) || bytes > MaxBytes) {
+        return nullptr;
+    }
+    if (!expanded_lighting_depth || expanded_lighting_depth->SizeBytes() < bytes) {
+        const u64 capacity = Common::AlignUp(bytes, AllocationStep);
+        auto buffer = std::make_unique<VideoCore::Buffer>(
+            instance, 0, capacity, VideoCore::MemoryType::DeviceLocal, "DriveClub light-culling depth bounds");
+        if (!buffer->Handle()) {
+            return nullptr;
+        }
+        // Zmin is zero and span index 63 expands to 16383. Every tile
+        // covers [0,1], as before, so local lights cannot be dropped.
+        runtime.FillBuffer(buffer.get(), 0, capacity, 0x0003f00fu);
+        if (expanded_lighting_depth) {
+            scheduler.DeferOperation([old = std::move(expanded_lighting_depth)] {});
+        }
+        expanded_lighting_depth = std::move(buffer);
+    }
+    return expanded_lighting_depth.get();
+}
+
 void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* prepared,
                              Shader::Backend::Bindings& binding,
                              Shader::PushData& push_data, u32& write_index) {
@@ -4345,8 +4369,20 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                     // bbport: BB_READBACK_LOG names the shader that wrote what the guest reads back.
                     if constexpr (BB_DIAGNOSTICS) BbTrace::writer_tag.store(stage.pgm_hash ^ (u64(stage.sw_stage) << 60), std::memory_order_relaxed);
                 }
-                auto [buffer, offset] = buffer_cache.ObtainBuffer(
-                    vsharp.base_address, size, desc.is_written, desc.is_formatted);
+                static const bool lighting_cull_fix = [] {
+                    const char* value = std::getenv("BB_LIGHTING_CULL_FIX");
+                    return !value || std::atoi(value) != 0;
+                }();
+                const bool expand_depth_bounds =
+                    lighting_cull_fix && stage.pgm_hash == 0xbfce517cull && buffer_index == 1;
+                const auto* expanded_depth =
+                    GraphicsCompat::AndroidBuild && expand_depth_bounds && !desc.is_written &&
+                            stage.sw_stage == Shader::SwStage::Compute
+                        ? ExpandedLightingDepthBounds(size)
+                        : nullptr;
+                auto [buffer, offset] = expanded_depth
+                    ? std::pair<const VideoCore::Buffer*, u64>{expanded_depth, 0}
+                    : buffer_cache.ObtainBuffer(vsharp.base_address, size, desc.is_written, desc.is_formatted);
                 // The non-ring path needs its own immutable copy as well. Never modify
                 // shared guest constants or a GPU-written buffer in place.
                 if (!desc.is_written && MotionBlurConstants(stage, buffer_index, size) &&
@@ -4358,23 +4394,18 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                             buffer_cache.CopyToStream(shadow.data(), size, alignment);
                     }
                 }
-                // DriveClub reads hardware HTILE for local-light/probe culling. Vulkan depth
-                // writes do not update that guest metadata; captured tiles stay at 0x0000000f.
-                // In this shader bits 18..31 are Zmin and bits 12..17 encode the Z span through
-                // a 64-entry table. Index 63 expands to 16383, so 0x0003f00f covers [0,1].
-                // Local volumes are tested against actual per-pixel positions by 2c918c06.
-                static const bool lighting_cull_fix = [] {
-                    const char* value = std::getenv("BB_LIGHTING_CULL_FIX");
-                    return !value || std::atoi(value) != 0; // enabled by default; 0 restores baseline
-                }();
-                if (lighting_cull_fix && stage.pgm_hash == 0xbfce517cull && buffer_index == 1) {
+                // Vulkan cannot update the guest hardware HTILE bounds. Reuse the
+                // full-range table for the read-only light-culling input.
+                if (expand_depth_bounds) {
                     GraphicsForensics::Note(GraphicsForensics::Event::HtileExpanded);
-                    runtime.FillBuffer(buffer, offset, size, 0x0003f00fu);
+                    if (!expanded_depth) {
+                        runtime.FillBuffer(buffer, offset, size, 0x0003f00fu);
+                    }
                     static u32 logged{};
                     if (logged++ < 8) {
                         LOG_WARNING(Render_Vulkan,
-                                    "DriveClub culling: expanded HTILE at {:#x}, {} bytes",
-                                    vsharp.base_address, size);
+                                    "DriveClub culling: expanded HTILE at {:#x}, {} bytes (shared={})",
+                                    vsharp.base_address, size, expanded_depth != nullptr);
                     }
                 }
                 bool host_lighting_list = false;

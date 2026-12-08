@@ -28,7 +28,7 @@ import java.nio.file.StandardCopyOption;
 public final class GameActivity extends Activity implements SurfaceHolder.Callback {
     private native int runNative(String preparedDir, String userDir, String logPath, String aotPath,
                                  RuntimeFiles files, Surface surface, boolean sceneVrs, int fsrMode,
-                                 boolean alternateMirrorDraws, boolean originalShadowCulling,
+                                 boolean alternateMirrorDraws, boolean originalShadowCulling, boolean originalObjectCulling,
                                  boolean adpf, boolean recordingAffinity, int hintFps, String profilePath);
     private static native void adpfForegroundNative(boolean active);
     private static native void savePgoNative();
@@ -228,7 +228,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                 }
                 int result = runNative(prepared.toString(), user.toString(), current.toString(), aot,
                         files, holder.getSurface(), render.sceneVrs, render.fsrMode,
-                        render.alternateMirrorDraws, render.originalShadowCulling,
+                        render.alternateMirrorDraws, render.originalShadowCulling, render.originalObjectCulling,
                         render.adpf, render.recordingAffinity, applied.fpsLimit(), profilePath);
                 runOnUiThread(() -> {
                     Toast.makeText(this, "O jogo encerrou (" + result + "). Consulte os logs.", Toast.LENGTH_LONG).show();

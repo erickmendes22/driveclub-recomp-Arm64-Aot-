@@ -109,6 +109,9 @@ final class PerformanceSettingsDialog {
         CheckBox lensDust = checkbox(form, "Desativar poeira na lente", current.hasPatch(PerformanceSettings.PATCH_NO_LENS_DUST));
         CheckBox aoVolumes = checkbox(form, "Desativar volumes de oclusão ambiente",
                 current.hasPatch(PerformanceSettings.PATCH_NO_AO_VOLUMES));
+        CheckBox objectCulling = checkbox(form, "Seleção original de objetos distantes",
+                render.originalObjectCulling);
+        label(form, "Reduz o trabalho de desenho. Desative para manter mais detalhes à distância.", false);
         CheckBox mirrors = checkbox(form, "Alternar atualizações dos objetos menores nos reflexos", render.alternateMirrorDraws);
         label(form, "Experimental. Alguns detalhes dos retrovisores e reflexos se atualizam com metade da frequência.", false);
         CheckBox shadows = checkbox(form, "Reduzir sombras de objetos pequenos e distantes", render.originalShadowCulling);
@@ -127,7 +130,8 @@ final class PerformanceSettingsDialog {
                     try {
                         PerformanceSettings.saveRenderOptions(activity,
                                 new PerformanceSettings.RenderOptions(vrs.isChecked(), fsrMode,
-                                        mirrors.isChecked(), shadows.isChecked(), adpf.isChecked(), affinity.isChecked()));
+                                        mirrors.isChecked(), shadows.isChecked(), adpf.isChecked(), affinity.isChecked(),
+                                        objectCulling.isChecked()));
                     } catch (java.io.IOException failure) {
                         android.widget.Toast.makeText(activity, "Não foi possível salvar as opções de renderização",
                                 android.widget.Toast.LENGTH_LONG).show();

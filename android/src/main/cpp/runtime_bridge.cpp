@@ -409,7 +409,8 @@ extern "C" int driveclub_android_resolve(const char *path, char *out, size_t siz
 extern "C" JNIEXPORT jint JNICALL Java_org_driveclub_port_GameActivity_runNative(
         JNIEnv *env, jobject activity, jstring prepared_dir, jstring user_dir, jstring log_path, jstring aot_path,
         jobject provider, jobject surface, jboolean scene_vrs, jint fsr_mode, jboolean alternate_mirror_draws,
-        jboolean original_shadow_culling, jboolean adpf, jboolean recording_affinity,
+        jboolean original_shadow_culling, jboolean original_object_culling,
+        jboolean adpf, jboolean recording_affinity,
         jint hint_fps, jstring profile_path) {
     if (started.exchange(true)) return EALREADY;
     const std::string prepared = utf(env, prepared_dir), user = utf(env, user_dir), log = utf(env, log_path);
@@ -426,8 +427,10 @@ extern "C" JNIEXPORT jint JNICALL Java_org_driveclub_port_GameActivity_runNative
                              "volte à garagem e prepare o jogo novamente.\n", error);
         return error;
     }
+    const char* object_cull_scale = original_object_culling == JNI_TRUE ? "1" : "0.25";
     if (setenv("BB_ANDROID_SCENE_VRS", scene_vrs == JNI_TRUE ? "1" : "0", 1) ||
         setenv("BB_MIRROR_RATE", alternate_mirror_draws == JNI_TRUE ? "2" : "1", 1) ||
+        setenv("BB_CULL_SCALE", object_cull_scale, 1) ||
         setenv("BB_CULL_SCALE_SHADOW", original_shadow_culling == JNI_TRUE ? "1" : "0.25", 1)) return errno;
     const auto target_fps = std::to_string(hint_fps > 0 ? hint_fps : 60);
     const bool adpf_available = adpf == JNI_TRUE && BbAdpf::Supported();
@@ -446,6 +449,7 @@ extern "C" JNIEXPORT jint JNICALL Java_org_driveclub_port_GameActivity_runNative
     std::printf("PERF_ADPF requested=%d supported=%d recording_affinity=%d\n",
                 adpf == JNI_TRUE, adpf_available, fixed_affinity);
     std::printf("GPU_MIRROR rate=%d\n", alternate_mirror_draws == JNI_TRUE ? 2 : 1);
+    std::printf("GPU_CULL object_scale=%s\n", object_cull_scale);
     std::printf("GPU_SHADOWS caster_cull_scale=%s\n", original_shadow_culling == JNI_TRUE ? "1" : "0.25");
     if (!driveclub_vk_is_configured()) {
         std::fprintf(stderr, "Android: driver Vulkan não configurado: %s\n", driveclub_vk_last_error());

@@ -193,19 +193,22 @@ final class PerformanceSettings {
         final int fsrMode;
         final boolean alternateMirrorDraws;
         final boolean originalShadowCulling;
+        final boolean originalObjectCulling;
         final boolean adpf, recordingAffinity;
 
         RenderOptions(boolean sceneVrs, int fsrMode, boolean alternateMirrorDraws, boolean originalShadowCulling) {
-            this(sceneVrs, fsrMode, alternateMirrorDraws, originalShadowCulling, false, true);
+            this(sceneVrs, fsrMode, alternateMirrorDraws, originalShadowCulling, false, true, true);
         }
 
         RenderOptions(boolean sceneVrs, int fsrMode, boolean alternateMirrorDraws,
-                      boolean originalShadowCulling, boolean adpf, boolean recordingAffinity) {
+                      boolean originalShadowCulling, boolean adpf, boolean recordingAffinity,
+                      boolean originalObjectCulling) {
             if (fsrMode < 0 || fsrMode >= FSR_LABELS.length) throw new IllegalArgumentException("Modo FSR inválido");
             this.sceneVrs = sceneVrs;
             this.fsrMode = fsrMode;
             this.alternateMirrorDraws = alternateMirrorDraws;
             this.originalShadowCulling = originalShadowCulling;
+            this.originalObjectCulling = originalObjectCulling;
             this.adpf = adpf;
             this.recordingAffinity = recordingAffinity;
         }
@@ -221,13 +224,14 @@ final class PerformanceSettings {
     static RenderOptions readRenderOptions(Context context) {
         try {
             String value = new String(renderOptionsFile(context).readFully(), StandardCharsets.US_ASCII);
-            if (value.matches("fsr31:[01]:[0-5](:[01](:[01](:[01]:[01])?)?)?"))
+            if (value.matches("fsr31:[01]:[0-5](:[01](:[01](:[01]:[01](:[01])?)?)?)?"))
                 return new RenderOptions(value.charAt(6) == '1',
                         Math.min(value.charAt(8) - '0', RenderOptions.FSR_PERFORMANCE),
                         value.length() >= 11 && value.charAt(10) == '1',
                         value.length() >= 13 && value.charAt(12) == '1',
-                        value.length() == 17 && value.charAt(14) == '1',
-                        value.length() != 17 || value.charAt(16) == '1');
+                        value.length() >= 17 && value.charAt(14) == '1',
+                        value.length() < 17 || value.charAt(16) == '1',
+                        value.length() < 19 || value.charAt(18) == '1');
             if (value.matches("[01]:[012]")) return new RenderOptions(value.charAt(0) == '1', 0, false, false);
         } catch (IOException | RuntimeException missing) { /* Use the legacy VRS choice on upgrade. */ }
         AtomicFile legacy = new AtomicFile(new File(context.getNoBackupFilesDir(), "performance-scene-vrs"));
@@ -244,7 +248,8 @@ final class PerformanceSettings {
             output = file.startWrite();
             String value = "fsr31:" + (options.sceneVrs ? "1:" : "0:") + options.fsrMode
                     + (options.alternateMirrorDraws ? ":1" : ":0") + (options.originalShadowCulling ? ":1" : ":0")
-                    + (options.adpf ? ":1" : ":0") + (options.recordingAffinity ? ":1" : ":0");
+                    + (options.adpf ? ":1" : ":0") + (options.recordingAffinity ? ":1" : ":0")
+                    + (options.originalObjectCulling ? ":1" : ":0");
             output.write(value.getBytes(StandardCharsets.US_ASCII));
             file.finishWrite(output);
         } catch (IOException failure) {

@@ -405,6 +405,7 @@ private:
     AmdGpu::CbDbExtent CbExtent(u32 index) const;
     AmdGpu::CbDbExtent DbExtent() const;
 
+    const VideoCore::Buffer* ExpandedLightingDepthBounds(u64 bytes);
     void BindBuffers(const Shader::Info& stage, const PreparedStage* prepared,
                      Shader::Backend::Bindings& binding,
                      Shader::PushData& push_data, u32& write_index);
@@ -498,6 +499,7 @@ private:
     VideoCore::TextureCache texture_cache;
     // Host-only expansion: high-resolution tile lists must not overwrite guest allocations.
     std::unordered_map<VAddr, std::unique_ptr<VideoCore::Buffer>> lighting_lists;
+    std::unique_ptr<VideoCore::Buffer> expanded_lighting_depth;
 #ifdef __ANDROID__
     std::unique_ptr<VideoCore::Buffer> empty_light_tiles;
 #endif

@@ -83,7 +83,23 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
         assertEquals(4, PerformanceSettings.readRenderOptions(context).fsrMode);
         assertTrue(PerformanceSettings.readRenderOptions(context).alternateMirrorDraws);
         assertTrue(PerformanceSettings.readRenderOptions(context).originalShadowCulling);
+        assertTrue(PerformanceSettings.readRenderOptions(context).originalObjectCulling);
         assertTrue(PerformanceSettings.readRenderOptions(context).fsrScalesScene());
+        Files.write(context.getNoBackupFilesDir().toPath().resolve("performance-render-options"),
+                "fsr31:1:4:1:1:1:0".getBytes(StandardCharsets.US_ASCII));
+        PerformanceSettings.RenderOptions upgraded = PerformanceSettings.readRenderOptions(context);
+        assertTrue(upgraded.originalObjectCulling);
+        assertTrue(upgraded.adpf);
+        assertFalse(upgraded.recordingAffinity);
+        PerformanceSettings.saveRenderOptions(context,
+                new PerformanceSettings.RenderOptions(true, 4, true, true, true, false, false));
+        PerformanceSettings.RenderOptions comparison = PerformanceSettings.readRenderOptions(context);
+        assertFalse(comparison.originalObjectCulling);
+        assertTrue(comparison.originalShadowCulling);
+        assertTrue(comparison.alternateMirrorDraws);
+        assertTrue(comparison.adpf);
+        assertFalse(comparison.recordingAffinity);
+        assertEquals(4, comparison.fsrMode);
         assertEquals("An earlier preparation snapshot stays immutable", 1080, original.internalHeight);
         Path generation = generation();
         Files.write(generation.resolve("work/prep/android-options.txt"), selected.preparationKey().getBytes(StandardCharsets.US_ASCII));
