@@ -90,14 +90,29 @@ final class GameLibrary {
             throw new IOException("Falha ao ativar o conteúdo aplicado na pasta do jogo");
     }
 
-    void recoverMergedUpdate(PortLog log) throws IOException {
-        Uri finished = PkgMerge.recover(context);
-        if (finished == null) return;
-        publishMergedSelection(finished);
-        try { PkgMerge.finish(context, finished); }
-        catch (IOException | SecurityException cleanup) {
-            log.write("PKG", "Atualização aplicada. Limpeza temporária pendente: " + cleanup.getMessage());
-        }
+    boolean recoverMergedUpdate(PortLog log) throws IOException {
+        return PkgMerge.withLock(context, () -> {
+            PkgInstaller.cleanPreviousStaging(context);
+            Uri finished = PkgMerge.recover(context);
+            if (finished == null) return false;
+            Uri oldBase = folder(BASE), oldUpdate = folder(UPDATE);
+            if (PkgMerge.committedBase(context)) {
+                if (!finished.equals(oldBase)) {
+                    SharedPreferences.Editor change = prefs.edit().putString(BASE, finished.toString()).remove(UPDATE);
+                    rememberSelection(change, oldBase, oldUpdate);
+                    if (!change.commit()) throw new IOException("Não foi possível ativar a instalação.");
+                }
+            } else {
+                publishMergedSelection(finished);
+            }
+            try { PkgMerge.finish(context, finished); }
+            catch (IOException | SecurityException cleanup) {
+                log.write("PKG", "Instalação concluída. Limpeza temporária pendente: " + cleanup.getMessage());
+            }
+            releaseUnusedGrant(oldBase);
+            releaseUnusedGrant(oldUpdate);
+            return true;
+        });
     }
 
     /** Publish a complete base installation or merge a complete update into the active base. */
@@ -113,7 +128,7 @@ final class GameLibrary {
             try (RuntimeFiles base = new RuntimeFiles(context, oldBase, oldBase)) {
                 if (!base.hasFile("game000.dat")) throw new IOException("A pasta selecionada não contém o jogo base");
             }
-            PkgMerge.apply(context, oldBase, result.root, cancelled);
+            PkgMerge.withLock(context, () -> { PkgMerge.apply(context, oldBase, result.root, cancelled); return null; });
             publishMergedSelection(oldBase);
             releaseUnusedGrant(oldUpdate);
             recoverMergedUpdate(log);

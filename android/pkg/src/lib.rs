@@ -264,51 +264,95 @@ impl Drop for StagingGuard {
     }
 }
 
-fn extract_contents(output: &Contents<'_>, destination: &Path, progress: &mut dyn FnMut(u64, u64, &str) -> bool) -> Result<()> {
+fn prepare_staging(destination: &Path) -> Result<StagingGuard> {
     check(destination.is_absolute(), "O destino PKG precisa ser uma pasta privada absoluta.")?;
     let info = fs::symlink_metadata(destination).map_err(|e| io_error("Não foi possível abrir staging", e))?;
     check(info.is_dir() && !info.file_type().is_symlink(), "O staging não é uma pasta válida.")?;
     check(fs::read_dir(destination).map_err(|e| io_error("Não foi possível listar staging", e))?.next().is_none(), "O instalador só escreve em uma nova pasta vazia.")?;
-    let mut guard = StagingGuard { root: destination.to_owned(), keep: false };
+    Ok(StagingGuard { root: destination.to_owned(), keep: false })
+}
+
+fn extract_contents(output: &Contents<'_>, destination: &Path, progress: &mut dyn FnMut(u64, u64, &str) -> bool) -> Result<()> {
+    extract_entries(output, progress, &mut |action, relative| {
+        let path = destination.join(relative);
+        match action {
+            Destination::Directory => {
+                fs::create_dir_all(path).map_err(|e| io_error("Não foi possível criar pasta", e))?;
+                Ok(None)
+            }
+            Destination::Open => {
+                fs::create_dir_all(path.parent().unwrap()).map_err(|e| io_error("Não foi possível criar pasta", e))?;
+                let file = OpenOptions::new().write(true).create_new(true).mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(path)
+                    .map_err(|e| io_error("Não foi possível criar arquivo", e))?;
+                Ok(Some(file))
+            }
+            Destination::Finish => Ok(None),
+        }
+    })?;
+    File::open(destination).and_then(|f| f.sync_all()).map_err(|e| io_error("Falha ao sincronizar staging", e))?;
+    Ok(())
+}
+
+#[repr(i32)]
+enum Destination { Directory, Open, Finish }
+
+type Extract<'a> = dyn FnMut(&Contents<'_>) -> Result<()> + 'a;
+
+fn extract_entries(
+    output: &Contents<'_>,
+    progress: &mut dyn FnMut(u64, u64, &str) -> bool,
+    write: &mut dyn FnMut(Destination, &Path) -> Result<Option<File>>,
+) -> Result<()> {
     let mut completed = 0u64;
     let mut buffer = vec![0u8; 1024 * 1024];
     for directory in &output.directories {
-        fs::create_dir_all(destination.join(directory)).map_err(|e| io_error("Não foi possível criar pasta", e))?;
+        if !progress(completed, output.total, &directory.to_string_lossy()) { return Err(CANCELLED.into()); }
+        write(Destination::Directory, directory)?;
     }
     for (relative, data) in &output.metadata {
         if !progress(completed, output.total, &relative.to_string_lossy()) { return Err(CANCELLED.into()); }
-        let path = destination.join(relative);
-        fs::create_dir_all(path.parent().unwrap()).map_err(|e| io_error("Não foi possível criar sce_sys", e))?;
-        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&path).map_err(|e| io_error("Não foi possível criar metadados", e))?;
+        let mut file = write(Destination::Open, relative)?.ok_or("Descritor de saída ausente.")?;
         file.write_all(data).and_then(|_| file.sync_all()).map_err(|e| io_error("Falha ao gravar metadados", e))?;
+        drop(file);
+        write(Destination::Finish, relative)?;
         completed += data.len() as u64;
     }
     for work in &output.files {
         let name = work.path.to_string_lossy();
         if !progress(completed, output.total, &name) { return Err(CANCELLED.into()); }
-        let path = destination.join(&work.path);
-        fs::create_dir_all(path.parent().unwrap()).map_err(|e| io_error("Não foi possível criar pasta", e))?;
-        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&path).map_err(|e| io_error("Não foi possível criar arquivo", e))?;
+        let mut file = write(Destination::Open, &work.path)?.ok_or("Descritor de saída ausente.")?;
         let mut offset = 0;
         while offset < work.image.len() {
             if !progress(completed, output.total, &name) { return Err(CANCELLED.into()); }
             let n = work.image.read_at(offset, &mut buffer).map_err(|e| io_error("Erro ao ler/descomprimir PFS", e))?;
             check(n > 0 && n as u64 <= work.image.len() - offset, "Arquivo PFS truncado.")?;
-            file.write_all(&buffer[..n]).map_err(|e| io_error("Erro ao gravar arquivo", e))?;
+            file.write_all(&buffer[..n]).map_err(|e| io_error(&format!("Erro ao gravar {name}"), e))?;
             completed += n as u64;
             offset += n as u64;
         }
         file.sync_all().map_err(|e| io_error("Falha ao sincronizar arquivo", e))?;
+        drop(file);
+        write(Destination::Finish, &work.path)?;
     }
-    File::open(destination).and_then(|f| f.sync_all()).map_err(|e| io_error("Falha ao sincronizar staging", e))?;
     if !progress(completed, output.total, "Concluído") { return Err(CANCELLED.into()); }
-    guard.keep = true;
     Ok(())
 }
 
 fn operation(fd: i32, destination: Option<(&Path, &str)>, progress: &mut dyn FnMut(u64, u64, &str) -> bool) -> Result<Plan> {
+    let Some((root, fingerprint)) = destination else { return read_package(fd, None); };
+    let mut staging = None;
+    let extracted = read_package(fd, Some((fingerprint, &mut |output| {
+        staging = Some(prepare_staging(root)?);
+        extract_contents(output, root, progress)
+    })));
+    if let Some(guard) = &mut staging {
+        guard.keep = extracted.is_ok();
+    }
+    extracted
+}
+
+fn read_package(fd: i32, destination: Option<(&str, &mut Extract<'_>)>) -> Result<Plan> {
     let copied = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
     if copied < 0 { return Err(io_error("Descritor PKG inválido", io::Error::last_os_error())); }
     let source = unsafe { File::from_raw_fd(copied) };
@@ -321,13 +365,11 @@ fn operation(fd: i32, destination: Option<(&Path, &str)>, progress: &mut dyn FnM
     let _validated_header = checked_header(&bytes)?;
     let pkg = Pkg::new(&bytes[..]).map_err(|e| error("PKG criptografado não suportado ou corrompido. Use um FPKG extraível do seu dump; chaves retail não são incluídas", e))?;
     let (plan, output) = prepare(&pkg, &bytes, (before.mtime(), before.mtime_nsec()))?;
-    if let Some((root, fingerprint)) = destination {
+    if let Some((fingerprint, extract)) = destination {
         check(fingerprint == plan.fingerprint, "O PKG mudou desde a inspeção. Selecione-o novamente.")?;
-        extract_contents(&output, root, progress)?;
+        extract(&output)?;
         let after = source.metadata().map_err(|e| io_error("Não foi possível revalidar o PKG", e))?;
         if before.len() != after.len() || before.mtime() != after.mtime() || before.mtime_nsec() != after.mtime_nsec() {
-            // This directory is still unpublished; discard only the newly extracted generation.
-            let _cleanup = StagingGuard { root: root.to_owned(), keep: false };
             return Err("O arquivo PKG foi alterado durante a extração.".into());
         }
     }
@@ -363,6 +405,30 @@ pub unsafe extern "C" fn driveclub_pkg_extract(fd: i32, root: *const c_char, fin
             }).unwrap_or(true)
         })
     })).unwrap_or_else(|_| Err("PKG inválido: a extração foi interrompida; a instalação anterior foi preservada.".into())))
+}
+
+pub type FileAction = unsafe extern "C" fn(*mut c_void, i32, *const c_char) -> i32;
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn driveclub_pkg_stream(
+    fd: i32, fingerprint: *const c_char, opaque: *mut c_void, callback: Progress, write: FileAction,
+) -> *mut c_char {
+    response(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        check(!fingerprint.is_null(), "Identificador PKG inválido.")?;
+        let fingerprint = unsafe { CStr::from_ptr(fingerprint) }.to_str().map_err(|_| "Identificador PKG inválido.")?;
+        read_package(fd, Some((fingerprint, &mut |output| {
+            extract_entries(output, &mut |done, total, path| {
+                let path = CString::new(path).unwrap();
+                unsafe { callback(opaque, done, total, path.as_ptr()) }
+            }, &mut |action, path| {
+                let path = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+                let is_open = matches!(action, Destination::Open);
+                let result = unsafe { write(opaque, action as i32, path.as_ptr()) };
+                check(result >= 0, "Falha ao acessar a pasta selecionada.")?;
+                if is_open { Ok(Some(unsafe { File::from_raw_fd(result) })) }
+                else { Ok(None) }
+            })
+        })))
+    })).unwrap_or_else(|_| Err("PKG inválido: a extração foi interrompida.".into())))
 }
 
 #[unsafe(no_mangle)]

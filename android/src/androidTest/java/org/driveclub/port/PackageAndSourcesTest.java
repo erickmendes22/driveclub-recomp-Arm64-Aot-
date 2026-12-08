@@ -158,6 +158,47 @@ public final class PackageAndSourcesTest extends InstrumentationTestCase {
         assertEquals(SAVE, read(save));
     }
 
+    public void testDirectInstallActivatesOnlyAfterExtraction() throws Exception {
+        Path folder = Files.createDirectories(installed.resolve("chosen-folder"));
+        Uri target = Uri.fromFile(folder.toFile());
+        Uri source = fixture("driveclub-base-test.pkg");
+        PkgInstaller.Plan plan = PkgInstaller.inspect(context, source);
+        PkgInstaller.installInto(context, source, plan.fingerprint, target, false, plan.extractedBytes,
+                (done, total, name) -> true);
+        assertNull(library.folder(GameLibrary.BASE));
+        assertTrue(library.recoverMergedUpdate(log));
+        assertEquals(target, library.folder(GameLibrary.BASE));
+        assertEquals(BASE_ARCHIVE, read(folder.resolve("game000.dat")));
+        assertEquals(BASE_EXECUTABLE, read(folder.resolve("eboot.bin")));
+        assertEquals("The chosen directory is the only installed generation", 1L,
+                installedPaths().stream().filter(path -> !path.contains("/")).count());
+        assertEquals(SAVE, read(save));
+        noStaging();
+    }
+
+    public void testDirectUpdateRestoresBaseAfterInvalidEboot() throws Exception {
+        PkgInstaller.Result base = installFixture("driveclub-base-test.pkg", false, "01.00");
+        library.publish(base, log, () -> false);
+        Uri target = library.folder(GameLibrary.BASE);
+        Uri source = fixture("driveclub-update-test.pkg");
+        PkgInstaller.Plan plan = PkgInstaller.inspect(context, source);
+        Set<String> files = installedPaths();
+        try {
+            PkgInstaller.installInto(context, source, plan.fingerprint, target, true, plan.extractedBytes,
+                    (done, total, name) -> true);
+            fail("The synthetic update eboot must fail the build check");
+        } catch (IOException expected) {
+            assertTrue(expected.toString(), expected.getMessage().contains("eboot") ||
+                    expected.getMessage().contains("ELF") || expected.getMessage().contains("SELF"));
+        }
+        assertEquals(files, installedPaths());
+        assertEquals(BASE_EXECUTABLE, read(base.root.resolve("eboot.bin")));
+        assertEquals(BASE_ARCHIVE, read(base.root.resolve("game000.dat")));
+        assertEquals(target, library.folder(GameLibrary.BASE));
+        assertEquals(SAVE, read(save));
+        assertFalse(library.recoverMergedUpdate(log));
+    }
+
     public void testUnifiedFolderNeedsNoSeparateUpdateAndUsesTheSameRuntimeAccess() throws Exception {
         Path merged = Files.createDirectories(installed.resolve("unified-fixture"));
         Files.write(merged.resolve("game000.dat"), BASE_ARCHIVE.getBytes(StandardCharsets.UTF_8));

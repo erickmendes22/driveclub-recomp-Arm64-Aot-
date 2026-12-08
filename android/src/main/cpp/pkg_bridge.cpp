@@ -7,6 +7,8 @@ using PkgProgress = bool (*)(void*, std::uint64_t, std::uint64_t, const char*);
 char* driveclub_pkg_inspect(int fd);
 char* driveclub_pkg_extract(int fd, const char* staging, const char* fingerprint,
                            void* opaque, PkgProgress progress);
+using PkgFileAction = int (*)(void*, int, const char*);
+char* driveclub_pkg_stream(int fd, const char* fingerprint, void* opaque, PkgProgress progress, PkgFileAction write);
 void driveclub_pkg_free(char* result);
 }
 
@@ -47,6 +49,27 @@ bool progress(void* opaque, std::uint64_t done, std::uint64_t total, const char*
     return !callback.env->ExceptionCheck() && keep_going;
 }
 
+struct Stream {
+    Progress progress;
+    jobject output;
+    jmethodID action;
+};
+
+bool streamProgress(void* opaque, std::uint64_t done, std::uint64_t total, const char* path) {
+    return progress(&static_cast<Stream*>(opaque)->progress, done, total, path);
+}
+
+int streamFile(void* opaque, int action, const char* path) {
+    auto& stream = *static_cast<Stream*>(opaque);
+    JNIEnv* env = stream.progress.env;
+    if (env->ExceptionCheck()) return -1;
+    jstring name = utf8(env, path);
+    if (!name) return -1;
+    int result = env->CallIntMethod(stream.output, stream.action, static_cast<jint>(action), name);
+    env->DeleteLocalRef(name);
+    return env->ExceptionCheck() ? -1 : result;
+}
+
 jstring result(JNIEnv* env, char* data) {
     jstring output = nullptr;
     if (!env->ExceptionCheck() && data) output = utf8(env, data);
@@ -81,5 +104,27 @@ extern "C" JNIEXPORT jstring JNICALL Java_org_driveclub_port_PkgInstaller_extrac
     char* extracted = driveclub_pkg_extract(fd, path, identity, &callback, progress);
     env->ReleaseStringUTFChars(fingerprint, identity);
     env->ReleaseStringUTFChars(staging, path);
+    return result(env, extracted);
+}
+
+
+extern "C" JNIEXPORT jstring JNICALL Java_org_driveclub_port_PkgInstaller_streamNative(
+        JNIEnv* env, jclass, jint fd, jstring fingerprint, jobject listener, jobject output) {
+    if (!fingerprint || !listener || !output) return nullptr;
+    Stream stream{{env, listener, nullptr}, output, nullptr};
+    jclass listenerClass = env->GetObjectClass(listener);
+    if (!listenerClass) return nullptr;
+    stream.progress.update = env->GetMethodID(listenerClass, "update", "(JJLjava/lang/String;)Z");
+    env->DeleteLocalRef(listenerClass);
+    if (!stream.progress.update) return nullptr;
+    jclass outputClass = env->GetObjectClass(output);
+    if (!outputClass) return nullptr;
+    stream.action = env->GetMethodID(outputClass, "access", "(ILjava/lang/String;)I");
+    env->DeleteLocalRef(outputClass);
+    if (!stream.action) return nullptr;
+    const char* identity = env->GetStringUTFChars(fingerprint, nullptr);
+    if (!identity) return nullptr;
+    char* extracted = driveclub_pkg_stream(fd, identity, &stream, streamProgress, streamFile);
+    env->ReleaseStringUTFChars(fingerprint, identity);
     return result(env, extracted);
 }
