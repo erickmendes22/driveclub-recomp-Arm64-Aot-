@@ -175,7 +175,8 @@ public:
 
 private:
     bool RefreshGraphicsKey(PipelineSelection& sel);
-    bool RefreshGraphicsStages(PipelineSelection& sel);
+    bool RefreshGraphicsStages(PipelineSelection& sel,
+                               const Shader::ShaderParams* fragment_metadata = nullptr);
     bool RefreshComputeKey();
 
     void DumpShader(std::span<const u32> code, u64 hash, Shader::HwStage stage, size_t perm_idx,

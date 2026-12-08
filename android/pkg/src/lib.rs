@@ -1,6 +1,6 @@
 //! JNI-facing, transactional PS4 FPKG extraction using the pinned Orbis parsers.
 //! Input is a borrowed SAF descriptor. No package copy or executable subprocess is used.
-use memmap2::MmapOptions;
+use memmap2::{Mmap, MmapOptions};
 use orbis_pfs::{directory::{DirEntry, Directory}, image::Image, pfsc::PfscImage};
 use orbis_pkg::{entry::{EntryId, PkgEntry}, header::PkgHeader, EntryDataError, Pkg};
 use serde::Serialize;
@@ -301,7 +301,7 @@ fn extract_contents(output: &Contents<'_>, destination: &Path, progress: &mut dy
 #[repr(i32)]
 enum Destination { Directory, Open, Finish }
 
-type Extract<'a> = dyn FnMut(&Contents<'_>) -> Result<()> + 'a;
+type Extract<'a> = dyn FnMut(&Contents<'_>, &Mmap) -> Result<()> + 'a;
 
 fn extract_entries(
     output: &Contents<'_>,
@@ -346,7 +346,7 @@ fn extract_entries(
 fn operation(fd: i32, destination: Option<(&Path, &str)>, progress: &mut dyn FnMut(u64, u64, &str) -> bool) -> Result<Plan> {
     let Some((root, fingerprint)) = destination else { return read_package(fd, None); };
     let mut staging = None;
-    let extracted = read_package(fd, Some((fingerprint, &mut |output| {
+    let extracted = read_package(fd, Some((fingerprint, &mut |output, _| {
         staging = Some(prepare_staging(root)?);
         extract_contents(output, root, progress)
     })));
@@ -371,7 +371,7 @@ fn read_package(fd: i32, destination: Option<(&str, &mut Extract<'_>)>) -> Resul
     let (plan, output) = prepare(&pkg, &bytes, (before.mtime(), before.mtime_nsec()))?;
     if let Some((fingerprint, extract)) = destination {
         check(fingerprint == plan.fingerprint, "O PKG mudou desde a inspeção. Selecione-o novamente.")?;
-        extract(&output)?;
+        extract(&output, &bytes)?;
         let after = source.metadata().map_err(|e| io_error("Não foi possível revalidar o PKG", e))?;
         if before.len() != after.len() || before.mtime() != after.mtime() || before.mtime_nsec() != after.mtime_nsec() {
             return Err("O arquivo PKG foi alterado durante a extração.".into());
@@ -419,8 +419,16 @@ pub unsafe extern "C" fn driveclub_pkg_stream(
     response(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         check(!fingerprint.is_null(), "Identificador PKG inválido.")?;
         let fingerprint = unsafe { CStr::from_ptr(fingerprint) }.to_str().map_err(|_| "Identificador PKG inválido.")?;
-        read_package(fd, Some((fingerprint, &mut |output| {
+        read_package(fd, Some((fingerprint, &mut |output, source| {
+            const RELEASE_INTERVAL: u64 = 64 * 1024 * 1024;
+            let mut next_release = RELEASE_INTERVAL;
             extract_entries(output, &mut |done, total, path| {
+                if done >= next_release {
+                    // The map is read-only and backed by the unchanged source file. Release
+                    // resident pages between reads; later accesses fault back into that file.
+                    unsafe { libc::madvise(source.as_ptr().cast_mut().cast(), source.len(), libc::MADV_DONTNEED) };
+                    next_release = done + RELEASE_INTERVAL;
+                }
                 let path = CString::new(path).unwrap();
                 unsafe { callback(opaque, done, total, path.as_ptr()) }
             }, &mut |action, path| {

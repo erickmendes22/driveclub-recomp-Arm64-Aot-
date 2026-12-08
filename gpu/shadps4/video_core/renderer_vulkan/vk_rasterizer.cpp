@@ -166,7 +166,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     compare_draw_batches = !batch_override && draw_batch_limit != GraphicsCompat::ReferenceDrawBatch;
     const char* batch_boundaries = std::getenv("BB_ANDROID_BATCH_BOUNDARIES");
     batch_at_render_boundary =
-        compare_draw_batches && batch_boundaries && batch_boundaries[0] == '1';
+        compare_draw_batches && (!batch_boundaries || batch_boundaries[0] != '0');
     const char* reuse_draw_bindings = std::getenv("BB_ANDROID_REUSE_DRAW_BINDINGS");
     cache_graphics_bindings = !reuse_draw_bindings || reuse_draw_bindings[0] != '0';
     android_material_sets = GraphicsCompat::AndroidMaterialTextureSets(
@@ -3191,9 +3191,17 @@ void Rasterizer::ApplySceneVrs(const GraphicsPipeline& pipeline, const RenderSta
     const auto& depth = Regs().depth_control;
     // Use coarse shading on opaque scene geometry. The HUD, postprocessing,
     // alpha-tested foliage, blended surfaces and shader side effects stay 1x1.
-    const bool eligible = pipeline.AllowsCoarseShading() && !attachment_feedback_loop && depth.depth_enable &&
-        depth.depth_write_enable && state.depth_stencil_attachment.has_depth &&
-        state.width >= 960 && state.height >= 540 && std::popcount(key.mrt_mask & 0x7f) >= 3 &&
+    const bool scaled_scene = GraphicsCompat::IsScaledVrsScene(
+        state.width, state.height, VideoCore::PlannedRenderHeight(), drive_aa->Upscaling(),
+        fg_depth && db_desc.first == fg_depth);
+    const bool opaque_gbuffer = depth.depth_enable && depth.depth_write_enable &&
+                                state.depth_stencil_attachment.has_depth &&
+                                std::popcount(key.mrt_mask & 0x7f) >= 3;
+    if (scaled_scene && opaque_gbuffer) {
+        GraphicsForensics::Note(GraphicsForensics::Event::SceneVrsScaledCandidate);
+    }
+    const bool eligible = pipeline.AllowsCoarseShading() && !attachment_feedback_loop &&
+        opaque_gbuffer && (scaled_scene || (state.width >= 960 && state.height >= 540)) &&
         key.num_samples == 1 && key.depth_samples == 1 &&
         key.logic_op == AmdGpu::ColorControl::LogicOp::Copy &&
         std::ranges::none_of(std::span{key.blend_controls}.first(key.num_color_attachments),
@@ -3203,6 +3211,9 @@ void Rasterizer::ApplySceneVrs(const GraphicsPipeline& pipeline, const RenderSta
     const u32 rate = eligible ? 2 : 1;
     if (eligible) {
         GraphicsForensics::Note(GraphicsForensics::Event::SceneVrsDraw);
+        if (scaled_scene) {
+            GraphicsForensics::Note(GraphicsForensics::Event::SceneVrsScaledDraw);
+        }
     }
     const u64 epoch = scheduler.GraphicsBindingEpoch();
     if (fragment_rate_epoch == epoch && recorded_fragment_rate == rate) {

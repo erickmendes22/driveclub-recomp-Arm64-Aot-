@@ -26,6 +26,7 @@ enum Phase {
     GuestUploads,
     StencilTransfer,
     DepthTransfer,
+    ShaderMetadata,
     PhaseCount,
 };
 

@@ -21,6 +21,13 @@ constexpr bool AndroidMaterialTextureSets(const char* env, std::string_view mode
     return env ? env[0] != '0' : model == "Adreno (TM) 840";
 }
 inline constexpr std::uint32_t ReferenceDrawBatch = 96;
+constexpr bool IsScaledVrsScene(unsigned width, unsigned height, int planned_height,
+                                bool upscaling, bool scene_depth) {
+    return upscaling && scene_depth && planned_height > 0 &&
+           height == static_cast<unsigned>(planned_height) && width >= 640 && height >= 360 &&
+           width * 9 + 100 >= height * 16 && height * 16 + 100 >= width * 9;
+}
+
 constexpr std::uint32_t DefaultDrawBatch(std::string_view model, bool android = AndroidBuild) {
     return android && model == "Adreno (TM) 840" ? 256 : ReferenceDrawBatch;
 }

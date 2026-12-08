@@ -24,7 +24,7 @@ enum class Event : std::size_t {
     Depth32SampleQueued, Depth32SampleChecked, Depth32SampleMismatch, Depth32TextureBound,
     DrawBatchFlush, DrawBatchPassSplit, Depth32LinearReuse, Depth32VisibleTiling,
     DrawBatchBoundaryFlush, DrawPipelineBindReused, DrawVertexLayoutReused,
-    DrawVertexStreamsReused, DrawIndexBindReused, SceneVrsDraw, DepthFragmentStageOmitted, Count
+    DrawVertexStreamsReused, DrawIndexBindReused, SceneVrsDraw, DepthFragmentStageOmitted, SceneVrsScaledDraw, SceneVrsScaledCandidate, Count
 };
 inline constexpr std::array<const char*, static_cast<std::size_t>(Event::Count)> Names{
     "image_absent","image_unreadable","image_size_mismatch","image_ambiguous",
@@ -40,7 +40,7 @@ inline constexpr std::array<const char*, static_cast<std::size_t>(Event::Count)>
     "draw_batch_flush","draw_batch_pass_split","depth32_linear_reuse","depth32_visible_tiling",
     "draw_batch_boundary_flush","draw_pipeline_bind_reused","draw_vertex_layout_reused",
     "draw_vertex_streams_reused","draw_index_bind_reused","scene_vrs_2x2_draws",
-    "depth_fragment_stage_omitted"
+    "depth_fragment_stage_omitted","scene_vrs_scaled_draws","scene_vrs_scaled_candidates"
 };
 inline std::array<std::atomic<std::uint64_t>, Names.size()> Counts{};
 inline std::uint64_t Note(Event event) noexcept {

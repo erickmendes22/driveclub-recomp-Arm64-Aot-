@@ -427,7 +427,10 @@ const GraphicsPipeline* PipelineCache::TryPreparedPipeline(const PreparedDraw& p
         if (!pgm || !pgm->Address<u32*>()) {
             return nullptr;
         }
-        const auto params = AmdGpu::GetParams(*pgm);
+        const auto params = [&] {
+            [[maybe_unused]] BbAndroidPerf::Scope<BbAndroidPerf::ShaderMetadata> timing;
+            return AmdGpu::GetShaderMetadata(*pgm);
+        }();
         if (params.hash != stage.hash) {
             return nullptr;
         }
@@ -598,20 +601,27 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
             bc.color_dst_factor == AmdGpu::BlendControl::BlendFactor::DstColor;
     }
 
-    // Compile and bind shader stages
-    if (!RefreshGraphicsStages(sel)) {
-        return false;
-    }
-    // Native fragment ownership is available after the ordinary first pass.
-    // Three-target vehicle parts keep broad producers; other materials retain
-    // the pre-integration five-target/selective path.
-    const auto* motion_ps = sel.infos[static_cast<u32>(Shader::SwStage::Fragment)];
-    const bool vehicle_motion = motion_ps && VehicleMotionScope::VehicleProgram(motion_ps->pgm_hash);
     static const bool force_all_motion =
         VehicleMotionScope::ExplicitAll(std::getenv("BB_OBJECT_MOTION_ALL"));
-    motion_possible = VehicleMotionScope::Admission(motion_bound_targets, vehicle_motion,
-                                                  force_all_motion, motion_possible);
+    std::optional<Shader::ShaderParams> fragment_metadata;
     if (motion_possible) {
+        constexpr u32 fs = static_cast<u32>(HwStage::Fragment);
+        const auto* ps = regs.ProgramForStage(fs);
+        if (regs.stage_enable.IsStageEnabled(fs) && ps && ps->Address<u32*>()) {
+            [[maybe_unused]] BbAndroidPerf::Scope<BbAndroidPerf::ShaderMetadata> timing;
+            fragment_metadata = AmdGpu::GetShaderMetadata(*ps);
+        }
+        const bool known_vehicle = fragment_metadata &&
+            VehicleMotionScope::VehicleProgram(fragment_metadata->hash);
+        sel.motion = VehicleMotionScope::Broad(known_vehicle, force_all_motion);
+    }
+    const auto* fragment_params = fragment_metadata ? &*fragment_metadata : nullptr;
+    if (!RefreshGraphicsStages(sel, fragment_params)) {
+        return false;
+    }
+    // Only selective materials need the ordinary vertex metadata to test for
+    // a bone palette. Broad vehicle variants already have their final stages.
+    if (!sel.motion && VehicleMotionScope::Admission(motion_bound_targets, false, false, motion_possible)) {
         const auto* vs = sel.infos[static_cast<u32>(Shader::SwStage::Vertex)];
         if (vs) {
             // Shaders with a bone palette (motion_history.h). Small skeletons (weapons,
@@ -649,11 +659,7 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
                             sel.motion ? "ON " : "off", sizes.c_str());
             }
         }
-        // Positive vehicle ownership admits rigid parts without a bone palette.
-        if (VehicleMotionScope::Broad(vehicle_motion, force_all_motion)) {
-            sel.motion = true;
-        }
-        if (sel.motion && !RefreshGraphicsStages(sel)) {
+        if (sel.motion && !RefreshGraphicsStages(sel, fragment_params)) {
             return false;
         }
     }
@@ -730,7 +736,8 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
     return true;
 }
 
-bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
+bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel,
+                                           const Shader::ShaderParams* fragment_metadata) {
     const auto& regs = (*sel.regs);
     auto& key = sel.graphics_key;
     sel.fetch_program = nullptr;
@@ -753,7 +760,13 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
             return false;
         }
 
-        const auto params = AmdGpu::GetParams(*pgm);
+        const auto params = [&] {
+            if (stage_in == HwStage::Fragment && fragment_metadata) {
+                return *fragment_metadata;
+            }
+            [[maybe_unused]] BbAndroidPerf::Scope<BbAndroidPerf::ShaderMetadata> timing;
+            return AmdGpu::GetShaderMetadata(*pgm);
+        }();
         std::tie(sel.infos[stage_out_idx], sel.modules[stage_out_idx],
                  key.stage_hashes[stage_out_idx]) =
             GetProgram(sel, stage_in, stage_out, params, binding);
@@ -853,7 +866,7 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
 
 bool PipelineCache::RefreshComputeKey() {
     Shader::Backend::Bindings binding{};
-    const auto cs_params = AmdGpu::GetParams(*sel.compute_program);
+    const auto cs_params = AmdGpu::GetShaderMetadata(*sel.compute_program);
     std::tie(sel.infos[0], sel.modules[0], compute_key.value) =
         GetProgram(sel, HwStage::Compute, SwStage::Compute, cs_params, binding);
     return true;
@@ -862,6 +875,7 @@ bool PipelineCache::RefreshComputeKey() {
 std::pair<vk::ShaderModule, u64> PipelineCache::CompileModule(
     Shader::Info& info, Shader::RuntimeInfo runtime_info, const std::span<const u32>& code,
     size_t perm_idx, Shader::Backend::Bindings& binding) {
+    Common::OrderedGuestReads::Before(code.data(), code.size_bytes());
     LOG_INFO(Render_Vulkan, "Compiling {} shader {:#x} {}", info.hw_stage, info.pgm_hash,
              perm_idx != 0 ? "(permutation)" : "");
     DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");

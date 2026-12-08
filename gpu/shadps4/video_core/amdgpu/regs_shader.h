@@ -251,17 +251,24 @@ static constexpr const BinaryInfo& SearchBinaryInfo(const u32* code) {
     UNREACHABLE_MSG("Shader binary info not found.");
 }
 
-static constexpr Shader::ShaderParams GetParams(const auto& sh) {
+// The binary header is enough to find a previously translated shader. Code
+// bytes can remain unordered until a caller needs to read the instructions.
+static constexpr Shader::ShaderParams GetShaderMetadata(const auto& sh) {
     const auto* code = sh.template Address<u32*>();
     const auto& bininfo = SearchBinaryInfo(code);
-    if (!std::is_constant_evaluated()) {
-        Common::OrderedGuestReads::Before(code, bininfo.length);
-    }
     return {
         .user_data = sh.user_data,
         .code = std::span{code, bininfo.length / sizeof(u32)},
         .hash = bininfo.shader_hash,
     };
+}
+
+static constexpr Shader::ShaderParams GetParams(const auto& sh) {
+    auto params = GetShaderMetadata(sh);
+    if (!std::is_constant_evaluated()) {
+        Common::OrderedGuestReads::Before(params.code.data(), params.code.size_bytes());
+    }
+    return params;
 }
 
 } // namespace AmdGpu

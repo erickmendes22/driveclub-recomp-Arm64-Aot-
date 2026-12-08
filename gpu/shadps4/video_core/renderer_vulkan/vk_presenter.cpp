@@ -218,7 +218,7 @@ public:
         constexpr std::array phase_labels{
             "graphics_lookup", "compute_lookup", "draw_packet", "targets", "resources",
             "rendering", "draw_pipe_drain", "draw_pipe_park", "recorder_join", "guest_upload_wait",
-            "stencil_transfer_cpu", "depth_transfer_cpu",
+            "stencil_transfer_cpu", "depth_transfer_cpu", "shader_metadata",
         };
         constexpr std::array wait_labels{
             "other", "guest_buffer_read", "guest_fault_read", "ahead", "finish",
@@ -417,6 +417,12 @@ void ReportDrawBudget(Scheduler& scheduler, u32 batch_limit,
     static auto previous_forced_flushes = forced_flushes;
     static auto previous_pass_splits = pass_splits;
     static auto previous_boundary_flushes = boundary_flushes;
+    const u64 vrs_draws = GraphicsForensics::Read(Event::SceneVrsDraw);
+    const u64 vrs_scaled_draws = GraphicsForensics::Read(Event::SceneVrsScaledDraw);
+    const u64 vrs_scaled_candidates = GraphicsForensics::Read(Event::SceneVrsScaledCandidate);
+    static auto previous_vrs_draws = vrs_draws;
+    static auto previous_vrs_scaled_draws = vrs_scaled_draws;
+    static auto previous_vrs_scaled_candidates = vrs_scaled_candidates;
     const u64 depth_copies = GraphicsForensics::Read(Event::Depth32Copy);
     const u64 depth_reuses = GraphicsForensics::Read(Event::Depth32LinearReuse);
     const u64 depth_visible = GraphicsForensics::Read(Event::Depth32VisibleTiling);
@@ -535,6 +541,13 @@ void ReportDrawBudget(Scheduler& scheduler, u32 batch_limit,
     std::printf("PERF_GPU_BOUNDARY frames=%u disjoint_skips=%llu continued_after_clear=%llu\n",
                 frames, static_cast<unsigned long long>(disjoint_boundaries - previous_disjoint_boundaries),
                 static_cast<unsigned long long>(continued_clears - previous_continued_clears));
+    std::printf("PERF_VRS frames=%u draws=%llu scaled_draws=%llu scaled_candidates=%llu\n", frames,
+                static_cast<unsigned long long>(vrs_draws - previous_vrs_draws),
+                static_cast<unsigned long long>(vrs_scaled_draws - previous_vrs_scaled_draws),
+                static_cast<unsigned long long>(vrs_scaled_candidates - previous_vrs_scaled_candidates));
+    previous_vrs_draws = vrs_draws;
+    previous_vrs_scaled_draws = vrs_scaled_draws;
+    previous_vrs_scaled_candidates = vrs_scaled_candidates;
     if (const u64 fsr_samples = samples(Work::Fsr31Dispatch)) {
         std::printf("PERF_FSR31 frames=%u samples=%llu gpu_ms_per_sample=%.3f\n", frames,
                     static_cast<unsigned long long>(fsr_samples), sample_ms(Work::Fsr31Dispatch));
