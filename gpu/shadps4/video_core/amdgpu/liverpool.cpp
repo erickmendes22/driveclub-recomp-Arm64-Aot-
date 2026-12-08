@@ -785,10 +785,23 @@ void Liverpool::ApplyGraphicsRegisterPacket(Regs& regs, const PM4Header* header,
                                              RegDirty* dirty, bool hash) {
     const u32 count = header->type3.NumWords();
     const auto* payload = reinterpret_cast<const u32*>(header + 2);
-    const auto mark = [&](u32 word, u32 words) {
-        if (dirty) {
-            dirty->Mark(word, words);
+    const auto write_registers = [&](u32 word, u32 words) {
+        auto* target = regs.reg_array.data() + word;
+        const size_t bytes = words * sizeof(u32);
+        // Short, unchanged writes do not dirty the 128-byte block shared
+        // with the recorder. The PM4 packet still participates in the checksum.
+        if (dirty && words <= 8 && std::memcmp(target, payload, bytes) == 0) {
+#ifdef __ANDROID__
+            static thread_local u32 skipped = 0;
+            if (++skipped == 256) {
+                BbAndroidPerf::unchanged_register_writes.fetch_add(skipped, std::memory_order_relaxed);
+                skipped = 0;
+            }
+#endif
+            return;
         }
+        std::memcpy(target, payload, bytes);
+        if (dirty) dirty->Mark(word, words);
     };
     const auto mark_field = [&](const auto& field) {
         if (dirty) {
@@ -805,16 +818,12 @@ void Liverpool::ApplyGraphicsRegisterPacket(Regs& regs, const PM4Header* header,
         break;
     case PM4ItOpcode::SetConfigReg: {
         const auto* set_data = reinterpret_cast<const PM4CmdSetData*>(header);
-        std::memcpy(&regs.reg_array[Regs::ConfigRegWordOffset + set_data->reg_offset], payload,
-                    (count - 1) * sizeof(u32));
-        mark(Regs::ConfigRegWordOffset + set_data->reg_offset, count - 1);
+        write_registers(Regs::ConfigRegWordOffset + set_data->reg_offset, count - 1);
         break;
     }
     case PM4ItOpcode::SetContextReg: {
         const auto* set_data = reinterpret_cast<const PM4CmdSetData*>(header);
-        std::memcpy(&regs.reg_array[Regs::ContextRegWordOffset + set_data->reg_offset], payload,
-                    (count - 1) * sizeof(u32));
-        mark(Regs::ContextRegWordOffset + set_data->reg_offset, count - 1);
+        write_registers(Regs::ContextRegWordOffset + set_data->reg_offset, count - 1);
         break;
     }
     case PM4ItOpcode::SetShReg: {
@@ -822,17 +831,13 @@ void Liverpool::ApplyGraphicsRegisterPacket(Regs& regs, const PM4Header* header,
         // The compute program range goes to the queue's cs_state, not to regs.
         if (!(set_data->reg_offset >= 0x200 &&
               set_data->reg_offset <= (0x200 + sizeof(ComputeProgram) / 4))) {
-            std::memcpy(&regs.reg_array[Regs::ShRegWordOffset + set_data->reg_offset], payload,
-                        (count - 1) * sizeof(u32));
-            mark(Regs::ShRegWordOffset + set_data->reg_offset, count - 1);
+            write_registers(Regs::ShRegWordOffset + set_data->reg_offset, count - 1);
         }
         break;
     }
     case PM4ItOpcode::SetUconfigReg: {
         const auto* set_data = reinterpret_cast<const PM4CmdSetData*>(header);
-        std::memcpy(&regs.reg_array[Regs::UconfigRegWordOffset + set_data->reg_offset], payload,
-                    (count - 1) * sizeof(u32));
-        mark(Regs::UconfigRegWordOffset + set_data->reg_offset, count - 1);
+        write_registers(Regs::UconfigRegWordOffset + set_data->reg_offset, count - 1);
         break;
     }
     case PM4ItOpcode::IndexType:

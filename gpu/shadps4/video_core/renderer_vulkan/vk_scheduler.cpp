@@ -350,7 +350,7 @@ void Scheduler::BeginRendering(const RenderState& new_state, [[maybe_unused]] u6
         const auto colors = std::span{new_state.color_attachments}.first(new_state.num_color_attachments);
         const bool depth_atlas = colors.empty() && target.image && target.image_view &&
             target.has_depth && new_state.width == 2048 && new_state.height == 4096;
-        const bool gbuffer = colors.size() == 3 && target.has_depth &&
+        const bool gbuffer = colors.size() == 3 && *draw_scissor != full_area && target.has_depth &&
             ((new_state.width == 768 && new_state.height == 512) ||
              (new_state.width == 640 && new_state.height == 360)) &&
             std::ranges::all_of(colors, [](const RenderAttachment& color) {

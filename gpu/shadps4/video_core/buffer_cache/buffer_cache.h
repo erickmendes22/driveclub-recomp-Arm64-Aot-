@@ -188,9 +188,6 @@ public:
     /// GPU-modified ranges of the readback windows it wrote that the guest read recently into staging. A guest
     /// read then waits for that submission only, not for everything recorded until the read fault.
     void RecordEarlyReadbacks(u64 tick);
-#ifdef __ANDROID__
-    bool HasLatencySensitiveReadback() const;
-#endif
     /// bbport: the draw or dispatch whose bindings were stamped is recorded (Rasterizer::ResetBindings).
     void NoteBindingsRecorded() {
         unrecorded_windows.clear();
@@ -374,7 +371,6 @@ private:
         u64 tick{};
     };
     std::array<SubmittedReadback, 4096> submitted_readbacks{};
-    std::array<u64, 4096> latency_sensitive_reads{};
     u64 SubmittedReadbackTick(VAddr window, VAddr arena_base, u64 size) const;
 #endif
     /// bbport: windows stamped by bindings whose draw/dispatch is not recorded yet. A submission made

@@ -48,7 +48,7 @@ inline std::atomic<std::uint64_t> label_producer_yields{};
 inline std::atomic<std::uint64_t> ordered_alias_copies{}, alias_scratch_bytes_avoided{};
 inline std::atomic<std::uint64_t> disjoint_render_boundaries{}, contiguous_clear_passes{};
 inline std::atomic<std::uint64_t> color_area_candidates{}, color_area_passes{},
-    color_area_reopens{}, color_area_pixels_excluded{}, descriptor_writes_reused{};
+    color_area_reopens{}, color_area_pixels_excluded{}, descriptor_template_draws{};
 inline std::atomic<std::uint64_t> depth_atlas_area_candidates{}, depth_atlas_area_passes{},
     depth_atlas_area_reopens{}, depth_atlas_pixels_excluded{}, depth_fragment_bindings_elided{};
 inline std::array<Counter, static_cast<unsigned>(MemoryWait::Count)> memory_waits;
@@ -60,7 +60,7 @@ inline ReadbackVolume sync_readback_direct, sync_readback_staging;
 inline ReadbackVolume prefetched_readback;
 inline std::atomic<std::uint64_t> prefetched_readback_hits{}, prefetched_readback_waits{};
 inline std::atomic<std::uint64_t> readback_submitted_reused{}, readback_forced_submit{},
-    readback_large_misses{}, readback_priority_submits{};
+    readback_large_misses{}, unchanged_register_writes{};
 inline std::atomic<std::uint64_t> pm4_write_faults_avoided{};
 inline std::atomic<std::uint64_t> deferred_compute{};
 inline std::atomic<std::uint64_t> range_order_scopes{};

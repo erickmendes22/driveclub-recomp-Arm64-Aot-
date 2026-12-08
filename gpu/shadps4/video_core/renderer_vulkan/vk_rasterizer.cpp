@@ -2407,12 +2407,8 @@ void Rasterizer::FlushLongBatch() {
     // has already drained its work, submit promptly rather than starve it.
     const bool previous_busy = can_extend && open_pass && batch_draws == interval &&
                                tick > 1 && !scheduler.IsFree(tick - 1);
-    const bool extend = GraphicsCompat::ExtendDrawBatch(interval, batch_draws, can_extend,
-                                                       open_pass, previous_busy);
-    const bool readback_pending = extend && buffer_cache.HasLatencySensitiveReadback();
-    if (readback_pending) {
-        BbAndroidPerf::readback_priority_submits.fetch_add(1, std::memory_order_relaxed);
-    } else if (extend) {
+    if (GraphicsCompat::ExtendDrawBatch(interval, batch_draws, can_extend, open_pass,
+                                        previous_busy)) {
         if (batch_draws == interval) {
             BbAndroidPerf::draw_batch_extensions.fetch_add(1, std::memory_order_relaxed);
         }

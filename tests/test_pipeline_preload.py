@@ -243,7 +243,7 @@ def main():
     loader = body(read("vk_pipeline_serialization.cpp"),
                   "bool PipelineCache::LoadPipelineStage(")
     graphics = body(read("vk_graphics_pipeline.cpp"),
-                    "void GraphicsPipeline::BuildDescSetLayout(").split("uses_push_descriptors")[0]
+                    "GraphicsPipeline::BuildDescSetLayout(").split("uses_push_descriptors")[0]
     # Locate the binding loop directly, ending before Vulkan object creation.
     compute_src = read("vk_compute_pipeline.cpp")
     compute = compute_src[compute_src.index("    u32 binding{};"):

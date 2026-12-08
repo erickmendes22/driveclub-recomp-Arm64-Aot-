@@ -114,7 +114,8 @@ public:
                          u32 step_rate_1) const;
 
 private:
-    void BuildDescSetLayout(bool preloading,
+    using LayoutBindings = boost::container::small_vector<vk::DescriptorSetLayoutBinding, 32>;
+    LayoutBindings BuildDescSetLayout(bool preloading,
                             const PipelineImageBindingCounts* image_binding_counts);
 
 private:

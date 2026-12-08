@@ -38,22 +38,6 @@ namespace Vulkan {
 class Instance;
 #ifdef __ANDROID__
 class AndroidQueueTiming;
-struct GraphicsResourceMemo {
-    struct Descriptor {
-        u32 binding{};
-        vk::DescriptorType type{};
-        vk::DescriptorImageInfo image{};
-        vk::DescriptorBufferInfo buffer{};
-        vk::BufferView texel{};
-        bool operator==(const Descriptor&) const = default;
-    };
-    std::array<Descriptor, 64> descriptors;
-    std::array<std::byte, 128> constants;
-    vk::PipelineLayout layout{};
-    u64 epoch{};
-    u32 count{};
-    bool constants_valid{};
-};
 #endif
 
 struct RenderAttachment {
@@ -843,10 +827,6 @@ public:
         return current_cmdbuf;
     }
 
-#ifdef __ANDROID__
-    GraphicsResourceMemo& ResourceMemo() { return graphics_resources; }
-#endif
-
     [[nodiscard]] u64 GraphicsBindingEpoch() const {
         return graphics_binding_epoch;
     }
@@ -1110,7 +1090,6 @@ private:
     std::jthread priority_pending_ops_thread;
     RenderState render_state;
 #ifdef __ANDROID__
-    GraphicsResourceMemo graphics_resources;
     struct DepthAreaReopen {
         vk::ImageView view{};
         vk::Rect2D area{};

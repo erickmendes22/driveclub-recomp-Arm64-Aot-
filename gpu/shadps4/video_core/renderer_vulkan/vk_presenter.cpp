@@ -575,11 +575,12 @@ void ReportDrawBudget(Scheduler& scheduler, u32 batch_limit,
                 "reopens=%llu pixels_excluded=%llu\n", frames,
                 take(BbAndroidPerf::color_area_candidates), take(BbAndroidPerf::color_area_passes),
                 take(BbAndroidPerf::color_area_reopens), take(BbAndroidPerf::color_area_pixels_excluded));
-    std::printf("PERF_RESOURCE_REUSE frames=%u descriptor_writes=%llu\n", frames,
-                take(BbAndroidPerf::descriptor_writes_reused));
-    std::printf("PERF_READBACK_PRIORITY frames=%u reused_submits=%llu forced_submits=%llu "
-                "priority_submits=%llu\n", frames, take(BbAndroidPerf::readback_submitted_reused),
-                take(BbAndroidPerf::readback_forced_submit), take(BbAndroidPerf::readback_priority_submits));
+    std::printf("PERF_DESCRIPTOR_TEMPLATE frames=%u draws=%llu\n", frames,
+                take(BbAndroidPerf::descriptor_template_draws));
+    std::printf("PERF_READBACK_SUBMIT frames=%u reused_submits=%llu forced_submits=%llu\n", frames,
+                take(BbAndroidPerf::readback_submitted_reused), take(BbAndroidPerf::readback_forced_submit));
+    std::printf("PERF_PM4_REGISTERS frames=%u identical_writes_skipped=%llu\n", frames,
+                take(BbAndroidPerf::unchanged_register_writes));
     std::printf("PERF_VRS frames=%u draws=%llu scaled_draws=%llu scaled_candidates=%llu\n", frames,
                 static_cast<unsigned long long>(vrs_draws - previous_vrs_draws),
                 static_cast<unsigned long long>(vrs_scaled_draws - previous_vrs_scaled_draws),

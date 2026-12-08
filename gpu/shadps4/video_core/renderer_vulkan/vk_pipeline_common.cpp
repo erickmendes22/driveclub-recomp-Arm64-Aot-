@@ -2,8 +2,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <chrono>
-#include <cstdlib>
-#include <cstring>
 #include <thread>
 #include <memory>
 #include <span>
@@ -45,90 +43,36 @@ bool RetryPipelineCreation(vk::Result result, u32 attempt, const char* kind, con
 }
 
 
-#ifdef __ANDROID__
-namespace {
-void ReuseDescriptorWrites(GraphicsResourceMemo& memo, Pipeline::DescriptorWrites& writes) {
-    if (writes.size() > memo.descriptors.size()) {
-        memo.count = 0;
-        return;
-    }
-    for (size_t i = 0; i < writes.size(); ++i) {
-        const auto& write = writes[i];
-        const unsigned pointers = unsigned(write.pBufferInfo != nullptr) +
-            unsigned(write.pImageInfo != nullptr) + unsigned(write.pTexelBufferView != nullptr);
-        if (write.pNext || write.descriptorCount != 1 || write.dstArrayElement || pointers != 1 ||
-            (i && writes[i - 1].dstBinding >= write.dstBinding)) {
-            memo.count = 0;
-            return;
-        }
-    }
-    const auto previous_count = memo.count;
-    memo.count = u32(writes.size());
-    size_t changed = 0;
-    for (size_t i = 0; i < writes.size(); ++i) {
-        const auto& write = writes[i];
-        GraphicsResourceMemo::Descriptor descriptor{.binding = write.dstBinding,
-                                                    .type = write.descriptorType};
-        if (write.pBufferInfo) descriptor.buffer = *write.pBufferInfo;
-        else if (write.pImageInfo) descriptor.image = *write.pImageInfo;
-        else descriptor.texel = *write.pTexelBufferView;
-        if (i >= previous_count || descriptor != memo.descriptors[i]) {
-            memo.descriptors[i] = descriptor;
-            writes[changed++] = write;
-        }
-    }
-    if (const size_t reused = writes.size() - changed) {
-        BbAndroidPerf::descriptor_writes_reused.fetch_add(reused, std::memory_order_relaxed);
-        writes.resize(changed);
-    }
-}
-} // namespace
-#endif
-
 void Pipeline::BindResources(DescriptorWrites& set_writes,
                              const Shader::PushData& push_data) const {
     const auto bind_point =
         IsCompute() ? vk::PipelineBindPoint::eCompute : vk::PipelineBindPoint::eGraphics;
     const auto stage_flags = IsCompute() ? vk::ShaderStageFlagBits::eCompute : AllGraphicsStageBits;
     const vk::PipelineLayout layout = *pipeline_layout;
-    bool record_constants = true;
-#ifdef __ANDROID__
-    static const bool reuse = [] {
-        const char* setting = std::getenv("BB_ANDROID_RESOURCE_REUSE");
-        return !setting || setting[0] != '0';
-    }();
-    if (reuse && !IsCompute()) {
-        auto& memo = scheduler.ResourceMemo();
-        const auto epoch = scheduler.GraphicsBindingEpoch();
-        if (memo.layout != layout || memo.epoch != epoch) {
-            memo.layout = layout;
-            memo.epoch = epoch;
-            memo.count = 0;
-            memo.constants_valid = false;
-        }
-        static_assert(sizeof(push_data) <= sizeof(memo.constants));
-        record_constants = !memo.constants_valid ||
-            std::memcmp(memo.constants.data(), &push_data, sizeof(push_data)) != 0;
-        if (record_constants) {
-            std::memcpy(memo.constants.data(), &push_data, sizeof(push_data));
-            memo.constants_valid = true;
-        }
-        if (uses_push_descriptors) {
-            ReuseDescriptorWrites(memo, set_writes);
-        }
-    }
-#endif
-    if (record_constants) {
-        scheduler.Record([layout, stage_flags, push_data](vk::CommandBuffer cmdbuf) {
-            cmdbuf.pushConstants(layout, stage_flags, 0u, sizeof(push_data), &push_data);
-        });
-    }
+    scheduler.Record([layout, stage_flags, push_data](vk::CommandBuffer cmdbuf) {
+        cmdbuf.pushConstants(layout, stage_flags, 0u, sizeof(push_data), &push_data);
+    });
 
     // Bind descriptor set.
     if (set_writes.empty()) {
         return;
     }
 
+#ifdef __ANDROID__
+    if (descriptor_template) {
+        GraphicsPushTemplatePlan::Payload payload;
+        if (descriptor_template_plan.Pack(set_writes, payload)) {
+            const auto data = scheduler.RecordData(std::span<const GraphicsPushTemplatePlan::Slot>{
+                payload.data(), descriptor_template_plan.count});
+            const auto update = *descriptor_template;
+            scheduler.Record([layout, update, data](vk::CommandBuffer cmdbuf) {
+                cmdbuf.pushDescriptorSetWithTemplateKHR(update, layout, 0, data.data());
+            });
+            BbAndroidPerf::descriptor_template_draws.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+#endif
     if (uses_push_descriptors) {
         if (!scheduler.IsRecordingDeferred()) {
             scheduler.Record([&](vk::CommandBuffer cmdbuf) {

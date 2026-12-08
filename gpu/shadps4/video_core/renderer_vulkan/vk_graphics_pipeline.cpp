@@ -40,7 +40,7 @@ GraphicsPipeline::GraphicsPipeline(
       fetch_shader{std::move(fetch_shader_)} {
     const vk::Device device = instance.GetDevice();
     std::ranges::copy(infos, stages.begin());
-    BuildDescSetLayout(preloading, image_binding_counts);
+    [[maybe_unused]] const auto layout_bindings = BuildDescSetLayout(preloading, image_binding_counts);
     const auto debug_str = GetDebugString();
 
     const vk::PushConstantRange push_constants = {
@@ -246,6 +246,42 @@ GraphicsPipeline::GraphicsPipeline(
     if (omit_depth_fragment) {
         omits_fragment_stage = true;
         GraphicsForensics::Note(GraphicsForensics::Event::DepthFragmentStageOmitted);
+    }
+    static const bool use_descriptor_template = [] {
+        const char* value = std::getenv("BB_ANDROID_DESCRIPTOR_TEMPLATE");
+        return !value || value[0] != '0';
+    }();
+    if (uses_push_descriptors && use_descriptor_template &&
+        VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdPushDescriptorSetWithTemplateKHR &&
+        VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateDescriptorUpdateTemplate) {
+        std::array<GraphicsPushTemplatePlan::Entry, GraphicsPushTemplatePlan::MaxDescriptors> entries;
+        auto active = std::span{layout_bindings};
+        if (omit_depth_fragment) {
+            const auto first_used = std::ranges::find_if(active, [](const auto& binding) {
+                return binding.stageFlags != vk::ShaderStageFlagBits::eFragment;
+            });
+            active = active.subspan(std::distance(active.begin(), first_used));
+        }
+        const auto count = GraphicsPushTemplatePlan::Build(active, entries);
+        if (count) {
+            const vk::DescriptorUpdateTemplateCreateInfo update{
+                .descriptorUpdateEntryCount = static_cast<u32>(count),
+                .pDescriptorUpdateEntries = entries.data(),
+                .templateType = vk::DescriptorUpdateTemplateType::ePushDescriptorsKHR,
+                .pipelineBindPoint = vk::PipelineBindPoint::eGraphics,
+                .pipelineLayout = *pipeline_layout,
+                .set = 0,
+            };
+            auto [result, created] = device.createDescriptorUpdateTemplateUnique(update);
+            if (result == vk::Result::eSuccess) {
+                descriptor_template = std::move(created);
+                descriptor_template_plan.count = count;
+                descriptor_template_plan.first_binding = active.front().binding;
+                for (size_t i = 0; i < count; ++i) {
+                    descriptor_template_plan.types[i] = active[i].descriptorType;
+                }
+            }
+        }
     }
 #endif
     if (fragment && !omit_depth_fragment) {
@@ -519,7 +555,7 @@ template void GraphicsPipeline::GetVertexInputs(
     VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT>& divisors,
     VertexInputs<AmdGpu::Buffer>& guest_buffers, u32 step_rate_0, u32 step_rate_1) const;
 
-void GraphicsPipeline::BuildDescSetLayout(
+GraphicsPipeline::LayoutBindings GraphicsPipeline::BuildDescSetLayout(
     bool preloading, const PipelineImageBindingCounts* image_binding_counts) {
     boost::container::small_vector<vk::DescriptorSetLayoutBinding, 32> bindings;
     u32 binding{};
@@ -585,6 +621,7 @@ void GraphicsPipeline::BuildDescSetLayout(
     ASSERT_MSG(layout_result == vk::Result::eSuccess,
                "Failed to create graphics descriptor set layout: {}", vk::to_string(layout_result));
     desc_layout = std::move(layout);
+    return bindings;
 }
 
 } // namespace Vulkan

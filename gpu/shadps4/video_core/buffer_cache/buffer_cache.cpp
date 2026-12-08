@@ -485,10 +485,6 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
     if (mapped && !submitted_tick) {
         scheduler.RequestHostReadBarrier();
     }
-    if (!submitted_tick && size == READBACK_WINDOW_SIZE && device_addr % size == 0) {
-        const auto slot = (device_addr / size) & 4095;
-        latency_sensitive_reads[slot] = scheduler.CurrentTick();
-    }
 #else
     constexpr bool mapped = false, verify = false;
 #endif
@@ -1130,9 +1126,6 @@ void BufferCache::InvalidateEarlyReadbacks(VAddr address, u64 size) {
 
 void BufferCache::NoteReadbackDemand(VAddr window) {
     const u64 slot = (window / READBACK_WINDOW_SIZE) & 4095;
-#ifdef __ANDROID__
-    if (hot_window[slot] != window) latency_sensitive_reads[slot] = 0;
-#endif
     hot_window[slot] = window;
     hot_tick[slot] = scheduler.CurrentTick();
 }
@@ -1168,17 +1161,6 @@ static bool PrioritizeReadback() {
         return !setting || setting[0] != '0';
     }();
     return enabled;
-}
-
-bool BufferCache::HasLatencySensitiveReadback() const {
-    if (!early_readback || !early_binding_guard || !PrioritizeReadback()) return false;
-    const auto tick = scheduler.CurrentTick();
-    return std::ranges::any_of(early_pending, [&](VAddr window) {
-        const auto slot = (window / READBACK_WINDOW_SIZE) & 4095;
-        return hot_window[slot] == window && latency_sensitive_reads[slot] &&
-               tick - latency_sensitive_reads[slot] < 64 &&
-               std::ranges::find(unrecorded_windows, window) == unrecorded_windows.end();
-    });
 }
 
 u64 BufferCache::SubmittedReadbackTick(VAddr window, VAddr arena_base, u64 size) const {
