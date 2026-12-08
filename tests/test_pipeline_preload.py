@@ -27,6 +27,7 @@ def body(text, signature):
 STUBS = r'''
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -58,6 +59,12 @@ struct DescriptorSetLayoutBinding {
 }
 namespace AmdGpu { struct Buffer {}; }
 namespace Shader {
+namespace Backend {
+struct Bindings {
+    u32 unified{}, buffer{}, user_data{};
+    bool operator==(const Bindings&) const = default;
+};
+}
 enum class HwStage { Fragment, Vertex, Compute };
 enum class SwStage { Fragment, Vertex, Compute };
 struct RuntimeInfo {
@@ -71,6 +78,10 @@ struct ImageResource {
 };
 struct BufferResource { AmdGpu::Buffer GetSharp(const Info&) const { return {}; } };
 struct Info {
+    struct UserDataMask {
+        u32 mask{};
+        u32 NumRegs() const noexcept { return std::popcount(mask); }
+    } ud_mask;
     HwStage hw_stage{};
     SwStage sw_stage{};
     u64 pgm_hash{};
@@ -162,6 +173,7 @@ int main() {
         shader.hw_stage = compute ? Shader::HwStage::Compute : Shader::HwStage::Fragment;
         shader.sw_stage = compute ? Shader::SwStage::Compute : Shader::SwStage::Fragment;
         shader.pgm_hash = 0x12345678;
+        shader.ud_mask.mask = 0b101101;
         shader.buffers.resize(2);
         shader.samplers.resize(1);
         shader.images = {{2, true}, {1, false}};
@@ -185,9 +197,17 @@ int main() {
                 vertex.hw_stage = Shader::HwStage::Vertex;
                 vertex.sw_stage = Shader::SwStage::Vertex;
                 vertex.buffers.resize(1);
-                cold = GraphicsLayout({&shader, &vertex, nullptr}, false, nullptr);
+                Shader::Backend::Bindings cold_fragment_end{}, warm_fragment_end{};
+                cold = GraphicsLayout({&shader, &vertex, nullptr}, false, nullptr,
+                                      cold_fragment_end);
                 warm = GraphicsLayout({shared_info, &vertex, nullptr}, true,
-                                      &cache.sel.image_binding_counts);
+                                      &cache.sel.image_binding_counts, warm_fragment_end);
+                if (test_fragment_binding_end) {
+                    Check(cold_fragment_end == Shader::Backend::Bindings{levels + 4, 2, 4},
+                          "fragment offsets preserve descriptor, buffer and user-data slots");
+                    Check(warm_fragment_end == cold_fragment_end,
+                          "preload preserves selected fragment offsets for omitted stages");
+                }
                 Check(warm.back().binding == levels + 4,
                       "later graphics stage starts after selected mip-array binding range");
             }
@@ -229,7 +249,8 @@ def main():
     compute = compute_src[compute_src.index("    u32 binding{};"):
                           compute_src.index("    const vk::PushConstantRange push_constants")]
     generated = STUBS + "\nbool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) {" + loader + "}\n"
-    generated += "Layout GraphicsLayout(std::array<const Shader::Info*, 3> stages, bool preloading, const PipelineImageBindingCounts* image_binding_counts) {" + graphics + "return bindings;}\n"
+    generated += "constexpr bool test_fragment_binding_end = " + ("true" if "fragment_binding_end." in graphics else "false") + ";\n"
+    generated += "Layout GraphicsLayout(std::array<const Shader::Info*, 3> stages, bool preloading, const PipelineImageBindingCounts* image_binding_counts, Shader::Backend::Bindings& fragment_binding_end) {" + graphics + "return bindings;}\n"
     generated += "Layout ComputeLayout(const Shader::Info* info, bool preloading, std::span<const u32> image_binding_counts) {" + compute + "return bindings;}\n"
     generated += TEST
     with tempfile.TemporaryDirectory(prefix="driveclub-preload-") as directory:
