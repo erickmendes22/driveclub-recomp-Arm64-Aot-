@@ -21,3 +21,9 @@ hook 0x574d79 5 regs skip resume=0x574d7e
 # Shutdown hooks: never patch the compiled image or generate guest trampolines.
 hook 0xea24d0 1 regs
 hook 0x7d6e7b 5 regs skip resume=0x7d6e80
+# ViewportQuality Boolean results, when configured at game launch.
+hook 0x610b35 3 regs
+hook 0x610b88 3 regs
+hook 0x611a1f 3 regs
+hook 0x610dcd 3 regs
+hook 0x610e41 3 regs

@@ -79,7 +79,14 @@ final class PerformanceSettings {
             throw new IOException("Não foi possível salvar as opções de desempenho");
     }
 
-    /** Include every patch option; a HUD preference never invalidates a game generation. */
+    /** Options that affect the prepared executable. */
+    String compilerKey() {
+        int timingPatch = frameMode == VARIABLE ? UNLOCKED : frameMode;
+        return new PerformanceSettings(timingPatch, internalHeight, outputHeight, disableMotionBlur, 60,
+                disablePhotomodeProcessing, freePhotomodeCamera, BuildConfig.CPU_AOT ? 0 : graphicsPatches).preparationKey();
+    }
+
+    /** Complete profile that the runtime reads when starting a game. */
     String preparationKey() {
         return (graphicsPatches == 0 ? PATCH_SCHEMA : graphicsPatches > 7 ? EXTENDED_GRAPHICS_PATCH_SCHEMA : GRAPHICS_PATCH_SCHEMA)
                 + "\nframe_mode=" + frameMode + "\ninternal_height=" + internalHeight

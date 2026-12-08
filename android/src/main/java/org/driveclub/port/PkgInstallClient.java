@@ -65,9 +65,7 @@ final class PkgInstallClient {
                         .putExtra(PkgInstallService.REPLY, session.reply)
                         .putExtra(PkgInstallService.SOURCE, source.toString())
                         .putExtra(PkgInstallService.TARGET, target.toString())
-                        .putExtra(PkgInstallService.FINGERPRINT, plan.fingerprint)
-                        .putExtra(PkgInstallService.UPDATE, plan.isUpdate)
-                        .putExtra(PkgInstallService.TOTAL, plan.extractedBytes);
+                        .putExtra(PkgInstallService.PACKAGE_PLAN, plan.encoded);
                 context.startForegroundService(service);
             }
         } catch (RuntimeException failure) {

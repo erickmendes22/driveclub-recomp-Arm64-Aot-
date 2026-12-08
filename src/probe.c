@@ -80,6 +80,7 @@ static size_t page_size;
 #include "runtime_resource_entry.inc"
 #ifdef DRIVECLUB_ANDROID_AOT
 #include "runtime_aot_gpu_hooks.inc"
+#include "runtime_aot_effects.inc"
 #endif
 /* flags bit 0: the module starts when the game loads it (BBPROBE6), see runtime_start_linked_module. */
 typedef struct { uint64_t base, size, init, tls_address, tls_memsz, tls_filesz, tls_module, flags; char name[32]; int started, starting, start_failed; int32_t start_result; } LinkedModule;
@@ -1885,7 +1886,12 @@ int main(int argc, char **argv) {
     if (!cpu_only) camera_patch_install();
     if (!cpu_only) horizon_lock_install();
 #else
-    if (!cpu_only) aot_install_gpu_hooks(size);
+    if (!cpu_only) {
+        aot_install_gpu_hooks(size);
+        const char *effect_mask = getenv("BB_AOT_EFFECTS");
+        if (effect_mask && !aot_install_effect_hooks(image, size, (unsigned)strtoul(effect_mask, NULL, 10)))
+            fail("the selected Driveclub effect patch does not match this prepared executable");
+    }
     aot_install_masked_moves();
     resource_entry_install();
     puts("AOT: static patches and native hook slots active");

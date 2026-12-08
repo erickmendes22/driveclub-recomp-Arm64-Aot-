@@ -110,28 +110,25 @@ final class PkgInstaller {
         }
     }
 
-    static Plan installInto(Context context, Uri source, String fingerprint, Uri target, boolean update,
-                            long expectedBytes, Progress progress) throws IOException {
+    static Plan installInto(Context context, Uri source, Plan plan, Uri target,
+                            Progress progress) throws IOException {
         load();
         return PkgMerge.withLock(context, () -> {
+            cleanPreviousStaging(context);
             if (PkgMerge.recover(context) != null)
                 throw new IOException("A instalação anterior ainda precisa ser ativada.");
-            if (update) {
-                try (RuntimeFiles files = new RuntimeFiles(context, target, target)) {
-                    if (!files.hasFile("game000.dat")) throw new IOException("A pasta ativa não contém o jogo base.");
-                }
-            }
-            try (PkgMerge.Transaction destination = new PkgMerge.Transaction(context, target, !update);
+            if (plan.isUpdate) checkBaseRegion(context, target, plan.titleId);
+            try (PkgMerge.Transaction destination = new PkgMerge.Transaction(context, target, !plan.isUpdate);
                  ParcelFileDescriptor fd = open(context, source)) {
                 boolean[] checkedSpace = {false};
-                Plan installed = response(streamNative(fd.getFd(), fingerprint, progress, (action, path) -> {
+                Plan installed = response(streamNative(fd.getFd(), plan.fingerprint, progress, (action, path) -> {
                     RuntimeFiles.checked(path);
                     switch (action) {
                         case 0: destination.mkdir(path); return 0;
                         case 1:
                             try (ParcelFileDescriptor output = destination.openFile(path)) {
                                 if (!checkedSpace[0]) {
-                                    checkDestination(context, output, expectedBytes);
+                                    checkDestination(context, output, plan.extractedBytes);
                                     checkedSpace[0] = true;
                                 }
                                 return output.detachFd();
@@ -140,17 +137,38 @@ final class PkgInstaller {
                         default: throw new IOException("Operação de gravação PKG inválida.");
                     }
                 }));
-                if (!"CUSA00093".equals(installed.titleId) || installed.isUpdate != update)
+                if (!plan.titleId.equals(installed.titleId) || installed.isUpdate != plan.isUpdate)
                     throw new IOException("O tipo de PKG mudou. Selecione o arquivo novamente.");
                 if (!progress.update(installed.extractedBytes, installed.extractedBytes, "Validando os arquivos instalados…"))
                     throw new CancelledException();
-                if (update) destination.verifyUpdate(context, target);
+                if (plan.isUpdate) destination.verifyUpdate(context, target);
                 if (!progress.update(installed.extractedBytes, installed.extractedBytes, "Concluindo a instalação…"))
                     throw new CancelledException();
                 destination.commit();
                 return installed;
             }
         });
+    }
+
+    private static void checkBaseRegion(Context context, Uri target, String updateTitle) throws IOException {
+        System.loadLibrary("driveclub_android");
+        try (RuntimeFiles files = new RuntimeFiles(context, target, target)) {
+            if (!files.hasFile("game000.dat")) throw new IOException("A pasta ativa não contém o jogo base.");
+            String path = files.hasFile("sce_sys/param.sfo") ? "sce_sys/param.sfo" : "param.sfo";
+            if (!files.hasFile(path)) throw new IOException("A pasta do jogo base precisa de param.sfo para conferir a região da atualização.");
+            try (ParcelFileDescriptor fd = files.openDescriptor(path)) {
+                if (fd.getStatSize() < 0 || fd.getStatSize() > 65536)
+                    throw new IOException("param.sfo do jogo base inválido ou maior que 64 KiB.");
+                String baseTitle = LocalGame.sfoTitleNative("/proc/self/fd/" + fd.getFd());
+                if (!updateTitle.equals(baseTitle))
+                    throw new IOException("A atualização " + updateTitle + " exige um jogo base da mesma região. Região da pasta ativa: "
+                            + (baseTitle.isEmpty() ? "não identificada" : baseTitle) + ".");
+            }
+        }
+    }
+
+    static boolean supportsTitle(String titleId) {
+        return "CUSA00003".equals(titleId) || "CUSA00093".equals(titleId);
     }
 
     private static void checkDestination(Context context, ParcelFileDescriptor output, long expectedBytes) throws IOException {
@@ -223,7 +241,7 @@ final class PkgInstaller {
         }
     }
 
-    static void cleanPreviousStaging(Context context) throws IOException {
+    private static void cleanPreviousStaging(Context context) throws IOException {
         Path installed = context.getNoBackupFilesDir().toPath().resolve("driveclub/installed");
         if (Files.isDirectory(installed)) cleanInterrupted(installed);
     }

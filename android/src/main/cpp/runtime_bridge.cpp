@@ -56,6 +56,10 @@ int configure_performance(const std::string& prepared, jint fsr_mode) {
         setenv("BB_AA_SCALE", fsr_scales[fsr_mode], 1) ||
         setenv("BB_UPSCALER", "none", 1) || setenv("BB_FRAME_GEN", "off", 1)) return errno;
     std::printf("GPU_FSR31 mode=%s\n", fsr_mode ? fsr_scales[fsr_mode] : "off");
+#ifdef DRIVECLUB_ANDROID_AOT
+    const auto effects = std::to_string(options.graphics_patches);
+    if (setenv("BB_AOT_EFFECTS", effects.c_str(), 1)) return errno;
+#endif
     const auto cap = std::to_string(options.FrameLimit());
     // Explicitly set the limit and matching game timing patch. Merely ignoring
     // the guest flip rate changes simulation speed. Intro pacing remains active

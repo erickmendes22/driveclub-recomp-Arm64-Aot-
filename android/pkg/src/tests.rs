@@ -22,6 +22,18 @@ fn install(file: &File, plan: &Plan, root: &Path) -> Result<Plan> {
 }
 
 #[test]
+fn accepts_european_base_and_full_update() {
+    let temp = Temp::new();
+    for update in [false, true] {
+        let path = temp.0.join(if update { "eu-update.pkg" } else { "eu-base.pkg" });
+        let file = write_fixture(&path, Options { title: "CUSA00003", update, ..Options::default() }).unwrap();
+        let plan = inspect(&file).unwrap();
+        assert_eq!(plan.title_id, "CUSA00003");
+        assert_eq!(plan.is_update, update);
+    }
+}
+
+#[test]
 fn encrypted_signed_compressed_pkg_round_trip() {
     let temp = Temp::new(); let source = write_fixture(&temp.0.join("base.pkg"), Options::default()).unwrap();
     let encoded = driveclub_pkg_inspect(source.as_raw_fd());

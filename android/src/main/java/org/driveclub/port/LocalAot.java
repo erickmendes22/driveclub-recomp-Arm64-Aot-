@@ -27,11 +27,11 @@ import org.json.JSONObject;
 /** Local, no-TSO ARM64 preparation. Compiled units and working shards remain app-private. */
 final class LocalAot {
     private static final String DIGEST = "[a-f0-9]{64}";
-    private static final String READY = "aot-ready-v44";
+    private static final String READY = "aot-ready-v45";
     private static final String LIBRARY = "libdriveclubaot.so";
     private static final String COMPILER_VERSION = "3-tlou-string";
     // The ARM64 optimization level is part of the prepared library's identity.
-    private static final int AOT_CACHE_REVISION = 44;
+    private static final int AOT_CACHE_REVISION = 45;
     private static final String[] BUNDLE = {
         "helpers-aarch64.o", "libbbcpu-stub.so", "libm.so", "libclang_rt.builtins-aarch64-android.a"
     };

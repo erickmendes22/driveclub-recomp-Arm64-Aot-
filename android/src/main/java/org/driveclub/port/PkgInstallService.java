@@ -25,8 +25,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /** Keeps native PKG reading and extraction outside the launcher process. */
 public final class PkgInstallService extends Service {
     static final int INSPECT = 1, CANCEL = 2, PLAN = 3, PROGRESS = 4, DONE = 5, FAILED = 6;
-    static final String SOURCE = "source", TARGET = "target", FINGERPRINT = "fingerprint",
-            UPDATE = "update", REPLY = "reply", TEXT = "text", DONE_BYTES = "done", TOTAL = "total";
+    static final String SOURCE = "source", TARGET = "target", PACKAGE_PLAN = "package-plan",
+            REPLY = "reply", TEXT = "text", DONE_BYTES = "done", TOTAL = "total";
     private static final String CHANNEL = "driveclub-pkg";
     private static final int NOTIFICATION = 62;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
@@ -73,9 +73,7 @@ public final class PkgInstallService extends Service {
         Messenger reply = (Messenger) command.getParcelableExtra(REPLY);
         Uri source = Uri.parse(command.getStringExtra(SOURCE));
         Uri target = Uri.parse(command.getStringExtra(TARGET));
-        String fingerprint = command.getStringExtra(FINGERPRINT);
-        boolean update = command.getBooleanExtra(UPDATE, false);
-        long expectedBytes = command.getLongExtra(TOTAL, 0);
+        String encodedPlan = command.getStringExtra(PACKAGE_PLAN);
         NotificationManager notifications = getSystemService(NotificationManager.class);
         notifications.createNotificationChannel(new NotificationChannel(CHANNEL, "Instalação do Driveclub",
                 NotificationManager.IMPORTANCE_LOW));
@@ -97,7 +95,7 @@ public final class PkgInstallService extends Service {
             String response;
             try {
                 long[] last = {-1000};
-                PkgInstaller.Plan plan = PkgInstaller.installInto(this, source, fingerprint, target, update, expectedBytes,
+                PkgInstaller.Plan plan = PkgInstaller.installInto(this, source, PkgInstaller.response(encodedPlan), target,
                         (done, total, path) -> {
                             if (cancelled.get() || Thread.currentThread().isInterrupted()) return false;
                             long now = SystemClock.elapsedRealtime();

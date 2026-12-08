@@ -242,6 +242,9 @@ void GraphicsEffects(const std::vector<PatchEntry>& catalogue) {
     AndroidPerformance::Options runtime;
     assert(AndroidPerformance::Parse(key, runtime) && runtime.graphics_patches == mask);
     const auto selected = AndroidPatchSelection(synthetic, options);
+    auto aot = options;
+    aot.native_aot = true;
+    assert(AndroidPatchSelection(synthetic, aot).empty());
     for (size_t i = 0; i < std::size(names); ++i) assert(Named(selected, names[i]) == bool(mask & (1 << i)));
     const auto writes = Decode(CompilePatches(selected, nullptr, self, image_size, true));
     assert(writes.size() == selected.size());

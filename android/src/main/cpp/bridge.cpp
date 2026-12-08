@@ -35,6 +35,15 @@ Java_org_driveclub_port_PortActivity_inspect(JNIEnv* env, jclass, jbyteArray byt
 }
 
 extern "C" JNIEXPORT jstring JNICALL
+Java_org_driveclub_port_LocalGame_sfoTitleNative(JNIEnv* env, jclass, jstring path) {
+    const char* raw = env->GetStringUTFChars(path, nullptr);
+    if (!raw) return nullptr;
+    const std::string title = SfoField(raw, "TITLE_ID");
+    env->ReleaseStringUTFChars(path, raw);
+    return env->NewStringUTF(title.c_str());
+}
+
+extern "C" JNIEXPORT jstring JNICALL
 Java_org_driveclub_port_LocalGame_ebootBuildNative(JNIEnv* env, jclass, jstring path) {
     const char* raw = env->GetStringUTFChars(path, nullptr);
     if (!raw) return nullptr;

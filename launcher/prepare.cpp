@@ -1071,11 +1071,15 @@ std::vector<PatchEntry> AndroidPatchSelection(const std::vector<PatchEntry>& lis
   if (options.disable_motion_blur) selected.push_back(require("Disable motion blur and depth of field"));
   if (options.disable_photomode_processing) selected.push_back(require("Disable Photomode Processing"));
   if (options.free_photomode_camera) selected.push_back(require("Remove Photomode Camera Limits"));
-  if (options.graphics_patches & 1) selected.push_back(require("Disable screen-space reflections"));
-  if (options.graphics_patches & 2) selected.push_back(require("Disable heat haze"));
-  if (options.graphics_patches & 4) selected.push_back(require("Disable the additional FXAA pass"));
-  if (options.graphics_patches & 8) selected.push_back(require("Disable lens dust"));
-  if (options.graphics_patches & 16) selected.push_back(require("Disable ambient occlusion volumes"));
+  // Android AOT registers the verified effect selectors when launching the game.
+  // FEX and the desktop patcher still apply the original executable writes.
+  if (!options.native_aot) {
+    if (options.graphics_patches & 1) selected.push_back(require("Disable screen-space reflections"));
+    if (options.graphics_patches & 2) selected.push_back(require("Disable heat haze"));
+    if (options.graphics_patches & 4) selected.push_back(require("Disable the additional FXAA pass"));
+    if (options.graphics_patches & 8) selected.push_back(require("Disable lens dust"));
+    if (options.graphics_patches & 16) selected.push_back(require("Disable ambient occlusion volumes"));
+  }
   return selected;
 }
 

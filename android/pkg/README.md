@@ -6,7 +6,7 @@ executes an extracted helper binary. See `vendor/SOURCE.md` for the source pin
 and licenses; registry dependencies are pinned by `Cargo.lock`.
 
 `PkgInstaller.inspect(Context, Uri)` validates the read-only SAF file descriptor,
-package header, title `CUSA00093`, PARAM.SFO, supported patch flags, RSA key
+package header, titles `CUSA00003` and `CUSA00093`, PARAM.SFO, supported patch flags, RSA key
 envelopes, encrypted outer PFS, compressed PFSC container, inner PFS tree and
 output paths. `install` rechecks the selection fingerprint, extracts into a
 unique empty private staging directory. Base packages are published by an

@@ -161,9 +161,10 @@ public final class PackageAndSourcesTest extends InstrumentationTestCase {
     public void testDirectInstallActivatesOnlyAfterExtraction() throws Exception {
         Path folder = Files.createDirectories(installed.resolve("chosen-folder"));
         Uri target = Uri.fromFile(folder.toFile());
-        Uri source = fixture("driveclub-base-test.pkg");
+        Uri source = fixture("driveclub-eu-base-test.pkg");
         PkgInstaller.Plan plan = PkgInstaller.inspect(context, source);
-        PkgInstaller.installInto(context, source, plan.fingerprint, target, false, plan.extractedBytes,
+        assertEquals("CUSA00003", plan.titleId);
+        PkgInstaller.installInto(context, source, plan, target,
                 (done, total, name) -> true);
         assertNull(library.folder(GameLibrary.BASE));
         assertTrue(library.recoverMergedUpdate(log));
@@ -173,6 +174,16 @@ public final class PackageAndSourcesTest extends InstrumentationTestCase {
         assertEquals("The chosen directory is the only installed generation", 1L,
                 installedPaths().stream().filter(path -> !path.contains("/")).count());
         assertEquals(SAVE, read(save));
+        Uri update = fixture("driveclub-update-test.pkg");
+        try {
+            PkgInstaller.installInto(context, update, PkgInstaller.inspect(context, update), target,
+                    (done, total, name) -> true);
+            fail("A US update must not modify a European base");
+        } catch (IOException expected) {
+            assertTrue(expected.toString(), expected.getMessage().contains("mesma região"));
+        }
+        assertEquals(BASE_EXECUTABLE, read(folder.resolve("eboot.bin")));
+        assertFalse(Files.exists(folder.resolve("update-only.bin")));
         noStaging();
     }
 
@@ -184,7 +195,7 @@ public final class PackageAndSourcesTest extends InstrumentationTestCase {
         PkgInstaller.Plan plan = PkgInstaller.inspect(context, source);
         Set<String> files = installedPaths();
         try {
-            PkgInstaller.installInto(context, source, plan.fingerprint, target, true, plan.extractedBytes,
+            PkgInstaller.installInto(context, source, plan, target,
                     (done, total, name) -> true);
             fail("The synthetic update eboot must fail the build check");
         } catch (IOException expected) {

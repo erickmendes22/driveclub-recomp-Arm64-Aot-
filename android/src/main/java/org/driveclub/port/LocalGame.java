@@ -4,9 +4,12 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.ParcelFileDescriptor;
+import android.util.AtomicFile;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Comparator;
@@ -20,6 +23,7 @@ final class LocalGame {
                                                 int outputHeight, boolean disableMotionBlur, int variableFpsLimit,
                                                 boolean disablePhotomodeProcessing, boolean freePhotomodeCamera,
                                                 int graphicsPatches, Progress progress);
+    static native String sfoTitleNative(String path);
     static native String ebootBuildNative(String path) throws IOException;
     private static final String[] MODULES = {"sce_module/libc.prx", "sce_module/libSceFios2.prx", "libtbb.prx",
             "libfmod.prx", "libfmodstudio.prx", "iksemelGNMm.prx", "logiWheel.prx", "oskGNMm.prx"};
@@ -41,7 +45,7 @@ final class LocalGame {
 
     private static String sourceStamp(Context context, Uri base, Uri update, PerformanceSettings settings) throws IOException {
         StringBuilder stamp = new StringBuilder().append(BuildConfig.VERSION_CODE).append('\n')
-                .append(base).append('\n').append(update).append('\n').append(settings.preparationKey());
+                .append(base).append('\n').append(update).append('\n').append(settings.compilerKey());
         try (RuntimeFiles baseFiles = new RuntimeFiles(context, base, base);
              RuntimeFiles updateFiles = new RuntimeFiles(context, update, update)) {
             String[] inputs = {"game000.dat", "eboot.bin", "sce_sys/param.sfo", "param.sfo"};
@@ -57,12 +61,36 @@ final class LocalGame {
         return stamp.toString();
     }
 
-    static boolean complete(Path generation, PerformanceSettings settings) {
+    private static boolean hasArtifacts(Path generation) {
         for (String name : new String[]{"boot-linked.bin", "content.bin", "patches.bin"})
             if (!Files.isRegularFile(generation.resolve("work/prep").resolve(name))) return false;
-        if (!Files.isRegularFile(generation.resolve("update/sce_sys/param.sfo"))) return false;
-        try { return LocalAot.available(generation) && settings.samePatches(PerformanceSettings.readPrepared(generation)); }
+        return Files.isRegularFile(generation.resolve("update/sce_sys/param.sfo")) && LocalAot.available(generation);
+    }
+
+    static boolean complete(Path generation, PerformanceSettings settings) {
+        try { return hasArtifacts(generation) && settings.samePatches(PerformanceSettings.readPrepared(generation)); }
         catch (IOException invalid) { return false; }
+    }
+
+    private static boolean refreshRuntimeProfile(Path generation, PerformanceSettings settings, PortLog log) throws IOException {
+        if (!hasArtifacts(generation)) return false;
+        PerformanceSettings prepared;
+        try { prepared = PerformanceSettings.readPrepared(generation); }
+        catch (IOException invalid) { return false; }
+        if (!prepared.compilerKey().equals(settings.compilerKey())) return false;
+        if (!prepared.samePatches(settings)) {
+            AtomicFile file = new AtomicFile(generation.resolve("work/prep/android-options.txt").toFile());
+            FileOutputStream output = file.startWrite();
+            try {
+                output.write(settings.preparationKey().getBytes(StandardCharsets.US_ASCII));
+                file.finishWrite(output);
+            } catch (IOException failure) {
+                file.failWrite(output);
+                throw failure;
+            }
+            log.write("Desempenho", "Perfil atualizado na preparação existente, sem compilação ARM64.");
+        }
+        return true;
     }
 
     static synchronized Path prepare(Context context, GameLibrary library, Uri base, Uri update,
@@ -74,11 +102,13 @@ final class LocalGame {
         String stamp = sourceStamp(context, base, update, settings);
         if (!refresh && !active.isEmpty() && base.toString().equals(state.getString("base", ""))
                 && update.toString().equals(state.getString("update", ""))
-                && stamp.equals(state.getString("sourceStamp", "")) && complete(root.resolve(active), settings)) {
+                && stamp.equals(state.getString("sourceStamp", ""))) {
             if (!library.matches(base, update) || !settings.samePatches(PerformanceSettings.read(context))) return null;
-            log.write("Preparação local", "Reutilizando arquivos preparados neste aparelho");
-            library.finishPreparation(log);
-            return root.resolve(active);
+            if (refreshRuntimeProfile(root.resolve(active), settings, log)) {
+                log.write("Preparação local", "Reutilizando arquivos preparados neste aparelho");
+                library.finishPreparation(log);
+                return root.resolve(active);
+            }
         }
         // Remove interrupted staging directories; preserve the last complete generation on failure.
         try (Stream<Path> children = Files.list(root)) {

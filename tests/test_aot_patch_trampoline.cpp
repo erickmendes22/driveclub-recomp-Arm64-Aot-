@@ -3,11 +3,14 @@
 #include "../src/guest_cpu.h"
 #include "../src/guest_cpu_aot_slots.h"
 #include <cstdint>
+#include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
 #include <sys/mman.h>
 
 extern "C" void* runtime_low_map(size_t, int);
+
+#include "../src/runtime_aot_effects.inc"
 
 static void SetVector(void* context, uint64_t rip, const uint64_t gpr[GUEST_GPRS],
                       uint64_t xmm[16][2], uint64_t upper[16][2]) {
@@ -38,7 +41,14 @@ int main(int argc, char** argv) {
     if (!guest_cpu_hook_slot_vector(hook, SetVector, &hook)) return 7;
     result = guest_cpu_call(base+entry,0,nullptr);
     if (result!=49) { std::fprintf(stderr,"unexpected vector hook result: %llu\n",static_cast<unsigned long long>(result)); return 8; }
+    if (!aot_install_effect_hooks(static_cast<unsigned char*>(image), size, 0) ||
+        aot_install_effect_hooks(static_cast<unsigned char*>(image), size, 1)) return 9;
+    uintptr_t effect = base + entry + 14;
+    if (!guest_cpu_hook_slot(effect, 3, aot_disable_effect, nullptr)) return 10;
+    if (guest_cpu_call(base+entry, 0, nullptr) != 0) return 11;
+    guest_cpu_hook_slot_clear(effect);
+    if (guest_cpu_call(base+entry, 0, nullptr) != 49) return 12;
     guest_cpu_thread_end();
-    std::puts("PASS: native units ran both patched padding routines and read vector hook state");
+    std::puts("PASS: native units ran both patched padding routines and switched an effect on the same ARM64 library");
     return 0;
 }

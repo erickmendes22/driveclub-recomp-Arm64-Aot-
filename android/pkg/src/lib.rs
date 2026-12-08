@@ -104,7 +104,8 @@ fn sfo_fields(bytes: &[u8]) -> Result<BTreeMap<String, String>> {
 fn checked_header(bytes: &[u8]) -> Result<PkgHeader> {
     let header = PkgHeader::read(bytes).map_err(|e| error("Este arquivo não é um PKG PS4 válido", e))?;
     check(header.pkg_size() == bytes.len() as u64, "PKG incompleto, dividido ou com tamanho declarado inválido.")?;
-    check(header.content_id().title_id() == "CUSA00093", "Este PKG não é Driveclub CUSA00093.")?;
+    check(matches!(header.content_id().title_id(), "CUSA00003" | "CUSA00093"),
+          "Este PKG não é Driveclub CUSA00003 (EUR) ou CUSA00093 (EUA).")?;
     check(matches!(header.content_type(), 1 | 4 | 5 | 6 | 0x1a), "Este PKG não contém o jogo base ou uma atualização.")?;
     let flags = header.raw_header().pkg_content_flags.get();
     check(flags & 0x01000000 == 0 && !(header.content_type() == 4 && flags & 0x20000000 == 0),
@@ -224,7 +225,10 @@ fn prepare<'a>(pkg: &'a Pkg<&'a [u8]>, raw: &[u8], modified: (i64, i64)) -> Resu
     let (entry, _) = pkg.find_entry(EntryId::ParamSfo).map_err(|e| error("PKG sem PARAM.SFO", e))?;
     let sfo = pkg.entry_data(&entry).map_err(|e| error("Não foi possível ler PARAM.SFO", e))?;
     let fields = sfo_fields(&sfo)?;
-    check(fields.get("TITLE_ID").map(String::as_str) == Some("CUSA00093"), "PARAM.SFO não é Driveclub CUSA00093.")?;
+    let content_id = pkg.header().content_id();
+    let title_id = content_id.title_id();
+    check(fields.get("TITLE_ID").map(String::as_str) == Some(title_id),
+          "O TITLE_ID do PARAM.SFO não corresponde ao cabeçalho do PKG.")?;
     let category = fields.get("CATEGORY").map(String::as_str).unwrap_or("");
     check(matches!(category, "gd" | "gp"), "O PKG não é um jogo base ou uma atualização PS4.")?;
     let flags = pkg.header().raw_header().pkg_content_flags.get();
@@ -243,7 +247,7 @@ fn prepare<'a>(pkg: &'a Pkg<&'a [u8]>, raw: &[u8], modified: (i64, i64)) -> Resu
     hash.update(modified.0.to_le_bytes());
     hash.update(modified.1.to_le_bytes());
     let plan = Plan {
-        title_id: "CUSA00093".into(), title: fields.get("TITLE").cloned().unwrap_or_else(|| "DRIVECLUB".into()),
+        title_id: title_id.into(), title: fields.get("TITLE").cloned().unwrap_or_else(|| "DRIVECLUB".into()),
         version, content_id: pkg.header().content_id().as_str().into(), fingerprint: format!("{:x}", hash.finalize()),
         is_update, package_bytes: raw.len() as u64, extracted_bytes: output.total,
         skipped_metadata: output.skipped_metadata.clone(),

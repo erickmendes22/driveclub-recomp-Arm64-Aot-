@@ -92,7 +92,6 @@ final class GameLibrary {
 
     boolean recoverMergedUpdate(PortLog log) throws IOException {
         return PkgMerge.withLock(context, () -> {
-            PkgInstaller.cleanPreviousStaging(context);
             Uri finished = PkgMerge.recover(context);
             if (finished == null) return false;
             Uri oldBase = folder(BASE), oldUpdate = folder(UPDATE);
@@ -117,7 +116,7 @@ final class GameLibrary {
 
     /** Publish a complete base installation or merge a complete update into the active base. */
     void publish(PkgInstaller.Result result, PortLog log, BooleanSupplier cancelled) throws IOException {
-        if (!"CUSA00093".equals(result.titleId)) throw new IOException("Este PKG não pertence ao Driveclub CUSA00093");
+        if (!PkgInstaller.supportsTitle(result.titleId)) throw new IOException("Este PKG não pertence ao Driveclub CUSA00003 ou CUSA00093");
         Uri uri = Uri.fromFile(result.root.toFile());
         RuntimeFiles.checkedInstalledRoot(context, uri);
         Uri oldBase = folder(BASE), oldUpdate = folder(UPDATE);
