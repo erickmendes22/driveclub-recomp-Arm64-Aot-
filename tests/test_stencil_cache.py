@@ -177,7 +177,7 @@ struct Runtime {
     bool Transit(Image*,vk::ImageLayout,vk::PipelineStageFlags2,vk::AccessFlags2){return false;}
     bool IsBufferAccessed(const Buffer*,u64,u32){return false;}
     void AccessBuffer(const Buffer*,u64,u32,vk::PipelineStageFlags2,vk::AccessFlags2){}
-    void FlushBarriers(){}
+    void FlushBarriers(bool = true){}
     void UploadImagePolicy(Image*,const Buffer*,std::span<const vk::BufferImageCopy>);
     void UploadImage(Image* image,const Buffer* source,std::span<const vk::BufferImageCopy> copies){
         ++uploads;assert(copies.size()==1);const auto& c=copies[0];
