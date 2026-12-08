@@ -81,6 +81,7 @@ static size_t page_size;
 #ifdef DRIVECLUB_ANDROID_AOT
 #include "runtime_aot_gpu_hooks.inc"
 #include "runtime_aot_effects.inc"
+#include "runtime_aot_profile.inc"
 #endif
 /* flags bit 0: the module starts when the game loads it (BBPROBE6), see runtime_start_linked_module. */
 typedef struct { uint64_t base, size, init, tls_address, tls_memsz, tls_filesz, tls_module, flags; char name[32]; int started, starting, start_failed; int32_t start_result; } LinkedModule;
@@ -1185,6 +1186,12 @@ static void apply_upscale_render_size(unsigned char *image, uint64_t size) {
     uint32_t out_w, out_h, render_w, render_h;
     if (size<0x12d0558) return;
     memcpy(&out_w,image+0x754c1b,4); memcpy(&out_h,image+0x754c21,4);
+#ifdef DRIVECLUB_ANDROID_AOT
+    if (android_aot_profile.output_h) {
+        out_h = android_aot_profile.output_h;
+        out_w = out_h * 16u / 9u;
+    }
+#endif
     if (!upscale_render_size(out_w,out_h,&render_w,&render_h)) return;
     if (!has_upscale_layout(image,size)) {
         printf("Upscaling: the game's output size is not where eboot 1.28 has it; rendering at the output size\n");
@@ -1198,6 +1205,13 @@ static void apply_upscale_render_size(unsigned char *image, uint64_t size) {
  * the last patch-file write over +0x12d0554 (or the output height at +0x754c21 over the upscale factor), else the
  * eboot's own. The GPU places its per-draw buffers by it (gpu/shadps4/video_core/buffer_cache/buffer.cpp). */
 static uint32_t peek_patched_u32(const unsigned char *image, uint64_t size, const char *patch_file, uint64_t at) {
+#ifdef DRIVECLUB_ANDROID_AOT
+    if (android_aot_profile.output_h) {
+        if (at == 0x754c1b) return android_aot_profile.output_h * 16u / 9u;
+        if (at == 0x754c21) return android_aot_profile.output_h;
+        if (at == 0x12d0554) return android_aot_profile.render_h;
+    }
+#endif
     uint32_t value=0;
     if (at+4<=size) memcpy(&value,image+at,4);
     FILE *f=patch_file ? fopen(patch_file,"rb") : NULL;
@@ -1804,6 +1818,10 @@ int main(int argc, char **argv) {
     if (fread(image, 1, size, f) != size || fgetc(f) != EOF) fail("incorrect memory image size");
     fclose(f);
     if (!cpu_only) {
+#ifdef DRIVECLUB_ANDROID_AOT
+        if (!aot_read_profile(getenv("BB_AOT_PROFILE"), &android_aot_profile))
+            fail("invalid Android AOT graphics profile");
+#endif
         char title[128]="Driveclub", serial[16]="UNKNOWN", sfo[4096];
         uint32_t attributes=0;
         snprintf(sfo,sizeof(sfo),"%s/sce_sys/param.sfo",app0 ? app0 : ".");
@@ -1859,6 +1877,10 @@ int main(int argc, char **argv) {
     }
     free(imports);
     if (patch_file) apply_patches(patch_file, segments, ns, relocs, nr);
+#ifdef DRIVECLUB_ANDROID_AOT
+    if (!cpu_only && !aot_apply_profile_data(image, size, &android_aot_profile))
+        fail("Android AOT profile data does not match this Driveclub executable");
+#endif
 #ifndef DRIVECLUB_ANDROID_AOT
     if (!cpu_only) env_timelapse_install();
     if (!cpu_only) scene_debug_install();
@@ -1888,6 +1910,8 @@ int main(int argc, char **argv) {
 #else
     if (!cpu_only) {
         aot_install_gpu_hooks(size);
+        if (!aot_install_profile(image, size, &android_aot_profile))
+            fail("Android AOT profile hook does not match this Driveclub executable");
         const char *effect_mask = getenv("BB_AOT_EFFECTS");
         if (effect_mask && !aot_install_effect_hooks(image, size, (unsigned)strtoul(effect_mask, NULL, 10)))
             fail("the selected Driveclub effect patch does not match this prepared executable");

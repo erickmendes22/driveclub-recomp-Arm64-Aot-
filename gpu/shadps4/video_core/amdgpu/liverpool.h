@@ -86,7 +86,9 @@ struct Liverpool {
     const PendingFence* FindPendingLabel(VAddr address) const;
     bool PendingFenceValue(VAddr address, u32& value);
     bool PendingFenceSatisfies(const PM4CmdWaitRegMem& wait);
+    u64 LabelProducerPosition(const PM4CmdWaitRegMem& wait);
     bool WaitForLabelProducer(const PM4CmdWaitRegMem& wait);
+    bool YieldToOtherQueues(u64 producer, u32& retries);
     void NotePendingWrite(const struct PM4CmdWriteData& write_data, u32 num_bytes);
     /// bbport: running checksum of graphics-register packets (see ApplyGraphicsRegisterPacket).
     u64 gfx_reg_checksum{};

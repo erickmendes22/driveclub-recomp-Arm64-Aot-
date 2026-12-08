@@ -199,6 +199,7 @@ public:
         ReadCounters(pipe_previous, BbAndroidPerf::pipe_waits);
         ReadCounters(pm4_previous, BbAndroidPerf::pm4_drains);
         label_previous = Read(BbAndroidPerf::pm4_label_producer_waits);
+        label_yields = BbAndroidPerf::label_producer_yields.load(std::memory_order_relaxed);
         compute_fence_skips = BbAndroidPerf::compute_fence_waits_avoided.load(std::memory_order_relaxed);
         ReadCounters(memory_previous, BbAndroidPerf::memory_waits);
         direct_reads = ReadVolume(BbAndroidPerf::sync_readback_direct);
@@ -347,12 +348,14 @@ private:
         const u64 skipped = BbAndroidPerf::compute_fence_waits_avoided.load(std::memory_order_relaxed);
         auto out = std::back_inserter(log);
         const auto label = Read(BbAndroidPerf::pm4_label_producer_waits);
+        const u64 yields = BbAndroidPerf::label_producer_yields.load(std::memory_order_relaxed);
         fmt::format_to(out, "\nPERF_PM4_DRAIN frames={} compute_pending_fence_hits={} "
-                            "wait_wall_ms/frame label_producer={:.3f}/{}",
-                       frames, skipped - compute_fence_skips,
+                            "producer_yields={} wait_wall_ms/frame label_producer={:.3f}/{}",
+                       frames, skipped - compute_fence_skips, yields - label_yields,
                        PerFrame(label.ns - label_previous.ns, frames),
                        label.samples - label_previous.samples);
         label_previous = label;
+        label_yields = yields;
         compute_fence_skips = skipped;
         for (const auto& op : waits | std::views::take(8)) {
             fmt::format_to(out, " op_{:02x}={:.3f}/{}", op.opcode, PerFrame(op.delta.ns, frames),
@@ -386,6 +389,7 @@ private:
     std::array<Value, BbAndroidPerf::PipeReasonCount> pipe_previous{};
     std::array<Value, BbAndroidPerf::pm4_drains.size()> pm4_previous{};
     Value label_previous{};
+    u64 label_yields{};
     std::array<Value, BbAndroidPerf::memory_waits.size()> memory_previous{};
     Volume direct_reads{}, staged_reads{}, prefetch{};
     u64 prefetch_hits{}, prefetch_waits{}, deferred_compute{}, range_scopes{};

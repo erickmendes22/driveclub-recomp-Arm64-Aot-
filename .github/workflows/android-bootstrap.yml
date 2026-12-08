@@ -489,7 +489,7 @@ jobs:
             --stats "$fixture/compile.txt" 2>&1 | tee aot-test/compiler-patch-validation.txt
           java -cp aot-test org.driveclub.port.TestAotBootCoverage --verify "$fixture"
           python3 android/tools/run-bionic-test.py --runtime out/android-bionic aot-test/test-patch-trampoline \
-            "$fixture/libfixture.so" "$fixture/runtime-image.bin" "$(cat "$fixture/entry.txt")" 2>&1 | tee aot-test/patch-execution-validation.txt
+            "$fixture/libfixture.so" "$fixture/runtime-image.bin" "$(cat "$fixture/entry.txt")" "$(cat "$fixture/branch-target.txt")" 2>&1 | tee aot-test/patch-execution-validation.txt
       - name: Check declared public providers against the linked APK library
         run: |
           set -o pipefail

@@ -1031,6 +1031,7 @@ std::vector<PatchEntry> AndroidPatchSelection(const std::vector<PatchEntry>& lis
     entry.default_on = true;
     return entry;
   };
+  if (options.native_aot) return selected;
   if (options.frame_mode == 1) selected.push_back(require("60 FPS with fixed tickrate"));
   if (options.frame_mode == 2 || options.frame_mode == 3)
     selected.push_back(require("60 FPS with deltatime"));
@@ -1071,16 +1072,70 @@ std::vector<PatchEntry> AndroidPatchSelection(const std::vector<PatchEntry>& lis
   if (options.disable_motion_blur) selected.push_back(require("Disable motion blur and depth of field"));
   if (options.disable_photomode_processing) selected.push_back(require("Disable Photomode Processing"));
   if (options.free_photomode_camera) selected.push_back(require("Remove Photomode Camera Limits"));
-  // Android AOT registers the verified effect selectors when launching the game.
-  // FEX and the desktop patcher still apply the original executable writes.
-  if (!options.native_aot) {
-    if (options.graphics_patches & 1) selected.push_back(require("Disable screen-space reflections"));
-    if (options.graphics_patches & 2) selected.push_back(require("Disable heat haze"));
-    if (options.graphics_patches & 4) selected.push_back(require("Disable the additional FXAA pass"));
-    if (options.graphics_patches & 8) selected.push_back(require("Disable lens dust"));
-    if (options.graphics_patches & 16) selected.push_back(require("Disable ambient occlusion volumes"));
-  }
+  if (options.graphics_patches & 1) selected.push_back(require("Disable screen-space reflections"));
+  if (options.graphics_patches & 2) selected.push_back(require("Disable heat haze"));
+  if (options.graphics_patches & 4) selected.push_back(require("Disable the additional FXAA pass"));
+  if (options.graphics_patches & 8) selected.push_back(require("Disable lens dust"));
+  if (options.graphics_patches & 16) selected.push_back(require("Disable ambient occlusion volumes"));
   return selected;
+}
+
+// Link the two conditional branches once. The live profile selects them
+// through AOT hook slots, leaving the original executable natively callable.
+void AddAotProfileBranches(std::vector<PatchEntry>& patches, const std::vector<PatchEntry>& catalogue,
+                           const SelfFile& self, uint64_t image_size) {
+  constexpr uint64_t delta_stub = 0x1551b00, photo_stub = 0x1551b40;
+  auto add_jump = [](Bytes& bytes, uint64_t site, uint64_t target) {
+    bytes.push_back(0xe9);
+    Put<uint32_t>(bytes, static_cast<uint32_t>(target - (site + 5)));
+  };
+  const auto timing = std::find_if(catalogue.begin(), catalogue.end(), [](const auto& entry) {
+    return entry.name == "60 FPS with deltatime";
+  });
+  if (timing == catalogue.end()) Fail("Missing Driveclub deltatime patch");
+  const auto timing_code = std::find_if(timing->lines.begin(), timing->lines.end(), [](const auto& line) {
+    return line.address == "0x01658080";
+  });
+  if (timing_code == timing->lines.end()) Fail("Missing Driveclub deltatime code");
+  auto delta = HexBytes(timing_code->value);
+  if (delta.size() != 45 || delta[delta.size()-5] != 0xe9) Fail("Unexpected Driveclub deltatime code");
+  delta.resize(delta.size() - 5);
+  add_jump(delta, delta_stub + delta.size(), 0x663077);
+  Bytes original;
+  Bytes photo;
+  if (OriginalBytes(self, 0x5bdd65, 51, image_size, &original) &&
+      Fnv1a64(original) == "bf9281c73ba6f74d") {
+    // The original photo patch replaces two VEX bytes, creating a JS.
+    // Relocate both decoded paths with the same flags, writes and continuations.
+    photo = {0x78, 18};
+    photo.insert(photo.end(), original.begin() + 4, original.begin() + 17);
+    add_jump(photo, photo_stub + photo.size(), 0x5bdd76);
+    photo.insert(photo.end(), original.begin() + 45, original.end());
+    add_jump(photo, photo_stub + photo.size(), 0x5bdd98);
+  }
+  PatchEntry entry{};
+  entry.name = "Android AOT runtime profile branches";
+  entry.app_version = "01.28";
+  entry.app_elf = "eboot.bin";
+  entry.always = true;
+  for (const auto& [offset, bytes] : {std::pair{delta_stub, delta}, std::pair{photo_stub, photo}}) {
+    if (bytes.empty()) continue;
+    Bytes vacant;
+    if (!OriginalBytes(self, offset, bytes.size(), image_size, &vacant) ||
+        !std::all_of(vacant.begin(), vacant.end(), [](uint8_t byte) { return byte == 0; })) {
+      Fail("O executável não tem espaço livre para os patches AOT dinâmicos.");
+    }
+    char address[24];
+    std::snprintf(address, sizeof(address), "0x%llx", static_cast<unsigned long long>(kPatchBase + offset));
+    std::string hex;
+    for (uint8_t byte : bytes) {
+      constexpr char digits[] = "0123456789abcdef";
+      hex.push_back(digits[byte >> 4]);
+      hex.push_back(digits[byte & 15]);
+    }
+    entry.lines.push_back({"bytes", address, hex, Fnv1a64(vacant)});
+  }
+  patches.push_back(std::move(entry));
 }
 
 std::vector<std::string> ReadLines(const fs::path& path) {
@@ -1199,7 +1254,9 @@ std::string PrepareGame(const fs::path& update, const fs::path& base, const fs::
         if (titles == std::string::npos || end == std::string::npos ||
             xml.substr(titles, end - titles).find("<ID>" + patch_title + "</ID>") == std::string::npos)
           Fail("The Android patch catalogue does not support this Driveclub title.");
-        return CompilePatches(AndroidPatchSelection(list, *options), nullptr, self, image_size, true);
+        auto selected = AndroidPatchSelection(list, *options);
+        if (options->native_aot) AddAotProfileBranches(selected, list, self, image_size);
+        return CompilePatches(selected, nullptr, self, image_size, true);
       }
       std::set<std::string> chosen;
       const fs::path selection = user / "patches_enabled.txt";

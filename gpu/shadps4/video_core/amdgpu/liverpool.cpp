@@ -645,14 +645,37 @@ bool Liverpool::PendingFenceSatisfies(const PM4CmdWaitRegMem& wait) {
            PendingFenceValue(wait.Address<VAddr>(), value) && wait.TestValue(value);
 }
 
-bool Liverpool::WaitForLabelProducer(const PM4CmdWaitRegMem& wait) {
+u64 Liverpool::LabelProducerPosition(const PM4CmdWaitRegMem& wait) {
     if (!rasterizer || wait.mem_space.Value() != PM4CmdWaitRegMem::MemSpace::Memory) {
-        return false;
+        return 0;
     }
     const auto address = wait.Address<VAddr>();
     const auto* label = FindPendingLabel(address);
     const u64 writer = rasterizer->LatestDrawWrite(address, sizeof(u32));
-    return rasterizer->WaitForLabelProducer(label ? std::max(label->position, writer) : writer);
+    return label ? std::max(label->position, writer) : writer;
+}
+
+bool Liverpool::WaitForLabelProducer(const PM4CmdWaitRegMem& wait) {
+    const u64 producer = LabelProducerPosition(wait);
+    return producer && rasterizer->WaitForLabelProducer(producer);
+}
+
+bool Liverpool::YieldToOtherQueues([[maybe_unused]] u64 producer, [[maybe_unused]] u32& retries) {
+#ifdef __ANDROID__
+    if (!producer || retries == 0 || rasterizer->DrawPipeReached(producer) || num_submits <= 1) {
+        return false;
+    }
+    for (u32 qid = 0; qid < num_mapped_queues; ++qid) {
+        if (qid == static_cast<u32>(curr_qid)) continue;
+        auto& queue = mapped_queues[qid];
+        std::scoped_lock lock{queue.m_access};
+        if (queue.submits.empty()) continue;
+        --retries;
+        BbAndroidPerf::label_producer_yields.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+#endif
+    return false;
 }
 
 Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
@@ -1552,10 +1575,15 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 }
                 // Else the value may come from a fence that thread has yet to write: let it
                 // catch up before yielding to other queues.
-                u32 polls = 0;
+                u32 polls = 0, yield_budget = 3;
                 WaitRegMemTimer timer{0};
                 for (;;) {
-                    if (ExactPm4Waits() && WaitForLabelProducer(*wait_reg_mem)) {
+                    const u64 producer = ExactPm4Waits() ? LabelProducerPosition(*wait_reg_mem) : 0;
+                    if (YieldToOtherQueues(producer, yield_budget)) {
+                        YIELD_GFX();
+                        continue;
+                    }
+                    if (producer && rasterizer->WaitForLabelProducer(producer)) {
                         continue;
                     }
                     if (TestWaitRegMem(wait_reg_mem, regs.reg_array, polls, rasterizer)) {
@@ -2028,10 +2056,15 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
 #endif
                 break;
             }
-            u32 polls = 0;
+            u32 polls = 0, yield_budget = 3;
             WaitRegMemTimer timer{1};
             for (;;) {
-                if (ExactPm4Waits() && WaitForLabelProducer(*wait_reg_mem)) {
+                const u64 producer = ExactPm4Waits() ? LabelProducerPosition(*wait_reg_mem) : 0;
+                if (YieldToOtherQueues(producer, yield_budget)) {
+                    YIELD_ASC(vqid);
+                    continue;
+                }
+                if (producer && rasterizer->WaitForLabelProducer(producer)) {
                     continue;
                 }
                 if (TestWaitRegMem(wait_reg_mem, regs.reg_array, polls, rasterizer)) {

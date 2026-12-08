@@ -44,7 +44,7 @@ final class LocalGame {
     }
 
     private static String sourceStamp(Context context, Uri base, Uri update, PerformanceSettings settings) throws IOException {
-        StringBuilder stamp = new StringBuilder().append(BuildConfig.VERSION_CODE).append('\n')
+        StringBuilder stamp = new StringBuilder().append(BuildConfig.CPU_AOT ? LocalAot.preparationFingerprint(context) : BuildConfig.VERSION_NAME).append('\n')
                 .append(base).append('\n').append(update).append('\n').append(settings.compilerKey());
         try (RuntimeFiles baseFiles = new RuntimeFiles(context, base, base);
              RuntimeFiles updateFiles = new RuntimeFiles(context, update, update)) {
@@ -88,7 +88,7 @@ final class LocalGame {
                 file.failWrite(output);
                 throw failure;
             }
-            log.write("Desempenho", "Perfil atualizado na preparação existente, sem compilação ARM64.");
+            log.write("Desempenho", "Perfil atualizado na preparação existente, sem compilação ARM64. " + settings.summary());
         }
         return true;
     }

@@ -58,7 +58,13 @@ int configure_performance(const std::string& prepared, jint fsr_mode) {
     std::printf("GPU_FSR31 mode=%s\n", fsr_mode ? fsr_scales[fsr_mode] : "off");
 #ifdef DRIVECLUB_ANDROID_AOT
     const auto effects = std::to_string(options.graphics_patches);
-    if (setenv("BB_AOT_EFFECTS", effects.c_str(), 1)) return errno;
+    const int flags = (options.disable_motion_blur ? 1 : 0) |
+                      (options.disable_photomode_processing ? 2 : 0) |
+                      (options.free_photomode_camera ? 4 : 0);
+    const auto profile = std::to_string(options.internal_height) + ":" + std::to_string(options.output_height)
+                         + ":" + std::to_string(options.frame_mode) + ":" + std::to_string(flags);
+    if (setenv("BB_AOT_EFFECTS", effects.c_str(), 1) ||
+        setenv("BB_AOT_PROFILE", profile.c_str(), 1)) return errno;
 #endif
     const auto cap = std::to_string(options.FrameLimit());
     // Explicitly set the limit and matching game timing patch. Merely ignoring

@@ -27,11 +27,11 @@ import org.json.JSONObject;
 /** Local, no-TSO ARM64 preparation. Compiled units and working shards remain app-private. */
 final class LocalAot {
     private static final String DIGEST = "[a-f0-9]{64}";
-    private static final String READY = "aot-ready-v45";
+    private static final String READY = "aot-ready-v46";
     private static final String LIBRARY = "libdriveclubaot.so";
     private static final String COMPILER_VERSION = "3-tlou-string";
     // The ARM64 optimization level is part of the prepared library's identity.
-    private static final int AOT_CACHE_REVISION = 45;
+    private static final int AOT_CACHE_REVISION = 46;
     private static final String[] BUNDLE = {
         "helpers-aarch64.o", "libbbcpu-stub.so", "libm.so", "libclang_rt.builtins-aarch64-android.a"
     };
@@ -55,10 +55,20 @@ final class LocalAot {
         }
     }
 
+    static String preparationFingerprint(Context context) throws IOException {
+        String compiler = hash(Paths.get(context.getApplicationInfo().nativeLibraryDir, "libbbrecomp.so"));
+        try (InputStream hooks = context.getAssets().open("aot/hooks-driveclub.txt");
+             InputStream patches = context.getAssets().open("DriveClub.xml")) {
+            return "linked-android-aot-v" + AOT_CACHE_REVISION + ":" + compiler + ":" + hash(hooks) + ":" + hash(patches);
+        }
+    }
+
     static Path forLaunch(Path generation) throws IOException {
         Path work = cachePath(generation);
         Path prep = generation.resolve("work/prep");
-        if (!cacheKey(prep, work.resolve("compiler.sha256")).equals(work.getFileName().toString())) {
+        String compilerHash = readText(work.resolve("compiler.sha256")).trim();
+        String hooksHash = hash(work.resolve("variants/hooks-driveclub.txt"));
+        if (!cacheKey(prep, compilerHash, hooksHash).equals(work.getFileName().toString())) {
             throw new IOException("A preparação AOT mudou. Compile o ARM64 novamente.");
         }
         verifiedUnits(work);
@@ -77,7 +87,11 @@ final class LocalAot {
         if (!Files.isExecutable(compiler)) throw new IOException("Compilador ARM64 ausente no APK");
         Path prep = generation.resolve("work/prep");
         String compilerHash = hash(compiler);
-        String key = cacheKey(prep, compilerHash);
+        String hooksHash;
+        try (InputStream hooks = context.getAssets().open("aot/hooks-driveclub.txt")) {
+            hooksHash = hash(hooks);
+        }
+        String key = cacheKey(prep, compilerHash, hooksHash);
         Path work = Files.createDirectories(generation.getParent().resolve("aot").resolve(key));
         Path manifest = work.resolve("compiler.sha256");
         if (Files.isRegularFile(work.resolve(LIBRARY))) {
@@ -88,10 +102,8 @@ final class LocalAot {
                 }
                 // Work's key already binds the compiler and all prepared input bytes.
                 // The static catalog is also checked before recovering an unpublished 0.42 result.
-                try (InputStream hooks = context.getAssets().open("aot/hooks-driveclub.txt")) {
-                    if (!hash(hooks).equals(hash(work.resolve("variants/hooks-driveclub.txt")))) {
-                        throw new IOException("Catalogo de hooks em cache mudou");
-                    }
+                if (!hooksHash.equals(hash(work.resolve("variants/hooks-driveclub.txt")))) {
+                    throw new IOException("Catalogo de hooks em cache mudou");
                 }
                 // The old validator could throw AFTER successful linking and JSON
                 // publication, but BEFORE the manifest was written. Recover only
@@ -265,14 +277,11 @@ final class LocalAot {
         }
     }
 
-    private static String cacheKey(Path prep, Path manifest) throws IOException {
-        return cacheKey(prep, readText(manifest).trim());
-    }
-
-    private static String cacheKey(Path prep, String compilerHash) throws IOException {
-        if (!compilerHash.matches(DIGEST)) throw new IOException("Identidade do compilador AOT inválida");
+    private static String cacheKey(Path prep, String compilerHash, String hooksHash) throws IOException {
+        if (!compilerHash.matches(DIGEST) || !hooksHash.matches(DIGEST))
+            throw new IOException("Identidade do compilador ou do catálogo AOT inválida");
         return hex(digest().digest((AOT_CACHE_REVISION + "\ncoverage-v2\n" + FLAGS + "\n"
-                + compilerHash + "\n" + hash(prep.resolve("boot-linked.bin")) + "\n"
+                + compilerHash + "\n" + hooksHash + "\n" + hash(prep.resolve("boot-linked.bin")) + "\n"
                 + hash(prep.resolve("patches.bin")) + "\n" + hash(prep.resolve("hooks-masked.txt")) + "\n"
                 + hash(prep.resolve("entries-masked.txt"))).getBytes(StandardCharsets.UTF_8)));
     }

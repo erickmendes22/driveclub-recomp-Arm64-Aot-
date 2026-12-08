@@ -66,7 +66,7 @@ boot += b"".join(words(*s) for s in segments)+image
 def jump(source,target):
     return b"\xe9"+struct.pack("<i",target-source-5)
 records=[(entry,jump(entry,first)),(entry+17,jump(entry+17,second)),
-         (first,b"\xb8"+struct.pack("<I",40)+jump(first+5,entry+5)),(second,b"\xc3")]
+         (first,b"\xb8"+struct.pack("<I",40)+jump(first+5,entry+5)),(second,b"\xc3"+b"\x90"*7+b"\xb8"+struct.pack("<I",60)+b"\xc3")]
 (p/"patches.bin").write_bytes(b"BBPATCH2"+words(0x400000,len(records))+
                             b"".join(words(a,len(b))+b for a,b in records))
 (p/"sce_module").mkdir(exist_ok=True)
@@ -75,5 +75,6 @@ for a,b in records:
     image[a:a+len(b)] = b
 (p/"runtime-image.bin").write_bytes(image)
 (p/"entry.txt").write_text(hex(entry))
-(p/"hooks.txt").write_text(f"hook {entry+5:#x} 3 regs\nhook {entry+14:#x} 3 regs\n")
+(p/"branch-target.txt").write_text(hex(second+8))
+(p/"hooks.txt").write_text(f"hook {entry+5:#x} 3 regs\nhook {entry+14:#x} 3 regs resume={second+8:#x}\n")
 print(f"fixture: entry {entry:#x}, padding {first:#x}, {second:#x}, expected 42")

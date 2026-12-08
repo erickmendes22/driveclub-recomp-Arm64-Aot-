@@ -27,3 +27,12 @@ hook 0x610b88 3 regs
 hook 0x611a1f 3 regs
 hook 0x610dcd 3 regs
 hook 0x610e41 3 regs
+# Runtime graphics profile and original/delta timing variants.
+hook 0x754c25 3 regs
+hook 0xd84728 3 regs
+hook 0xd84805 8 regs
+hook 0x66306e 2 regs resume=0x1551b00
+hook 0x6109f3 3 regs
+hook 0x5bdd65 9 regs resume=0x1551b40
+hook 0xce9098 6 regs resume=0xce92b2
+hook 0xce8d96 2 regs resume=0xce8dd5

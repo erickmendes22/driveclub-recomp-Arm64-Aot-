@@ -81,9 +81,10 @@ final class PerformanceSettings {
 
     /** Options that affect the prepared executable. */
     String compilerKey() {
+        if (BuildConfig.CPU_AOT) return "android-runtime-profile-v1";
         int timingPatch = frameMode == VARIABLE ? UNLOCKED : frameMode;
         return new PerformanceSettings(timingPatch, internalHeight, outputHeight, disableMotionBlur, 60,
-                disablePhotomodeProcessing, freePhotomodeCamera, BuildConfig.CPU_AOT ? 0 : graphicsPatches).preparationKey();
+                disablePhotomodeProcessing, freePhotomodeCamera, graphicsPatches).preparationKey();
     }
 
     /** Complete profile that the runtime reads when starting a game. */

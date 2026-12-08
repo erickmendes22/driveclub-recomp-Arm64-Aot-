@@ -12,6 +12,11 @@ extern "C" void* runtime_low_map(size_t, int);
 
 #include "../src/runtime_aot_effects.inc"
 
+static uint32_t SwitchBranch(void* target, GuestRegsEx* regs) {
+    regs->rip = reinterpret_cast<uintptr_t>(target);
+    return GUEST_HOOK_JUMP;
+}
+
 static void SetVector(void* context, uint64_t rip, const uint64_t gpr[GUEST_GPRS],
                       uint64_t xmm[16][2], uint64_t upper[16][2]) {
     if (rip != *static_cast<const uintptr_t*>(context) || gpr[GUEST_RAX] != 40) std::abort();
@@ -20,7 +25,7 @@ static void SetVector(void* context, uint64_t rip, const uint64_t gpr[GUEST_GPRS
 }
 
 int main(int argc, char** argv) {
-    if (argc != 4 || setenv("BB_AOT", argv[1], 1)) return 1;
+    if (argc != 5 || setenv("BB_AOT", argv[1], 1)) return 1;
     unsetenv("BB_AOT_ELF");
     FILE* f = std::fopen(argv[2], "rb");
     if (!f || std::fseek(f,0,SEEK_END)) return 2;
@@ -48,7 +53,13 @@ int main(int argc, char** argv) {
     if (guest_cpu_call(base+entry, 0, nullptr) != 0) return 11;
     guest_cpu_hook_slot_clear(effect);
     if (guest_cpu_call(base+entry, 0, nullptr) != 49) return 12;
+    auto target = std::strtoull(argv[4], nullptr, 0);
+    if (target >= size || !guest_cpu_hook_slot(effect, 3, SwitchBranch,
+                                                  reinterpret_cast<void*>(base + target))) return 13;
+    if (guest_cpu_call(base+entry, 0, nullptr) != 60) return 14;
+    guest_cpu_hook_slot_clear(effect);
+    if (guest_cpu_call(base+entry, 0, nullptr) != 49) return 15;
     guest_cpu_thread_end();
-    std::puts("PASS: native units ran both patched padding routines and switched an effect on the same ARM64 library");
+    std::puts("PASS: native units ran both patched padding routines and switched effects and branches on the same ARM64 library");
     return 0;
 }
