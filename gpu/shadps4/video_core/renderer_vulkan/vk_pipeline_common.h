@@ -9,9 +9,6 @@
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/runtime_info.h"
 #include "video_core/renderer_vulkan/vk_common.h"
-#ifdef __ANDROID__
-#include "video_core/renderer_vulkan/graphics_push_template.h"
-#endif
 
 #include <boost/container/small_vector.hpp>
 
@@ -98,10 +95,6 @@ protected:
     vk::UniquePipeline pipeline;
     vk::UniquePipelineLayout pipeline_layout;
     vk::UniqueDescriptorSetLayout desc_layout;
-#ifdef __ANDROID__
-    vk::UniqueDescriptorUpdateTemplate descriptor_template;
-    GraphicsPushTemplatePlan descriptor_template_plan;
-#endif
     std::array<const Shader::Info*, Shader::MaxStageTypes> stages{};
     Shader::Backend::Bindings fragment_binding_end{};
     bool omits_fragment_stage{};

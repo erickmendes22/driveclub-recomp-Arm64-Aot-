@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check graphics push templates, PM4 dirty ranges and coherent readback tickets."""
+"""Check graphics descriptor recording, PM4 dirty ranges and coherent readback tickets."""
 from pathlib import Path
 import argparse
 import os
@@ -18,9 +18,16 @@ def main():
     args = parser.parse_args()
     liverpool = (RENDER.parent / "amdgpu/liverpool.cpp").read_text()
     buffer_cache = (RENDER.parent / "buffer_cache/buffer_cache.cpp").read_text()
+    pipeline = (RENDER / "vk_pipeline_common.cpp").read_text()
+    graphics = (RENDER / "vk_graphics_pipeline.cpp").read_text()
+    assert "pushDescriptorSetWithTemplate" not in pipeline
+    assert "createDescriptorUpdateTemplate" not in graphics
+    assert "cmdbuf.pushDescriptorSetKHR" in pipeline
     code = '''
 #define VULKAN_HPP_NO_CONSTRUCTORS
-#include "video_core/renderer_vulkan/graphics_push_template.h"
+#include <array>
+#include <cstring>
+#include <vulkan/vulkan.hpp>
 #include <cassert>
 #include <cstdint>
 using u32=uint32_t; using u64=uint64_t; using VAddr=u64;
@@ -60,54 +67,7 @@ void TestRegisterUpdate() {
     assert(regs.reg_array[8] == 32 && state.writes == 2);
 }
 
-void TestTemplate() {
-    using Plan = Vulkan::GraphicsPushTemplatePlan;
-    std::array bindings{
-        vk::DescriptorSetLayoutBinding{.binding = 5, .descriptorType = vk::DescriptorType::eStorageBuffer,
-                                       .descriptorCount = 1},
-        vk::DescriptorSetLayoutBinding{.binding = 6, .descriptorType = vk::DescriptorType::eSampledImage,
-                                       .descriptorCount = 1},
-        vk::DescriptorSetLayoutBinding{.binding = 7, .descriptorType = vk::DescriptorType::eSampler,
-                                       .descriptorCount = 1},
-    };
-    std::array<Plan::Entry, Plan::MaxDescriptors> entries;
-    const size_t count = Plan::Build(bindings, entries);
-    assert(count == bindings.size());
-    assert(entries[0].dstBinding == 5 && entries[0].offset == 0);
-    assert(entries[1].dstBinding == 6 && entries[1].offset == sizeof(Plan::Slot));
-    assert(entries[2].dstBinding == 7 && entries[2].offset == 2 * sizeof(Plan::Slot));
-    Plan plan{.count = count, .first_binding = bindings.front().binding};
-    for (size_t i = 0; i < count; ++i) plan.types[i] = bindings[i].descriptorType;
-
-    const vk::DescriptorBufferInfo buffer{
-        .buffer = vk::Buffer{reinterpret_cast<VkBuffer>(1)}, .offset = 128, .range = 64};
-    const vk::DescriptorImageInfo image{
-        .imageView = vk::ImageView{reinterpret_cast<VkImageView>(2)},
-        .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
-    const vk::DescriptorImageInfo sampler{
-        .sampler = vk::Sampler{reinterpret_cast<VkSampler>(3)}};
-    std::array writes{
-        vk::WriteDescriptorSet{.dstBinding=5, .descriptorCount=1,
-            .descriptorType=vk::DescriptorType::eStorageBuffer, .pBufferInfo=&buffer},
-        vk::WriteDescriptorSet{.dstBinding=6, .descriptorCount=1,
-            .descriptorType=vk::DescriptorType::eSampledImage, .pImageInfo=&image},
-        vk::WriteDescriptorSet{.dstBinding=7, .descriptorCount=1,
-            .descriptorType=vk::DescriptorType::eSampler, .pImageInfo=&sampler},
-    };
-    Plan::Payload payload;
-    assert(plan.Pack(writes, payload));
-    assert(std::memcmp(payload[0].bytes, &buffer, sizeof(buffer)) == 0);
-    assert(std::memcmp(payload[1].bytes, &image, sizeof(image)) == 0);
-    assert(std::memcmp(payload[2].bytes, &sampler, sizeof(sampler)) == 0);
-    assert(!plan.Pack(std::span{writes}.first(2), payload));
-    writes[0].descriptorCount = 2;
-    assert(!plan.Pack(writes, payload));
-    bindings[0].descriptorCount = 2;
-    assert(Plan::Build(bindings, entries) == 0);
-}
-
 int main() {
-    TestTemplate();
     TestRegisterUpdate();
     BufferCache cache;
     constexpr u64 window = READBACK_WINDOW_SIZE;
@@ -133,7 +93,7 @@ int main() {
                         "-I", str(args.vulkan_headers.resolve()),
                         str(source), "-o", str(binary)], check=True)
         subprocess.run([str(binary)], check=True)
-    print("Android push templates, register deltas and submitted readback checks passed.")
+    print("Android graphics descriptor recording, register deltas and submitted readback checks passed.")
 
 
 if __name__ == "__main__":

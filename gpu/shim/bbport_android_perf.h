@@ -48,7 +48,7 @@ inline std::atomic<std::uint64_t> label_producer_yields{};
 inline std::atomic<std::uint64_t> ordered_alias_copies{}, alias_scratch_bytes_avoided{};
 inline std::atomic<std::uint64_t> disjoint_render_boundaries{}, contiguous_clear_passes{};
 inline std::atomic<std::uint64_t> color_area_candidates{}, color_area_passes{},
-    color_area_reopens{}, color_area_pixels_excluded{}, descriptor_template_draws{};
+    color_area_reopens{}, color_area_pixels_excluded{};
 inline std::atomic<std::uint64_t> depth_atlas_area_candidates{}, depth_atlas_area_passes{},
     depth_atlas_area_reopens{}, depth_atlas_pixels_excluded{}, depth_fragment_bindings_elided{};
 inline std::array<Counter, static_cast<unsigned>(MemoryWait::Count)> memory_waits;

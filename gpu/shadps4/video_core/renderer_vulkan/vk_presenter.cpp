@@ -575,8 +575,6 @@ void ReportDrawBudget(Scheduler& scheduler, u32 batch_limit,
                 "reopens=%llu pixels_excluded=%llu\n", frames,
                 take(BbAndroidPerf::color_area_candidates), take(BbAndroidPerf::color_area_passes),
                 take(BbAndroidPerf::color_area_reopens), take(BbAndroidPerf::color_area_pixels_excluded));
-    std::printf("PERF_DESCRIPTOR_TEMPLATE frames=%u draws=%llu\n", frames,
-                take(BbAndroidPerf::descriptor_template_draws));
     std::printf("PERF_READBACK_SUBMIT frames=%u reused_submits=%llu forced_submits=%llu\n", frames,
                 take(BbAndroidPerf::readback_submitted_reused), take(BbAndroidPerf::readback_forced_submit));
     std::printf("PERF_PM4_REGISTERS frames=%u identical_writes_skipped=%llu\n", frames,

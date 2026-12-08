@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <thread>
 #include <memory>
 #include <span>
@@ -11,13 +13,38 @@
 #include <boost/container/static_vector.hpp>
 
 #include "shader_recompiler/resource.h"
-#include "bbport_android_perf.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_pipeline_common.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 
 namespace Vulkan {
+namespace {
+
+void RecordPushDescriptors(vk::CommandBuffer cmdbuf, vk::PipelineBindPoint bind_point,
+                           vk::PipelineLayout layout,
+                           std::span<const vk::WriteDescriptorSet> writes) {
+#ifdef __ANDROID__
+    static std::atomic<bool> logged_graphics{};
+    const bool first_graphics = bind_point == vk::PipelineBindPoint::eGraphics &&
+                                !logged_graphics.load(std::memory_order_relaxed) &&
+                                !logged_graphics.exchange(true, std::memory_order_relaxed);
+    if (first_graphics) {
+        std::printf("GPU: recording first graphics push descriptor update (direct writes, %zu writes)\n",
+                    writes.size());
+        std::fflush(stdout);
+    }
+#endif
+    cmdbuf.pushDescriptorSetKHR(bind_point, layout, 0, writes);
+#ifdef __ANDROID__
+    if (first_graphics) {
+        std::puts("GPU: first graphics push descriptor update recorded");
+        std::fflush(stdout);
+    }
+#endif
+}
+
+} // namespace
 
 Pipeline::Pipeline(const Instance& instance_, Scheduler& scheduler_, DescriptorHeap& desc_heap_,
                    const Shader::Profile& profile_, vk::PipelineCache pipeline_cache,
@@ -58,25 +85,10 @@ void Pipeline::BindResources(DescriptorWrites& set_writes,
         return;
     }
 
-#ifdef __ANDROID__
-    if (descriptor_template) {
-        GraphicsPushTemplatePlan::Payload payload;
-        if (descriptor_template_plan.Pack(set_writes, payload)) {
-            const auto data = scheduler.RecordData(std::span<const GraphicsPushTemplatePlan::Slot>{
-                payload.data(), descriptor_template_plan.count});
-            const auto update = *descriptor_template;
-            scheduler.Record([layout, update, data](vk::CommandBuffer cmdbuf) {
-                cmdbuf.pushDescriptorSetWithTemplateKHR(update, layout, 0, data.data());
-            });
-            BbAndroidPerf::descriptor_template_draws.fetch_add(1, std::memory_order_relaxed);
-            return;
-        }
-    }
-#endif
     if (uses_push_descriptors) {
         if (!scheduler.IsRecordingDeferred()) {
             scheduler.Record([&](vk::CommandBuffer cmdbuf) {
-                cmdbuf.pushDescriptorSetKHR(bind_point, layout, 0, set_writes);
+                RecordPushDescriptors(cmdbuf, bind_point, layout, set_writes);
             });
             return;
         }
@@ -120,7 +132,7 @@ void Pipeline::BindResources(DescriptorWrites& set_writes,
                 }
             }
             scheduler.Record([bind_point, layout, heap](vk::CommandBuffer cmdbuf) {
-                cmdbuf.pushDescriptorSetKHR(bind_point, layout, 0, heap->writes);
+                RecordPushDescriptors(cmdbuf, bind_point, layout, heap->writes);
             });
             return;
         }
@@ -141,7 +153,7 @@ void Pipeline::BindResources(DescriptorWrites& set_writes,
             }
         }
         scheduler.Record([bind_point, layout, writes](vk::CommandBuffer cmdbuf) {
-            cmdbuf.pushDescriptorSetKHR(bind_point, layout, 0, writes);
+            RecordPushDescriptors(cmdbuf, bind_point, layout, writes);
         });
         return;
     }
