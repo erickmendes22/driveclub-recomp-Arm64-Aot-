@@ -78,7 +78,10 @@ void main()
     // Driveclub supplies current-to-previous motion in render pixels for camera and objects.
     vec2 velocity = texelFetch(InputVelocity, ivec2(InputPos), 0).rg;
     vec2 motion = velocity * params.renderSizeRcp * vec2(-2.0, 2.0);
-    if (any(isnan(motion)) || any(isinf(motion))) motion = vec2(0.0);
+    if (any(isnan(motion)) || any(isinf(motion))) {
+        motion = vec2(0.0);
+        depthclip = 1.0; // invalid motion must not retain stale history
+    }
 
     ////////////compute luma
     vec3 Colorrgb = clamp(texelFetch(InputColor, ivec2(InputPos), 0).xyz, vec3(0.0), vec3(65504.0));

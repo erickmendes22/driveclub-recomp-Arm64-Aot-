@@ -203,6 +203,43 @@ public final class RacingControlsTest extends InstrumentationTestCase {
         }
     }
 
+    public void testTiltRelativeNeutralAndDirection() {
+        // Synthetic gravity samples represent the same rotation in each display
+        // orientation, including an inclined or nearly flat neutral phone.
+        for (int rotation = 0; rotation < 4; ++rotation) {
+            for (float pitch : new float[]{0f, 30f, 75f, 90f}) {
+                float v = 9.8f * (float)Math.cos(Math.toRadians(pitch));
+                float z = 9.8f * (float)Math.sin(Math.toRadians(pitch));
+                float[] neutral = deviceGravity(0, v, z, rotation);
+                assertTrue(TiltMath.neutralUsable(neutral[0], neutral[1], neutral[2], rotation));
+                assertEquals(0f, TiltMath.relativeAngle(neutral[0], neutral[1], neutral[2],
+                        neutral[0], neutral[1], neutral[2], rotation), .001f);
+                for (float turn : new float[]{-28f, -12f, 12f, 28f}) {
+                    double angle = Math.toRadians(turn);
+                    float[] sample = deviceGravity(9.8f*(float)Math.sin(angle),
+                            v*(float)Math.cos(angle), z*(float)Math.cos(angle), rotation);
+                    float measured = TiltMath.relativeAngle(neutral[0], neutral[1], neutral[2],
+                            sample[0], sample[1], sample[2], rotation);
+                    assertEquals(turn, measured, .002f);
+                    assertEquals(Math.signum(turn), Math.signum(TiltMath.steering(measured,1)), 0f);
+                }
+            }
+        }
+        assertEquals(0f, TiltMath.steering(Float.NaN, 1), 0f);
+        assertEquals(0f, TiltMath.steering(2f, 1), 0f);
+        assertEquals(1f, TiltMath.steering(28f, 1), 0f);
+        assertEquals(-1f, TiltMath.steering(-28f, 1), 0f);
+    }
+
+    private static float[] deviceGravity(float h, float v, float z, int rotation) {
+        switch (rotation) {
+            case 1: return new float[]{-v, h, z};
+            case 2: return new float[]{-h, -v, z};
+            case 3: return new float[]{v, -h, z};
+            default: return new float[]{h, v, z};
+        }
+    }
+
     public void testWheelEditorMovesWithoutSendingSteeringInput() throws Exception {
         gestureOnUi(() -> {
             controls.setEditingWheel(true);

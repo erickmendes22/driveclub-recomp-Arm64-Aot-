@@ -460,8 +460,14 @@ public:
 
     void Record(vk::CommandBuffer command, vk::ImageView color, vk::ImageView depth,
                 vk::ImageView motion, vk::ImageView result, std::array<float, 2> jitter,
-                float horizontal_fov, bool reset) {
+                float horizontal_fov, bool reset, bool game_motion) {
         using Access = vk::AccessFlagBits2;
+        const bool reset_history = reset || !initialized || previous_game_motion != game_motion;
+        if (reset_history && reset_reports++ < 12) {
+            std::printf("GPU_GSR2 history reset=%s motion=%s jitter=(%.4f,%.4f)\n",
+                        !initialized ? "initial" : previous_game_motion != game_motion ? "motion-source" : "scene-gap",
+                        game_motion ? "game-temporal" : "camera", jitter[0], jitter[1]);
+        }
         const auto previous = initialized ? vk::ImageLayout::eGeneral : vk::ImageLayout::eUndefined;
         const vk::AccessFlags2 prior = initialized ? Access::eShaderRead | Access::eShaderWrite
                                                    : vk::AccessFlags2{};
@@ -477,7 +483,7 @@ public:
         const Parameters params{
             render_size, output_size, {1.0f / render_size[0], 1.0f / render_size[1]},
             {1.0f / output_size[0], 1.0f / output_size[1]}, jitter, 1.0f,
-            horizontal_fov, (reset || !initialized) ? 1u : 0u,
+            horizontal_fov, reset_history ? 1u : 0u,
         };
         const auto dispatch = [&](vk::Pipeline pipeline, const std::array<vk::DescriptorImageInfo, 5>& images,
                                   const std::array<u32, 2>& size) {
@@ -506,6 +512,7 @@ public:
                             image(*converted_color.view, *nearest), image(result), image(*history[next].view)},
                  output_size);
         initialized = true;
+        previous_game_motion = game_motion;
         latest = next;
     }
 
@@ -544,8 +551,8 @@ private:
     vk::UniqueDescriptorSetLayout descriptors;
     vk::UniquePipelineLayout layout;
     vk::UniquePipeline convert, upscale;
-    bool initialized = false;
-    u32 latest = 0;
+    bool initialized = false, previous_game_motion = false;
+    u32 latest = 0, reset_reports = 0;
 };
 #endif
 
@@ -1398,6 +1405,11 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
     const auto now = std::chrono::steady_clock::now();
     float frame_ms = std::chrono::duration<float, std::milli>(now - last_frame).count();
     if (!(frame_ms > 0.0f && frame_ms < 200.0f)) {
+#ifdef __ANDROID__
+        // A skipped composite or pause must not reproject an older scene
+        // with current game motion transforms.
+        reset = true;
+#endif
         frame_ms = 16.6f;
     }
     last_frame = now;
@@ -1549,9 +1561,11 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
                                   ? std::abs(current_dc_inputs.tan_half_fov_y)
                                   : std::tan(motion.VerticalFov() * 0.5f);
         const auto timing = scheduler.BeginTemporalTiming(Scheduler::SampledWork::Gsr2Dispatch);
+        // GSR samples the input at outputUV + jitter/renderSize. The
+        // viewport was shifted by +frame_jitter: no FSR/DLSS sign override.
         gsr2->Record(cmdbuf, color_view, depth_view, *motion_view, *result_view,
-                     {sign * frame_jitter[0], sign * frame_jitter[1]},
-                     std::max(tangent, 0.01f) * float(w) / float(h), reset);
+                     frame_jitter, std::max(tangent, 0.01f) * float(w) / float(h),
+                     reset, has_dc_inputs);
         if (timing) scheduler.EndTemporalTiming(*timing);
         if (fsr_capture && fsr_capture->Reserve(CaptureStage::FsrOutput)) {
             const vk::Image result{result_image};

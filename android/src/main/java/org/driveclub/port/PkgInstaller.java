@@ -150,20 +150,35 @@ final class PkgInstaller {
         });
     }
 
-    private static void checkBaseRegion(Context context, Uri target, String updateTitle) throws IOException {
-        System.loadLibrary("driveclub_android");
+    static void checkBaseRegion(Context context, Uri target, String updateTitle) throws IOException {
         try (RuntimeFiles files = new RuntimeFiles(context, target, target)) {
             if (!files.hasFile("game000.dat")) throw new IOException("A pasta ativa não contém o jogo base.");
-            String path = files.hasFile("sce_sys/param.sfo") ? "sce_sys/param.sfo" : "param.sfo";
-            if (!files.hasFile(path)) throw new IOException("A pasta do jogo base precisa de param.sfo para conferir a região da atualização.");
-            try (ParcelFileDescriptor fd = files.openDescriptor(path)) {
-                if (fd.getStatSize() < 0 || fd.getStatSize() > 65536)
-                    throw new IOException("param.sfo do jogo base inválido ou maior que 64 KiB.");
-                String baseTitle = LocalGame.sfoTitleNative("/proc/self/fd/" + fd.getFd());
-                if (!updateTitle.equals(baseTitle))
-                    throw new IOException("A atualização " + updateTitle + " exige um jogo base da mesma região. Região da pasta ativa: "
-                            + (baseTitle.isEmpty() ? "não identificada" : baseTitle) + ".");
+            String baseTitle = null, chosen = null;
+            StringJoiner failures = new StringJoiner("; ");
+            for (String path : new String[]{"sce_sys/param.sfo", "param.sfo"}) {
+                if (!files.hasFile(path)) continue;
+                String detected;
+                // SAF descriptors need not be regular files with a stat size, and
+                // native path reopening through /proc/self/fd can fail.
+                try (java.io.InputStream input = files.openInput(path)) {
+                    detected = InstalledTitle.read(input);
+                } catch (InstalledTitle.Conflict conflict) {
+                    throw new IOException("Metadados de região conflitantes em " + path + ": " + conflict.getMessage(), conflict);
+                } catch (IOException invalid) {
+                    failures.add(path + ": " + invalid.getMessage());
+                    continue;
+                }
+                if (baseTitle != null && !baseTitle.equals(detected))
+                    throw new IOException("Metadados de região conflitantes: " + chosen + "=" + baseTitle
+                            + ", " + path + "=" + detected + ".");
+                baseTitle = detected;
+                chosen = path;
             }
+            if (baseTitle == null) throw new IOException("Não foi possível identificar a região do jogo base. "
+                    + (failures.length() == 0 ? "param.sfo ausente." : failures.toString()));
+            if (!updateTitle.equals(baseTitle))
+                throw new IOException("A atualização " + updateTitle + " exige um jogo base da mesma região. Região da pasta ativa: "
+                        + baseTitle + " (" + chosen + ").");
         }
     }
 

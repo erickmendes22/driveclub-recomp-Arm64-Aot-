@@ -9,6 +9,7 @@ fn main() -> std::io::Result<()> {
         ("driveclub-base-test.pkg", "CUSA00093", false, false),
         ("driveclub-eu-base-test.pkg", "CUSA00003", false, false),
         ("driveclub-update-test.pkg", "CUSA00093", true, false),
+        ("driveclub-eu-update-test.pkg", "CUSA00003", true, false),
         ("driveclub-corrupt-test.pkg", "CUSA00093", false, true),
     ] {
         let path = root.join(name);

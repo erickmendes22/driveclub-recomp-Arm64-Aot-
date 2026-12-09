@@ -69,13 +69,9 @@ void main()
     vec2 Motion = mda.xy;
 
     ///ScreenPosToViewportScale&Bias
-    vec2 PrevUV;
-    PrevUV.x = clamp(-0.5 * Motion.x + Hruv.x, 0.0, 1.0);
-#ifdef REQUEST_NDC_Y_UP
-    PrevUV.y = clamp(0.5 * Motion.y + Hruv.y, 0.0, 1.0);
-#else
-    PrevUV.y = clamp(-0.5 * Motion.y + Hruv.y, 0.0, 1.0);
-#endif
+    // Unjittered history in UV coordinates. Reject out-of-bounds reprojection
+    // before sampling instead of retaining a stale edge pixel.
+    vec2 PrevUV = Hruv + vec2(-0.5, 0.5) * Motion;
 
     float depthfactor = mda.z;
     float ColorMax = mda.w;
@@ -84,8 +80,15 @@ void main()
                       all(lessThan(PrevUV, vec2(1.0)));
     vec4 History = useHistory ? textureLod(PrevHistoryOutput, PrevUV, 0.0) : vec4(0.0);
     vec3 HistoryColor = History.xyz;
-    float Historyw = History.w;
-    float Wfactor = clamp(abs(Historyw), 0.0, 1.0);
+    // The previous adaptation copied its history weight unchanged. After a
+    // reset it was zero forever. Store actual sample confidence in alpha.
+    float confidence = useHistory ? clamp(History.w, 0.0, 1.0) : 0.0;
+    if (any(isnan(History)) || any(isinf(History))) {
+        HistoryColor = vec3(0.0);
+        confidence = 0.0;
+        useHistory = false;
+    }
+    float Wfactor = 1.0 - confidence;
 
     /////upsample and compute box
     vec4 Upsampledcw = vec4(0.0);
@@ -94,7 +97,8 @@ void main()
     float biasmin = max(1.0f, 0.3 + 0.3 * biasmax);
     float biasfactor = max(0.25f * depthfactor, kernelfactor);
     float kernelbias = mix(biasmax, biasmin, biasfactor);
-    float motion_viewport_len = length(Motion * HistoryInfoViewportSize);
+    // NDC motion has twice the UV displacement.
+    float motion_viewport_len = length(0.5 * Motion * HistoryInfoViewportSize);
     float curvebias = mix(-2.0, -3.0, clamp(motion_viewport_len * 0.02, 0.0, 1.0));
 
     vec3 rectboxcenter = vec3(0.0);
@@ -276,7 +280,7 @@ void main()
     rectboxvar *= rectboxweight;
     rectboxvar = sqrt(abs(rectboxvar - rectboxcenter * rectboxcenter));
 
-    Upsampledcw.xyz =  clamp(Upsampledcw.xyz / Upsampledcw.w, rectboxmin-vec3(0.05), rectboxmax+vec3(0.05));
+    Upsampledcw.xyz = clamp(Upsampledcw.xyz / max(Upsampledcw.w, 1e-6), rectboxmin-vec3(0.05), rectboxmax+vec3(0.05));
     Upsampledcw.w = Upsampledcw.w * (1.0f / 3.0f) ;
 
 	float OneMinusWfactor = 1.0f - Wfactor;
@@ -306,10 +310,14 @@ void main()
 
     ////blend color
     float alphasum = max(EPSILON, basealpha + Upsampledcw.w);
-    float alpha = clamp(Upsampledcw.w / alphasum + float(!useHistory), 0.0, 1.0);
+    float alpha = clamp(Upsampledcw.w / alphasum, 0.08, 1.0);
+    if (!useHistory || depthfactor >= 0.95) alpha = 1.0;
     Upsampledcw.xyz = mix(HistoryColor, Upsampledcw.xyz, alpha);
     
-    imageStore(HistoryOutput, ivec2(gl_GlobalInvocationID.xy), vec4(Upsampledcw.xyz, Wfactor));
+    // Confidence grows on valid, agreeing samples and drops at disocclusion.
+    float agreement = useHistory ? mix(0.45, 1.0, lerpcontribution) * (1.0 - depthfactor) : 0.0;
+    float nextConfidence = min(1.0, confidence * agreement + 0.125);
+    imageStore(HistoryOutput, ivec2(gl_GlobalInvocationID.xy), vec4(Upsampledcw.xyz, nextConfidence));
 
     ////ycocg to rgb
     float x_z = Upsampledcw.x - Upsampledcw.z;

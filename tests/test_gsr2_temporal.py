@@ -1,0 +1,42 @@
+#!/usr/bin/env python3
+"""Check GSR2 coordinates and history and compile both actual shaders."""
+from pathlib import Path
+import math
+import subprocess
+import tempfile
+
+root = Path(__file__).resolve().parents[1]
+shader = root / "gpu/shadps4/video_core/host_shaders"
+up = (shader / "dc_gsr2_upscale.comp").read_text()
+convert = (shader / "dc_gsr2_convert.comp").read_text()
+cpp = (root / "gpu/shadps4/video_core/renderer_vulkan/vk_drive_aa.cpp").read_text()
+assert "frame_jitter, std::max(tangent" in cpp
+assert "reset || !initialized || previous_game_motion != game_motion" in cpp
+assert "vec2 PrevUV = Hruv + vec2(-0.5, 0.5) * Motion" in up
+assert "vec2 motion = velocity * params.renderSizeRcp * vec2(-2.0, 2.0)" in convert
+assert "confidence * agreement + 0.125" in up
+assert "vec4(Upsampledcw.xyz, nextConfidence)" in up
+assert "if (!useHistory || depthfactor >= 0.95) alpha = 1.0" in up
+for w,h,ow,oh in ((640,360,1280,720),(856,480,1280,720),
+                  (752,424,1280,720),(1280,720,1280,720)):
+    for jx,jy in ((-.25,.125),(.25,-.125),(0,0),(.125,.2)):
+        x,y = .35,.6
+        sampled = (x+jx/w,y+jy/h)
+        assert math.isclose(sampled[0]-jx/w,x,abs_tol=1e-9)
+        assert math.isclose(sampled[1]-jy/h,y,abs_tol=1e-9)
+        mv = (-2*8/w,2*(-3)/h)
+        prev = (x-.5*mv[0],y+.5*mv[1])
+        assert math.isclose(prev[0],x+8/w,abs_tol=1e-9)
+        assert math.isclose(prev[1],y-3/h,abs_tol=1e-9)
+confidence = 0
+for _ in range(8):
+    confidence = min(1.0, confidence + .125)
+assert confidence == 1
+assert min(1.0,confidence*0+.125) == .125
+with tempfile.TemporaryDirectory() as d:
+    for name in ("dc_gsr2_convert.comp","dc_gsr2_upscale.comp"):
+        binary = Path(d) / (name+".spv")
+        subprocess.run(["glslangValidator","-V","--target-env","vulkan1.1",
+                        str(shader/name),"-o",str(binary)],check=True)
+        subprocess.run(["spirv-val","--target-env","vulkan1.1",str(binary)],check=True)
+print("PASS: GSR2 coordinate, history reset and SPIR-V contracts")

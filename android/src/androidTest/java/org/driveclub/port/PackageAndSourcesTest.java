@@ -187,6 +187,74 @@ public final class PackageAndSourcesTest extends InstrumentationTestCase {
         noStaging();
     }
 
+    private static byte[] regionSfo(String title, String content) {
+        java.util.LinkedHashMap<String, String> fields = new java.util.LinkedHashMap<>();
+        if (title != null) fields.put("TITLE_ID", title);
+        if (content != null) fields.put("CONTENT_ID", content);
+        java.nio.ByteBuffer b = java.nio.ByteBuffer.allocate(1024).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        int keys = 20 + 16*fields.size(), values = keys;
+        for (String key : fields.keySet()) values += key.length()+1;
+        b.putInt(0x46535000).putInt(0x101).putInt(keys).putInt(values).putInt(fields.size());
+        int keyOffset = 0, valueOffset = 0, record = 20;
+        for (java.util.Map.Entry<String, String> entry : fields.entrySet()) {
+            byte[] key = (entry.getKey()+"\0").getBytes(StandardCharsets.US_ASCII);
+            byte[] value = (entry.getValue()+"\0").getBytes(StandardCharsets.US_ASCII);
+            b.position(record);
+            b.putShort((short)keyOffset).putShort((short)0x0204).putInt(value.length).putInt(value.length).putInt(valueOffset);
+            b.position(keys+keyOffset); b.put(key);
+            b.position(values+valueOffset); b.put(value);
+            keyOffset += key.length; valueOffset += value.length; record += 16;
+        }
+        return java.util.Arrays.copyOf(b.array(), values+valueOffset);
+    }
+
+    public void testEuropeanRegionUsesStructuredContentIdAndRejectsConflicts() throws Exception {
+        String eu = "EP9000-CUSA00003_00-XXXXXXXXXXXXXXXX";
+        String us = "UP9000-CUSA00093_00-XXXXXXXXXXXXXXXX";
+        assertEquals("CUSA00003", InstalledTitle.parse(regionSfo("CUSA00003", eu)));
+        assertEquals("CUSA00003", InstalledTitle.parse(regionSfo(null, eu)));
+        assertEquals("CUSA00003", InstalledTitle.parse(regionSfo("", eu)));
+        assertEquals("CUSA00093", InstalledTitle.parse(regionSfo("CUSA00093", null)));
+        try {
+            InstalledTitle.parse(regionSfo("CUSA00093", eu));
+            fail("Conflicting region fields must not be accepted");
+        } catch (InstalledTitle.Conflict expected) {}
+        try {
+            InstalledTitle.parse(("prefix " + eu).getBytes(StandardCharsets.US_ASCII));
+            fail("A text occurrence is not valid PSF metadata");
+        } catch (IOException expected) {}
+        Path folder = Files.createDirectories(installed.resolve("eu-content-id"));
+        Files.write(folder.resolve("game000.dat"), BASE_ARCHIVE.getBytes(StandardCharsets.UTF_8));
+        Files.write(folder.resolve("eboot.bin"), BASE_EXECUTABLE.getBytes(StandardCharsets.UTF_8));
+        Files.createDirectories(folder.resolve("sce_sys"));
+        Files.write(folder.resolve("sce_sys/param.sfo"), regionSfo(null, eu));
+        Uri target = Uri.fromFile(folder.toFile());
+        PkgInstaller.checkBaseRegion(context, target, "CUSA00003");
+        try {
+            PkgInstaller.checkBaseRegion(context, target, "CUSA00093");
+            fail("A US update cannot be applied to the EU base");
+        } catch (IOException expected) { assertTrue(expected.getMessage().contains("mesma região")); }
+        Files.write(folder.resolve("param.sfo"), regionSfo("CUSA00093", us));
+        try {
+            PkgInstaller.checkBaseRegion(context, target, "CUSA00003");
+            fail("Two conflicting metadata files cannot be accepted");
+        } catch (IOException expected) { assertTrue(expected.getMessage().contains("conflitantes")); }
+        Files.delete(folder.resolve("param.sfo"));
+        Uri update = fixture("driveclub-eu-update-test.pkg");
+        PkgInstaller.Plan plan = PkgInstaller.inspect(context, update);
+        assertEquals("CUSA00003", plan.titleId);
+        try {
+            PkgInstaller.installInto(context, update, plan, target, (done, total, path) -> true);
+            fail("The synthetic executable must still fail the version validation");
+        } catch (IOException expected) {
+            assertTrue(expected.toString(), expected.getMessage().contains("eboot") ||
+                    expected.getMessage().contains("ELF") || expected.getMessage().contains("SELF"));
+        }
+        assertEquals(BASE_EXECUTABLE, read(folder.resolve("eboot.bin")));
+        assertEquals(BASE_ARCHIVE, read(folder.resolve("game000.dat")));
+        assertFalse(Files.exists(folder.resolve("update-only.bin")));
+    }
+
     public void testDirectUpdateRestoresBaseAfterInvalidEboot() throws Exception {
         PkgInstaller.Result base = installFixture("driveclub-base-test.pkg", false, "01.00");
         library.publish(base, log, () -> false);
