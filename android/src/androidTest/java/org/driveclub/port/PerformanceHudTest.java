@@ -31,7 +31,8 @@ public final class PerformanceHudTest extends InstrumentationTestCase {
         AtomicReference<double[]> input = new AtomicReference<>();
         AtomicLong clock = new AtomicLong(1000);
         ui.onUi(() -> {
-            PerformanceHud hud = new PerformanceHud(getInstrumentation().getTargetContext(), input::get,
+            android.content.Context localized = AppLanguage.wrap(getInstrumentation().getTargetContext());
+            PerformanceHud hud = new PerformanceHud(localized, input::get,
                     new PerformanceSettings(PerformanceSettings.FIXED_60, 540, 720, true), clock::get);
             hud.refresh();
             assertTrue(hud.summary().contains("— FPS"));
@@ -70,7 +71,7 @@ public final class PerformanceHudTest extends InstrumentationTestCase {
 
             AtomicBoolean unavailable = new AtomicBoolean(true);
             List<String> diagnostics = new ArrayList<>();
-            PerformanceHud recovering = new PerformanceHud(getInstrumentation().getTargetContext(), () -> {
+            PerformanceHud recovering = new PerformanceHud(localized, () -> {
                 if (unavailable.get()) throw new UnsatisfiedLinkError("instrumentation only");
                 return sample(80, 40, 25, 1, 1);
             }, null, clock::get);
