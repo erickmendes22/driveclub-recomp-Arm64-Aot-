@@ -31,7 +31,7 @@ final class AppLanguage {
         } else {
             locale = Locale.forLanguageTag(TAGS[selected]);
         }
-        Configuration configuration = new Configuration(base.getResources().getConfiguration());
+        Configuration configuration = new Configuration();
         configuration.setLocale(locale);
         return base.createConfigurationContext(configuration);
     }
