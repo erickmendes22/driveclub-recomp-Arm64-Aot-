@@ -45,6 +45,7 @@ def main():
     # call the previous four-argument API used by FaultManager; no eligibility
     # predicate is duplicated or rewritten in this harness.
     has_residency_request = "BufferRequest request" in buffer_function
+    has_ring_sharing = "std::span<const RingBindings>" in ring_function
     harness = r'''
 #include <algorithm>
 #include <array>
@@ -54,6 +55,7 @@ def main():
 #include <cstdio>
 #include <cstring>
 #include <optional>
+#include <span>
 #include <utility>
 #include <vector>
 using u8 = std::uint8_t;
@@ -182,10 +184,23 @@ struct PreparedStage {
     std::vector<Shader::Sharp> buffer_sharps;
 };
 struct PreparedDraw { u32 num_stages = 0; std::vector<PreparedStage> stages; };
-struct RingBinding { u32 index, size; u64 offset; VAddr address; bool host_read; };
+struct RingBinding {
+    u32 index, size;
+    u64 offset;
+    VAddr address;
+    bool host_copy;
+    bool shareable = false;
+};
+namespace GraphicsCompat { inline constexpr bool AndroidBuild = true; }
+namespace BbAndroidPerf { std::atomic<u64> draw_constant_bytes_reused{}; }
 struct ConstantRing {
     std::vector<u8> bytes = std::vector<u8>(32768, 0);
-    std::optional<u64> Allocate(u64, u64) { return 0; }
+    u64 position{};
+    std::optional<u64> Allocate(u64 size, u64) {
+        const auto offset = position;
+        position += size;
+        return offset;
+    }
     u8* Data(u64 offset) { return bytes.data() + offset; }
     u8* HostCopy(u64 offset) { return Data(offset); }
     bool HasHostCopy() const { return false; }
@@ -198,17 +213,20 @@ struct Rasterizer {
     ConstantRing ring;
     ConstantRing* constant_ring = &ring;
     unsigned pending_writes = 0;
-    bool MotionBlurConstants(const Shader::Info&, u32, u64) const { return false; }
-    void CorrectMotionBlur(const Shader::Info&, u8*, u64) {}
+    bool patch_motion = false;
+    bool MotionBlurConstants(const Shader::Info&, u32, u64) const { return patch_motion; }
+    void CorrectMotionBlur(const Shader::Info&, u8* data, u64) { data[0] = 0x99; }
     static constexpr u64 UnresolvedWrite = ~u64{0};
     void TrackPendingGpuWrite(VAddr, u64, u64 position) {
         assert(position == UnresolvedWrite);
         ++pending_writes;
     }
     bool PendingWriteOverlaps(VAddr, u64) const { return false; }
-    void CollectRingBindings(const Shader::Info&, const PreparedDraw*,
-                             boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>&);
+    using RingBindings = boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>;
+    void CollectRingBindings(const Shader::Info&, const PreparedDraw*, RING_SHARING_PARAMETER
+                             RingBindings&);
 };
+RING_SHARING_SWITCH
 PRODUCTION_RING
 int main() {
     unsigned cases = 0, failures = 0;
@@ -252,7 +270,7 @@ int main() {
         Shader::Info info;
         info.buffers.push_back({.is_formatted = true});
         boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS> bindings;
-        raster.CollectRingBindings(info, nullptr, bindings);
+        raster.CollectRingBindings(info, nullptr, RING_SHARING_ARGUMENT bindings);
         u8 pixel = 0;
         if (!bindings.empty()) {
             pixel = raster.ring.bytes[bindings[0].offset];
@@ -267,14 +285,34 @@ int main() {
     Shader::Info info;
     info.buffers.push_back({});
     boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS> bindings;
-    raster.CollectRingBindings(info, nullptr, bindings);
+    raster.CollectRingBindings(info, nullptr, RING_SHARING_ARGUMENT bindings);
     check(bindings.size() == 1 && raster.ring.bytes[bindings[0].offset] == 0x11,
           "ordinary constants retain ring fast path", 4096);
+#ifdef TEST_RING_SHARING
+    const std::array<Rasterizer::RingBindings, 1> earlier{bindings};
+    const auto reads_before = raster.memory->reads;
+    Rasterizer::RingBindings second;
+    raster.CollectRingBindings(info, nullptr, earlier, second);
+    check(second.size() == 1 && second[0].offset == bindings[0].offset &&
+          raster.memory->reads == reads_before && BbAndroidPerf::draw_constant_bytes_reused == 4096,
+          "read-only stages of the same draw share a single immutable snapshot", 4096);
+    raster.patch_motion = true;
+    second.clear();
+    raster.CollectRingBindings(info, nullptr, earlier, second);
+    check(second.size() == 1 && second[0].offset != bindings[0].offset &&
+          raster.ring.bytes[second[0].offset] == 0x99 && raster.ring.bytes[bindings[0].offset] == 0x11,
+          "patched constants keep an independent copy", 4096);
+    raster.patch_motion = false;
+    second.clear();
+    raster.CollectRingBindings(info, nullptr, {}, second);
+    check(second.size() == 1 && second[0].offset != bindings[0].offset,
+          "independently recorded draws do not reuse a prior packet's snapshot", 4096);
+#endif
     for (const bool formatted : {false, true}) {
         bindings.clear(); raster.pending_writes = 0;
         info.buffers[0].is_written = true;
         info.buffers[0].is_formatted = formatted;
-        raster.CollectRingBindings(info, nullptr, bindings);
+        raster.CollectRingBindings(info, nullptr, RING_SHARING_ARGUMENT bindings);
         check(bindings.empty() && raster.pending_writes == 1,
               "GPU writes retain pending-write tracking", 4096);
     }
@@ -284,6 +322,11 @@ int main() {
 }
 '''
     harness = harness.replace("PRODUCTION_BUFFER", buffer_function).replace("PRODUCTION_RING", ring_function)
+    harness = harness.replace("RING_SHARING_PARAMETER",
+                              "std::span<const RingBindings>," if has_ring_sharing else "")
+    harness = harness.replace("RING_SHARING_ARGUMENT", "{}," if has_ring_sharing else "")
+    harness = harness.replace("RING_SHARING_SWITCH",
+                              "#define __ANDROID__\n#define TEST_RING_SHARING" if has_ring_sharing else "")
     harness = harness.replace("BUFFER_REQUEST_PARAMETER",
                               ", BufferRequest request = BufferRequest::AllowStream" if has_residency_request else "")
     harness = harness.replace("FAULT_BUFFER_REQUEST",
