@@ -324,9 +324,9 @@ static void RunSrtProgram(const u32* program, const u32* user_data, u32* flat) {
             const u32 offset = ((word & ~OpZeroed) == OpPushImm ? code[pc++] : values[--count]) << 2;
             u64 next = 0;
             if (!zeroed) {
-                if (depth != 0) Common::OrderedGuestReads::Before(pointer + offset, sizeof(next));
                 faulted = at;
-                std::memcpy(&next, pointer + offset, sizeof(next));
+                if (depth != 0) Common::OrderedGuestReads::Read(&next, pointer + offset, sizeof(next));
+                else std::memcpy(&next, pointer + offset, sizeof(next));
             }
             stack[depth++] = pointer;
             pointer = reinterpret_cast<const u8*>(next & 0xFFFFFFFFFFFFull);
@@ -341,9 +341,9 @@ static void RunSrtProgram(const u32* program, const u32* user_data, u32* flat) {
             const u32 offset = (imm ? code[pc++] : values[--count]) << 2;
             u32 value = 0;
             if (!zeroed) {
-                if (depth != 0) Common::OrderedGuestReads::Before(pointer + offset, sizeof(value));
                 faulted = at;
-                std::memcpy(&value, pointer + offset, sizeof(value));
+                if (depth != 0) Common::OrderedGuestReads::Read(&value, pointer + offset, sizeof(value));
+                else std::memcpy(&value, pointer + offset, sizeof(value));
             }
             flat[code[pc++]] = value;
             break;
@@ -411,11 +411,19 @@ void RunSrtWalker(const SrtProgramData* program, const u32* user_data, u32* flat
                 }
                 ranges[used++] = {base + range.first, range.end - range.first};
                 if (used == ranges.size()) {
-                    OrderedReads::BeforeRanges(ranges);
+                    if (OrderedReads::BeforeRanges(ranges, true)) {
+                        interpreted_calls.fetch_add(1, order);
+                        RunSrtProgram(program->words.data(), user_data, flat);
+                        return;
+                    }
                     used = 0;
                 }
             }
-            OrderedReads::BeforeRanges(std::span{ranges}.first(used));
+            if (OrderedReads::BeforeRanges(std::span{ranges}.first(used), true)) {
+                interpreted_calls.fetch_add(1, order);
+                RunSrtProgram(program->words.data(), user_data, flat);
+                return;
+            }
         }
         static thread_local u32 sequence{};
         // Compare each walker on its first use and sample it thereafter. The check's

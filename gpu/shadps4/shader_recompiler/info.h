@@ -272,9 +272,10 @@ struct Info : InfoPersistent {
         if (ptr_index != IR::NumScalarRegs) {
             std::memcpy(&base, &ud[ptr_index], sizeof(base));
             base = reinterpret_cast<const u32*>(VAddr(base) & 0xFFFFFFFFFFFFULL);
-            Common::OrderedGuestReads::Before(base + dword_offset, sizeof(T));
+            Common::OrderedGuestReads::Read(&data, base + dword_offset, sizeof(T));
+        } else {
+            std::memcpy(&data, base + dword_offset, sizeof(T));
         }
-        std::memcpy(&data, base + dword_offset, sizeof(T));
         return data;
     }
 

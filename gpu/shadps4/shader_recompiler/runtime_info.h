@@ -4,7 +4,9 @@
 #pragma once
 
 #include <algorithm>
+#include <cstring>
 #include <span>
+#include <type_traits>
 #include "common/types.h"
 #include "shader_recompiler/frontend/tessellation.h"
 #include "video_core/amdgpu/pixel_format.h"
@@ -232,6 +234,7 @@ struct HwFragmentRuntimeInfo {
     bool motion_vectors{false};
 
     bool operator==(const HwFragmentRuntimeInfo& other) const noexcept {
+        static_assert(std::has_unique_object_representations_v<PsInput>);
         return std::ranges::equal(color_buffers, other.color_buffers) &&
                en_flags == other.en_flags && addr_flags == other.addr_flags &&
                num_inputs == other.num_inputs && z_export_format == other.z_export_format &&
@@ -240,8 +243,7 @@ struct HwFragmentRuntimeInfo {
                dual_source_blending == other.dual_source_blending &&
                clip_distance_emulation == other.clip_distance_emulation &&
                motion_vectors == other.motion_vectors &&
-               std::ranges::equal(inputs.begin(), inputs.begin() + num_inputs, other.inputs.begin(),
-                                  other.inputs.begin() + num_inputs);
+               std::memcmp(inputs.data(), other.inputs.data(), num_inputs * sizeof(PsInput)) == 0;
     }
 };
 

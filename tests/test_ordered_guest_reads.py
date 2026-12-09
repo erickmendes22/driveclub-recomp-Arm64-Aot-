@@ -11,6 +11,7 @@ SOURCE = ROOT / "gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp"
 
 STUB = r'''
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -29,9 +30,19 @@ struct DrawPipe {
     }
 };
 struct Rasterizer {
-    struct PendingWrite { VAddr begin, end; u64 position; };
+    struct OrderedGuestWrite {
+        VAddr begin, end;
+        u64 position;
+        const u8* packet_literal{};
+        std::array<u8, 8> immediate{};
+        bool has_immediate{};
+
+        const u8* Literal() const {
+            return has_immediate ? immediate.data() : packet_literal;
+        }
+    };
     DrawPipe* draw_pipe{};
-    std::vector<PendingWrite> ordered_guest_writes{};
+    std::vector<OrderedGuestWrite> ordered_guest_writes{};
     VAddr ordered_guest_min = ~VAddr{0}, ordered_guest_max = 0;
     u64 last_memory_task{}, last_unknown_memory_task{};
     BbAndroidPerf::MemoryWait current_guest_read_source{};
@@ -42,7 +53,8 @@ struct Rasterizer {
     void WaitQueuedMemoryWrites(BbAndroidPerf::MemoryWait source) {
         draw_pipe->WaitFor(last_memory_task, source);
     }
-    void WaitGuestRanges(std::span<const Common::OrderedGuestReads::Range>, BbAndroidPerf::MemoryWait);
+    bool WaitGuestRanges(std::span<const Common::OrderedGuestReads::Range>, BbAndroidPerf::MemoryWait,
+                         void* output = nullptr, bool prefer_interpreter = false);
     Common::OrderedGuestReads OrderGuestReads(BbAndroidPerf::MemoryWait);
 };
 '''
@@ -101,14 +113,49 @@ int main() {
         assert(!Order::Active());
     }
     assert(pipe.waits.back() == 384);
-    std::puts("PASS: latest overlapping producer, unknown ordering, empty ranges and conservative fallback");
+    // Replay a read with both a full literal writer and a newer partial writer.
+    std::array<u8, 32> guest{};
+    const VAddr start = reinterpret_cast<VAddr>(guest.data());
+    rasterizer.address_order = true;
+    rasterizer.last_memory_task = 512;
+    rasterizer.last_unknown_memory_task = 0;
+    rasterizer.ordered_guest_min = start;
+    rasterizer.ordered_guest_max = start + guest.size();
+    const std::array<u8, 16> packet{1, 2, 3, 4, 5, 6, 7, 8};
+    rasterizer.ordered_guest_writes = {
+        {start, start + 16, 448, packet.data()},
+        {start + 8, start + 10, 512, nullptr, {9, 10}, true},
+    };
+    {
+        const auto order = rasterizer.OrderGuestReads(BbAndroidPerf::MemoryWait::Graphics);
+        const Order::Range window{start + 8, 2};
+        assert(Order::BeforeRanges(std::span{&window, 1}, true));
+        std::array<u8, 4> value{};
+        const auto old_waits = pipe.waits.size();
+        Order::Read(value.data(), guest.data() + 1, value.size());
+        assert((value == std::array<u8, 4>{2, 3, 4, 5}));
+        assert(pipe.waits.size() == old_waits && guest[1] == 0);
+        // Partial coverage must wait for the actual producer.
+        Order::Read(value.data(), guest.data() + 7, value.size());
+        assert(pipe.waits.size() == old_waits + 1 && pipe.waits.back() == 512);
+    }
+    rasterizer.ordered_guest_writes.push_back({start, start + 8, 576});
+    rasterizer.last_memory_task = 576;
+    {
+        const auto order = rasterizer.OrderGuestReads(BbAndroidPerf::MemoryWait::Graphics);
+        const Order::Range window{start, 4};
+        assert(!Order::BeforeRanges(std::span{&window, 1}, true));
+        assert(pipe.waits.back() == 576);
+    }
+    assert(BbAndroidPerf::forwarded_guest_reads.load() == 1);
+    std::puts("PASS: latest writer, literal forwarding, protection against partial and unknown writes");
 }
 '''
 
 def main():
     source = SOURCE.read_text()
     code = STUB + "\n" + "\n".join([
-        function(source, "void Rasterizer::WaitGuestRanges("),
+        function(source, "bool Rasterizer::WaitGuestRanges("),
         function(source, "Common::OrderedGuestReads Rasterizer::OrderGuestReads("),
     ]) + TEST
     with tempfile.TemporaryDirectory(prefix="driveclub-order-") as directory:

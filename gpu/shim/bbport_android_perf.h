@@ -64,7 +64,7 @@ inline std::atomic<std::uint64_t> readback_submitted_reused{}, readback_forced_s
     readback_large_misses{}, unchanged_register_writes{};
 inline std::atomic<std::uint64_t> pm4_write_faults_avoided{};
 inline std::atomic<std::uint64_t> deferred_compute{};
-inline std::atomic<std::uint64_t> range_order_scopes{};
+inline std::atomic<std::uint64_t> range_order_scopes{}, forwarded_guest_reads{};
 inline std::array<std::atomic<std::uint64_t>, static_cast<unsigned>(Pm4Stream::Count)>
     pm4_decoded_packets{};
 inline std::atomic<std::uint64_t> pm4_register_only_packets{}, pm4_ordered_host_commands{};
@@ -96,7 +96,7 @@ private:
     std::uint64_t packets{};
     std::uint64_t register_only{};
 };
-inline std::atomic<std::uint64_t> draw_batch_extensions{};
+inline std::atomic<std::uint64_t> draw_batch_extensions{}, draw_batch_retargets{};
 inline std::atomic<std::uint64_t> graphics_descriptor_writes_elided{}, guest_temporal_replaced{};
 inline std::atomic<std::uint64_t> draw_constant_bytes_reused{};
 inline std::atomic<std::uint64_t> vrs_primed_scene{}, vrs_primed_reflection{};

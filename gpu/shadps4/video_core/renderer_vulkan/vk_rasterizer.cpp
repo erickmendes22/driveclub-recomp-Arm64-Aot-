@@ -1053,8 +1053,30 @@ bool Rasterizer::RunInOrder(OrderedTask task, const void* data, u32 size, u64 to
                 std::erase_if(ordered_guest_writes, [&](const PendingWrite& pending) {
                     return pending.position <= consumed;
                 });
-                ordered_guest_writes.push_back(
-                    {write->address, write->address + write->bytes, last_memory_task});
+                auto& pending = ordered_guest_writes.emplace_back(
+                    OrderedGuestWrite{{write->address, write->address + write->bytes,
+                                       last_memory_task}, nullptr, {}, false});
+#ifdef __ANDROID__
+                static const bool forward_literals = [] {
+                    const char* value = std::getenv("BB_ANDROID_FORWARD_PM4_WRITES");
+                    return !value || value[0] != '0';
+                }();
+                if (forward_literals && write->literal.size() == write->bytes) {
+                    const VAddr literal_address = reinterpret_cast<VAddr>(write->literal.data());
+                    const VAddr task_address = reinterpret_cast<VAddr>(data);
+                    const u64 offset = literal_address - task_address;
+                    if (offset <= size && write->bytes <= size - offset) {
+                        // Stage A alone recycles packet storage, after the consumer has
+                        // retired it. The read path uses only packets still pending.
+                        pending.packet_literal = out + sizeof(TaskPacket) + offset;
+                    } else if (write->bytes <= pending.immediate.size()) {
+                        std::memcpy(pending.immediate.data(), write->literal.data(), write->bytes);
+                        pending.has_immediate = true;
+                    }
+                }
+#else
+                (void)pending;
+#endif
                 ordered_guest_min = write->address;
                 ordered_guest_max = write->address + write->bytes;
                 for (const auto& pending : ordered_guest_writes) {
@@ -1076,8 +1098,9 @@ void Rasterizer::WaitQueuedMemoryWrites(BbAndroidPerf::MemoryWait source) {
     }
 }
 
-void Rasterizer::WaitGuestRanges(std::span<const Common::OrderedGuestReads::Range> ranges,
-                                 BbAndroidPerf::MemoryWait source) {
+bool Rasterizer::WaitGuestRanges(std::span<const Common::OrderedGuestReads::Range> ranges,
+                                 BbAndroidPerf::MemoryWait source, void* output,
+                                 bool prefer_interpreter) {
     const auto overlaps = [](const auto& range, VAddr begin, VAddr end) {
         return range.size != 0 && range.address < end &&
                (range.address >= begin || range.size > begin - range.address);
@@ -1085,13 +1108,13 @@ void Rasterizer::WaitGuestRanges(std::span<const Common::OrderedGuestReads::Rang
     if (std::ranges::none_of(ranges, [&](const auto& range) {
             return overlaps(range, ordered_guest_min, ordered_guest_max);
         })) {
-        return;
+        return false;
     }
     // The ranges are all known before the SRT starts. A single wait for the
     // latest overlapping writer covers all earlier writers in queue order.
     const u64 consumed = draw_pipe->ConsumedPosition();
     if (consumed >= last_memory_task) {
-        return;
+        return false;
     }
     for (auto it = ordered_guest_writes.rbegin(); it != ordered_guest_writes.rend(); ++it) {
         if (it->position <= consumed) {
@@ -1100,10 +1123,32 @@ void Rasterizer::WaitGuestRanges(std::span<const Common::OrderedGuestReads::Rang
         if (std::ranges::any_of(ranges, [&](const auto& range) {
                 return overlaps(range, it->begin, it->end);
             })) {
+            if (const auto* literal = it->Literal()) {
+                const auto covers = [&](const auto& range) {
+                    return range.size != 0 && range.address >= it->begin &&
+                           range.address < it->end && range.size <= it->end - range.address;
+                };
+                if (prefer_interpreter && std::ranges::any_of(ranges, covers)) {
+                    return true;
+                }
+                if (output) {
+                    const auto& range = ranges.front();
+                    if (covers(range)) {
+                        // The newest overlapping packet supplies every byte of this read.
+                        // Stage B still commits the actual write in the original order.
+                        std::memcpy(output, literal + (range.address - it->begin), range.size);
+#ifdef __ANDROID__
+                        BbAndroidPerf::forwarded_guest_reads.fetch_add(1, std::memory_order_relaxed);
+#endif
+                        return true;
+                    }
+                }
+            }
             draw_pipe->WaitFor(it->position, source);
             break;
         }
     }
+    return false;
 }
 
 Common::OrderedGuestReads Rasterizer::OrderGuestReads(BbAndroidPerf::MemoryWait source) {
@@ -1130,9 +1175,11 @@ Common::OrderedGuestReads Rasterizer::OrderGuestReads(BbAndroidPerf::MemoryWait 
 #ifdef __ANDROID__
     BbAndroidPerf::range_order_scopes.fetch_add(1, std::memory_order_relaxed);
 #endif
-    return {this, [](void* context, std::span<const Common::OrderedGuestReads::Range> ranges) {
+    return {this, [](void* context, std::span<const Common::OrderedGuestReads::Range> ranges,
+                     void* output, bool prefer_interpreter) {
                 auto& self = *static_cast<Rasterizer*>(context);
-                self.WaitGuestRanges(ranges, self.current_guest_read_source);
+                return self.WaitGuestRanges(ranges, self.current_guest_read_source, output,
+                                            prefer_interpreter);
             }};
 }
 
@@ -2398,7 +2445,32 @@ void Rasterizer::FlushBatchAtRenderBoundary(const GraphicsPipeline* pipeline) {
             }
         }
         if (pass->MatchesAttachmentSlots(color_count, active_colors, DepthTargetEnabled(regs))) {
-            return;
+            const auto changes_image = [&](VideoCore::ImageId id, const RenderAttachment& current,
+                                           VAddr address) {
+                if (!id || !current.image || !address) {
+                    return false;
+                }
+                const auto* image = texture_cache.TryGetImage(id, 0);
+                return image && image->GetImage() == current.image &&
+                       (address < image->info.guest_address ||
+                        address - image->info.guest_address >= image->info.guest_size);
+            };
+            bool retarget = false;
+            for (u32 slot = 0; slot < color_count && !retarget; ++slot) {
+                if (active_colors & (1u << slot)) {
+                    retarget = changes_image(cb_descs[slot].first, pass->color_attachments[slot],
+                                             regs.color_buffers[slot].Address());
+                }
+            }
+            // A stencil allocation may be separate from the image's depth range.
+            if (!retarget && regs.depth_control.depth_enable && regs.depth_buffer.DepthValid()) {
+                retarget = changes_image(db_desc.first, pass->depth_stencil_attachment,
+                                         regs.depth_buffer.DepthAddress());
+            }
+            if (!retarget) {
+                return;
+            }
+            BbAndroidPerf::draw_batch_retargets.fetch_add(1, std::memory_order_relaxed);
         }
     }
 

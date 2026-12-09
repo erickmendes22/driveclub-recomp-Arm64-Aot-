@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
+#include <cstring>
 #include <span>
 
 #include "common/types.h"
@@ -15,7 +16,9 @@ public:
         VAddr address;
         u64 size;
     };
-    using Wait = void (*)(void*, std::span<const Range>);
+    // With an output pointer, the hook can satisfy a single read from an
+    // ordered packet. With prefer_interpreter, it can request individual reads.
+    using Wait = bool (*)(void*, std::span<const Range>, void* output, bool prefer_interpreter);
 
     OrderedGuestReads() = default;
     OrderedGuestReads(void* context, Wait wait) : context{context}, wait{wait}, previous{current} {
@@ -34,14 +37,25 @@ public:
     static void Before(const void* address, u64 size) {
         if (auto* order = current) [[unlikely]] {
             const Range range{reinterpret_cast<VAddr>(address), size};
-            order->wait(order->context, std::span{&range, 1});
+            order->wait(order->context, std::span{&range, 1}, nullptr, false);
         }
     }
 
-    static void BeforeRanges(std::span<const Range> ranges) {
+    static bool BeforeRanges(std::span<const Range> ranges, bool prefer_interpreter = false) {
         if (auto* order = current; order && !ranges.empty()) [[unlikely]] {
-            order->wait(order->context, ranges);
+            return order->wait(order->context, ranges, nullptr, prefer_interpreter);
         }
+        return false;
+    }
+
+    static void Read(void* output, const void* address, u64 size) {
+        if (auto* order = current) [[unlikely]] {
+            const Range range{reinterpret_cast<VAddr>(address), size};
+            if (order->wait(order->context, std::span{&range, 1}, output, false)) {
+                return;
+            }
+        }
+        std::memcpy(output, address, size);
     }
 
 private:
