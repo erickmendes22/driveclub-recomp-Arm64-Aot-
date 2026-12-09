@@ -697,7 +697,11 @@ bool BufferCache::OffloadReadback(VAddr device_addr, u64 size, bool is_write) {
         job.lazy = BbTrace::lazy_readback;
         // bbport: where a read fault's time goes (BB_FRAME_STATS 'Readback waits', BB_READBACK_LOG).
         const s64 t_start = timed ? BbTrace::NowNs() : 0;
+#ifdef __ANDROID__
+        liverpool->RecordReadbackInOrder([this, &job] { RecordReadback(job); });
+#else
         liverpool->SendCommand<true>([this, &job] { RecordReadback(job); });
+#endif
         const s64 t_recorded = timed ? BbTrace::NowNs() : 0;
         if (timed) {
             if constexpr (BB_DIAGNOSTICS) BbTrace::rb_pickup_ns.fetch_add(u64(t_recorded - t_start), std::memory_order_relaxed);

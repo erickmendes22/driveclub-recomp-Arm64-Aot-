@@ -111,7 +111,13 @@ struct Thread {
     EventCounter unit_dispatch{}, host_calls{}, word_host_calls{};
     std::atomic<uint64_t> host_ticks{}, host_timing_samples{}, vector_hooks{}, other_hooks{};
     uint64_t prev_host = 0, prev_units = 0;  // accessed only by the reporter
-    struct DispatchEntry { uint32_t key{}; const UnitFn* slot{}; };
+    struct DispatchEntry {
+        uint32_t key{};
+        union {
+            UnitFn entry{};
+            const UnitFn* slot;
+        };
+    };
     static constexpr size_t DispatchCacheSize = 128;
     DispatchEntry dispatch_cache[DispatchCacheSize]{};
     unsigned host_depth = 0;
@@ -146,6 +152,7 @@ struct Engine {
     std::vector<UnitFn> fns;        // per unit: what the dispatch table runs (patch variants replace entries; guest_cpu_aot_hooks.inc)
     std::atomic<uint64_t> dirty_count {0}, dirty_unchecked {0};
     uint8_t* dirty_flags = nullptr;       // the .so's bbr_dirty[] (units check it at entry), or null
+    bool fixed_dispatch_targets = false; // guards exist and the library has no replacement units
     const uint64_t* ends = nullptr;       // bbr_unit_end[] or null
     const uint64_t* ehashes = nullptr;    // bbr_unit_ehash[] or null
     uint64_t trap_units = 0;              // units the tool started dirty (unsupported IR ops)
@@ -292,6 +299,9 @@ inline UnitFn Lookup(uint64_t offset, Thread* thread = nullptr) {
     if (thread && E.dirty_flags) {
         cached = &thread->dispatch_cache[hash >> 25];
         if (cached->key == key) {
+            if (E.fixed_dispatch_targets) {
+                return cached->entry;
+            }
             return __atomic_load_n(cached->slot, __ATOMIC_ACQUIRE);
         }
     }
@@ -299,10 +309,18 @@ inline UnitFn Lookup(uint64_t offset, Thread* thread = nullptr) {
     for (;;) {
         const uint32_t k = E.table[h].key.load(std::memory_order_relaxed);
         if (k == key) {
+            const uint32_t index = E.table[h].index;
+            if (E.fixed_dispatch_targets) {
+                // The original entry still checks bbr_dirty and stops or
+                // handles a hook exactly as it does for a direct guest call.
+                const UnitFn entry = E.units[index].fn;
+                if (cached) *cached = {.key = key, .entry = entry};
+                return entry;
+            }
             // BuildTable allocates these slots once. Load their current contents even
             // on a cache hit, since a patch can replace the entry point.
-            const UnitFn* slot = &E.fns[E.table[h].index];
-            if (cached) *cached = {key, slot};
+            const UnitFn* slot = &E.fns[index];
+            if (cached) *cached = {.key = key, .slot = slot};
             return __atomic_load_n(slot, __ATOMIC_ACQUIRE);
         }
         if (k == 0) return nullptr;
@@ -881,6 +899,10 @@ void Load(const char* path) {
         for (uint64_t i = 0; i < E.count; ++i)
             if (E.dirty_flags[i]) { E.dirty[i] = 1; ++E.trap_units; }
     LoadVariantTables(so, abi_flags ? *abi_flags : 0);
+    const char* fixed_targets = std::getenv("BB_AOT_FIXED_DISPATCH");
+    E.fixed_dispatch_targets = E.dirty_flags && !V.nvfuncs &&
+                               !(fixed_targets && fixed_targets[0] == '0');
+    std::printf("AOT: dispatch targets %s\n", E.fixed_dispatch_targets ? "fixed" : "reloadable");
     E.so_lo &= ~uintptr_t(0xfff);
     E.on = true;
     std::printf("AOT: %s: %llu units; unit entry check %s, exact unit ranges %s; %llu units with unsupported ops have no native code\n", path,

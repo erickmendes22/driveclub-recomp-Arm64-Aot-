@@ -159,8 +159,30 @@ public:
     // the draw stream. The decoder can keep feeding the recorder behind it.
     template <typename Callback>
     void SendOrderedDrawCommand(Callback callback) {
+        QueueOrderedDrawCommand(callback, false);
+    }
+
+    // The guest thread needs the recording result. The decoder can still
+    // feed subsequent packets while the recorder reaches the readback.
+    template <typename Callback>
+    void RecordReadbackInOrder(Callback&& callback) {
+        std::mutex mutex;
+        std::condition_variable completed;
+        bool done = false;
+        QueueOrderedDrawCommand([&] {
+            callback();
+            std::scoped_lock lock{mutex};
+            done = true;
+            completed.notify_one();
+        }, true);
+        std::unique_lock lock{mutex};
+        completed.wait(lock, [&] { return done; });
+    }
+
+    template <typename Callback>
+    void QueueOrderedDrawCommand(Callback callback, bool readback) {
         static_assert(std::is_trivially_copyable_v<Callback>);
-        QueueHostCommand([this, callback] {
+        QueueHostCommand([this, callback, readback] {
             if (!rasterizer) {
                 callback();
                 return;
@@ -171,7 +193,7 @@ public:
                     std::memcpy(bytes.data(), data, bytes.size());
                     std::bit_cast<Callback>(bytes)();
                 },
-                &callback, sizeof(callback));
+                &callback, sizeof(callback), readback);
         }, false);
     }
 
@@ -251,7 +273,7 @@ private:
 
     void QueueHostCommand(Common::UniqueFunction<void> callback, bool needs_drain);
     void RunOrderedHostCommand(void (*task)(Vulkan::Rasterizer&, const u8*),
-                               const void* payload, u32 size);
+                               const void* payload, u32 size, bool readback);
     void ProcessCommands();
     void Process(std::stop_token stoken);
 

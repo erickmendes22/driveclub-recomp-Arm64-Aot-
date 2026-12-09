@@ -242,15 +242,20 @@ void Liverpool::QueueHostCommand(Common::UniqueFunction<void> callback, bool nee
 }
 
 void Liverpool::RunOrderedHostCommand(void (*task)(Vulkan::Rasterizer&, const u8*),
-                                      const void* payload, u32 size) {
+                                      const void* payload, u32 size, bool readback) {
     const bool queued = rasterizer->RunInOrder(task, payload, size,
                                                BbToggle::PipelinedTasks, false);
 #ifdef __ANDROID__
-    if (queued) {
+    if (readback) {
+        auto& counter = queued ? BbAndroidPerf::pm4_ordered_readbacks
+                               : BbAndroidPerf::pm4_inline_readbacks;
+        counter.fetch_add(1, std::memory_order_relaxed);
+    } else if (queued) {
         BbAndroidPerf::pm4_ordered_host_commands.fetch_add(1, std::memory_order_relaxed);
     }
 #else
     (void)queued;
+    (void)readback;
 #endif
 }
 

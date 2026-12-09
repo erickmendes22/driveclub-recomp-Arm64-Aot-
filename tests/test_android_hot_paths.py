@@ -29,10 +29,12 @@ def main():
 #include <array>
 #include <atomic>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <queue>
 #include <semaphore>
+#include <thread>
 #include <type_traits>
 #include <vector>
 #include <vulkan/vulkan.hpp>
@@ -134,11 +136,15 @@ struct Liverpool {
     Vulkan::Rasterizer* rasterizer{};
     void ProcessCommands();
     void QueueHostCommand(Common::UniqueFunction<void>, bool);
-    void RunOrderedHostCommand(void (*)(Vulkan::Rasterizer&, const u8*), const void*, u32);
+    void RunOrderedHostCommand(void (*)(Vulkan::Rasterizer&, const u8*), const void*, u32, bool);
     template <bool wait_done = false>
 ''' + function(liverpool_header, "void SendCommand(auto&& func)") + '''
     template <typename Callback>
 ''' + function(liverpool_header, "void SendOrderedDrawCommand(Callback callback)") + '''
+    template <typename Callback>
+''' + function(liverpool_header, "void RecordReadbackInOrder(Callback&& callback)") + '''
+    template <typename Callback>
+''' + function(liverpool_header, "void QueueOrderedDrawCommand(Callback callback, bool readback)") + '''
 };
 ''' + function(liverpool, "void Liverpool::QueueHostCommand(") + '''
 ''' + function(liverpool, "void Liverpool::RunOrderedHostCommand(") + '''
@@ -165,6 +171,43 @@ void TestOrderedCommands() {
     assert(order.back() == 23 && rasterizer.drains == 2);
 }
 
+void TestReadbackBacklog() {
+    Liverpool engine;
+    Vulkan::Rasterizer rasterizer;
+    engine.rasterizer = &rasterizer;
+    std::vector<int> order;
+    unsigned exclusive_drains = 0;
+    constexpr unsigned requests = 128;
+    for (unsigned i = 0; i < requests; ++i) {
+        engine.SendOrderedDrawCommand([&order] { order.push_back(1); });
+        std::atomic<bool> completed{false};
+        int result = 0;
+        std::jthread guest([&] {
+            engine.RecordReadbackInOrder([&] {
+                order.push_back(2);
+                result = 42;
+            });
+            assert(result == 42);
+            completed = true;
+        });
+        while (engine.num_commands.load() < 2) {
+            std::this_thread::yield();
+        }
+        engine.ProcessCommands();
+        exclusive_drains += rasterizer.drains;
+        assert(!completed && order.empty() && rasterizer.pending.size() == 2);
+        engine.SendOrderedDrawCommand([&order] { order.push_back(3); });
+        engine.ProcessCommands();
+        rasterizer.DrainDrawPipe(0);
+        guest.join();
+        assert(completed && (order == std::vector<int>{1, 2, 3}));
+        order.clear();
+        rasterizer.drains = 0;
+    }
+    std::printf("Readback backlog: %u ordered jobs completed; exclusive decoder drains %u to %u\\n",
+                requests, requests, exclusive_drains);
+}
+
 using namespace AmdGpu;
 constexpr auto route(PM4ItOpcode op) { return GraphicsPacketRoutes[static_cast<u32>(op)]; }
 static_assert(route(PM4ItOpcode::SetConfigReg) == GraphicsPacketRoute::RegistersOnly);
@@ -183,6 +226,7 @@ static_assert(!IsComputeShRegister(0x229, 40));
 int main() {
     TestRegisterUpdate();
     TestOrderedCommands();
+    TestReadbackBacklog();
     BufferCache cache;
     constexpr u64 window = READBACK_WINDOW_SIZE;
     cache.submitted_readbacks[1] = {window, 0, 8, 18};

@@ -92,6 +92,10 @@ struct RenderState {
         }
         // LOAD in the next draw can use the contents of a still-open render
         // pass. A new clear or layout/view change must open a new instance.
+        return WithoutClears() == next;
+    }
+
+    RenderState WithoutClears() const {
         auto loaded = *this;
         for (auto& color : loaded.color_attachments) {
             if (color.is_clear) {
@@ -108,7 +112,7 @@ struct RenderState {
             depth.stencil_clear = false;
             depth.clear_value[1] = 0;
         }
-        return loaded == next;
+        return loaded;
     }
 };
 static_assert(std::has_unique_object_representations_v<RenderState>);

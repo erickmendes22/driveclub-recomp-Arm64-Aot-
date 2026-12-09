@@ -496,6 +496,10 @@ jobs:
           set -o pipefail
           chmod +x aot-test/test-aot
           python3 android/tools/run-bionic-test.py --runtime out/android-bionic aot-test/test-aot "$PWD/aot-test/libtest-units.so" 2>&1 | tee aot-test/validation.txt
+          for fixed in 0 1; do
+            python3 android/tools/run-bionic-test.py --runtime out/android-bionic aot-test/test-aot \
+              "$PWD/aot-test/libtest-units.so" "$fixed" 2>&1 | tee -a aot-test/validation.txt
+          done
       - name: Recompile and execute real patched x86-64 code using the APK compiler and runtime
         run: |
           set -euo pipefail
@@ -509,6 +513,7 @@ jobs:
             --bundle-dir "$PWD/aot-test/bundle" --so "$fixture/libfixture.so" \
             --extra-entries "$fixture/required.txt" --check-entries "$entries" --dump-units "$fixture/unit-map.txt" \
             --stats "$fixture/compile.txt" 2>&1 | tee aot-test/compiler-patch-validation.txt
+          grep -E 'config:.*tso=0([[:space:]]|$)' "$fixture/compile.txt"
           java -cp aot-test org.driveclub.port.TestAotBootCoverage --verify "$fixture"
           python3 android/tools/run-bionic-test.py --runtime out/android-bionic aot-test/test-patch-trampoline \
             "$fixture/libfixture.so" "$fixture/runtime-image.bin" "$(cat "$fixture/entry.txt")" "$(cat "$fixture/branch-target.txt")" 2>&1 | tee aot-test/patch-execution-validation.txt
