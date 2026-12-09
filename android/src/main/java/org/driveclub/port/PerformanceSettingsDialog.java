@@ -38,8 +38,11 @@ final class PerformanceSettingsDialog {
             RadioButton choice = new RadioButton(activity);
             ids[i] = View.generateViewId();
             choice.setId(ids[i]); choice.setText(frames[i]); choice.setTextSize(15);
-            choice.setMinHeight(Math.round(48 * density));
-            modes.addView(choice);
+            choice.setMinHeight(Math.round(45 * density));
+            choice.setBackground(GarageChoices.panel(activity, i == current.frameMode));
+            RadioGroup.LayoutParams row = new RadioGroup.LayoutParams(-1, -2);
+            row.bottomMargin = Math.round(6 * density);
+            modes.addView(choice, row);
         }
         modes.check(ids[current.frameMode]);
         form.addView(modes);
@@ -55,6 +58,8 @@ final class PerformanceSettingsDialog {
         limit.setEnabled(current.frameMode == PerformanceSettings.VARIABLE);
         TextView timing = label(form, timingNote(current.frameMode, current.variableFpsLimit), false);
         modes.setOnCheckedChangeListener((group, id) -> {
+            for (int i = 0; i < group.getChildCount(); ++i)
+                group.getChildAt(i).setBackground(GarageChoices.panel(activity, ids[i] == id));
             for (int i = 0; i < ids.length; ++i) if (ids[i] == id) {
                 limit.setEnabled(i == PerformanceSettings.VARIABLE);
                 timing.setText(timingNote(i, PerformanceSettings.VARIABLE_FPS_LIMITS[limit.getSelectedItemPosition()]));
@@ -140,6 +145,7 @@ final class PerformanceSettingsDialog {
         CheckBox checkbox = new CheckBox(parent.getContext());
         checkbox.setText(text);
         checkbox.setTextSize(15);
+        checkbox.setBackground(GarageChoices.panel(parent.getContext(), false));
         checkbox.setMinHeight(Math.round(64 * parent.getResources().getDisplayMetrics().density));
         checkbox.setChecked(checked);
         parent.addView(checkbox);
@@ -174,8 +180,10 @@ final class PerformanceSettingsDialog {
         spinner.setAdapter(adapter);
         spinner.setSelection(selection);
         spinner.setContentDescription(description);
-        parent.addView(spinner, new LinearLayout.LayoutParams(-1,
-                Math.round(48 * parent.getResources().getDisplayMetrics().density)));
+        LinearLayout field = new LinearLayout(parent.getContext());
+        field.setBackground(GarageChoices.panel(parent.getContext(), false));
+        field.addView(spinner, -1, Math.round(48 * parent.getResources().getDisplayMetrics().density));
+        parent.addView(field, -1, -2);
         return spinner;
     }
 }

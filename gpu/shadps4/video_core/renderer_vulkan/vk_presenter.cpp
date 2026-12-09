@@ -75,6 +75,16 @@
 
 extern "C" void runtime_file_miss_stats(uint64_t* slow, uint64_t* fast, uint64_t* slow_us);
 
+#ifdef __ANDROID__
+namespace {
+std::atomic_bool android_fill_screen{false};
+}
+
+extern "C" void bbgpu_android_fill_screen(bool enabled) {
+    android_fill_screen.store(enabled, std::memory_order_relaxed);
+}
+#endif
+
 namespace Vulkan {
 
 namespace {
@@ -724,6 +734,10 @@ static vk::Rect2D FitImage(s32 frame_width, s32 frame_height, s32 swapchain_widt
 
 [[nodiscard]] vk::ImageBlit MakeImageBlitFit(s32 frame_width, s32 frame_height, s32 swapchain_width,
                                              s32 swapchain_height) {
+#ifdef __ANDROID__
+    if (android_fill_screen.load(std::memory_order_relaxed))
+        return MakeImageBlitStretch(frame_width, frame_height, swapchain_width, swapchain_height);
+#endif
     const auto& dst_rect = FitImage(frame_width, frame_height, swapchain_width, swapchain_height);
 
     return MakeImageBlit(frame_width, frame_height, dst_rect.extent.width, dst_rect.extent.height,

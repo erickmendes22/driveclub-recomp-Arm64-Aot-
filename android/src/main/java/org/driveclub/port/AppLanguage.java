@@ -1,7 +1,6 @@
 package org.driveclub.port;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.res.Configuration;
@@ -44,11 +43,10 @@ final class AppLanguage {
 
     static void show(Activity activity) {
         int previous = selected(activity);
-        new AlertDialog.Builder(activity).setTitle(R.string.app_language)
-                .setSingleChoiceItems(choices(activity), previous, (dialog, index) -> {
-                    dialog.dismiss();
+        GarageChoices.show(activity, activity.getString(R.string.app_language), choices(activity),
+                null, previous, 0, null, index -> {
                     if (index != previous && preferences(activity).edit().putString("tag", TAGS[index]).commit())
                         activity.recreate();
-                }).setNegativeButton(R.string.close, null).show();
+                });
     }
 }

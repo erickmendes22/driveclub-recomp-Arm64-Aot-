@@ -26,6 +26,13 @@ extern "C" int driveclub_runtime_main(int argc, char **argv);
 extern "C" void runtime_capture_set_screenshot_hook(int (*hook)(int enabled));
 extern "C" int bbgpu_android_graphics_capture(const char* archive);
 extern "C" void bbgpu_android_graphics_trial(int mode);
+extern "C" void bbgpu_android_fill_screen(bool enabled);
+
+extern "C" JNIEXPORT void JNICALL Java_org_driveclub_port_GameActivity_fillScreenNative(
+        JNIEnv*, jclass, jboolean enabled) {
+    bbgpu_android_fill_screen(enabled == JNI_TRUE);
+}
+
 
 namespace {
 JavaVM *vm;

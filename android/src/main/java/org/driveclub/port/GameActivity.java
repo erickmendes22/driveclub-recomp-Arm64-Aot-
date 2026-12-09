@@ -35,6 +35,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private static native void savePgoNative();
     private static native void inputNative(int buttons, float lx, float ly, float rx, float ry, float l2, float r2);
     private static native double[] performanceNative();
+    private static native void fillScreenNative(boolean enabled);
     private static native int graphicsCaptureNative(String archive);
     private static native void graphicsTrialNative(int mode);
     private boolean started, loaded;
@@ -117,6 +118,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             if (!BuildConfig.GAME_RUNTIME) throw new UnsatisfiedLinkError("Runtime ARM64 ausente nesta compilação");
             System.loadLibrary("driveclub_game");
             loaded = true;
+            fillScreenNative(PlayOverlaySettings.isScreenFilled(this));
             sendInput();
         } catch (LinkageError e) {
             log.write("Runtime", e.toString());
@@ -271,7 +273,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         if (ending || gameMenu != null) return;
         clearInput();
         String[] choices = {getString(R.string.continue_game), getString(R.string.pause_options), getString(R.string.controls_hud),
-                getString(R.string.patches_in_use), getString(R.string.graphics_diagnostics), getString(R.string.return_to_garage)};
+                getString(R.string.patches_in_use), getString(R.string.graphics_diagnostics),
+                getString(R.string.screen_framing), getString(R.string.return_to_garage)};
         LinearLayout panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
         panel.setPadding(dp(16), 0, dp(16), dp(12));
@@ -332,6 +335,9 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                 showGraphicsTools();
                 break;
             case 5:
+                chooseScreenFraming();
+                break;
+            case 6:
                 new AlertDialog.Builder(this).setTitle(R.string.return_to_garage_question)
                         .setMessage(R.string.end_session).setNegativeButton(R.string.keep_playing, null)
                         .setPositiveButton(R.string.exit, (confirm, which) -> endRuntime("Volta à garagem")).show();
@@ -339,6 +345,20 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             default:
                 break;
         }
+    }
+
+    private void chooseScreenFraming() {
+        GarageChoices.show(this, getString(R.string.screen_framing),
+                new String[]{getString(R.string.keep_aspect), getString(R.string.fill_screen)},
+                new String[]{getString(R.string.keep_aspect_hint), getString(R.string.fill_screen_hint)},
+                PlayOverlaySettings.isScreenFilled(this) ? 1 : 0, 0, null, selected -> {
+                    try {
+                        PlayOverlaySettings.saveScreenFilled(this, selected == 1);
+                        if (loaded && !ending) fillScreenNative(selected == 1);
+                    } catch (java.io.IOException error) {
+                        Toast.makeText(this, R.string.save_render_failure, Toast.LENGTH_LONG).show();
+                    }
+                });
     }
 
     private void sendPendingOptions() {

@@ -175,6 +175,24 @@ public final class RacingControlsTest extends InstrumentationTestCase {
         }
     }
 
+    public void testWheelEditorMovesWithoutSendingSteeringInput() throws Exception {
+        gestureOnUi(() -> {
+            controls.setEditingWheel(true);
+            android.graphics.PointF before = controls.wheelCenter();
+            Finger wheel = finger(17, bounds("Direção analógica"));
+            send(MotionEvent.ACTION_DOWN, wheel);
+            wheel.x += controls.getWidth() * .055f;
+            wheel.y -= controls.getHeight() * .085f;
+            send(MotionEvent.ACTION_MOVE, wheel);
+            send(MotionEvent.ACTION_UP, wheel);
+            android.graphics.PointF after = controls.wheelCenter();
+            assertTrue(after.x > before.x && after.y < before.y);
+            assertEquals(0f, output.get().lx, 0f);
+            controls.setEditingWheel(false);
+            assertEquals(after, controls.wheelCenter());
+        });
+    }
+
     public void testSteeringGasBrakeAndIndependentPointerRelease() throws Exception {
         gestureOnUi(this::checkSteeringGasBrakeAndIndependentPointerRelease);
     }

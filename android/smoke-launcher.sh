@@ -195,6 +195,20 @@ node 'Mostrar botões de menu' tap
 node 'Mostrar controles de corrida'
 adb exec-out screencap -p > out/launcher-preview/controles-menu.png
 node 'Voltar à garagem' tap
+phase 'Checking the wheel layout editor'
+scroll_to 'Editar posição do volante' tap
+node 'Posição do volante'
+node 'Restaurar posição' tap
+node 'Salvar posição' tap
+node 'Voltar à garagem' tap
+phase 'Checking screen framing choices'
+scroll_top
+scroll_to 'Tela e enquadramento' tap
+node 'Preencher tela (esticar)' tap
+adb shell run-as org.driveclub.port cat files/fill-screen | grep -qx '1'
+scroll_to 'Tela e enquadramento' tap
+node 'Manter proporção' tap
+adb shell run-as org.driveclub.port cat files/fill-screen | grep -qx '0'
 phase 'Checking launcher language changes'
 scroll_to 'Idioma do aplicativo · Português (Brasil)' tap
 node 'English' tap

@@ -294,6 +294,7 @@ public final class PortActivity extends Activity {
             Button configure = action(performance, getString(R.string.performance_options), () -> choosePerformance(false));
             configure.setContentDescription(getString(R.string.configure_graphics));
             sourceActions.add(configure);
+            action(performance, getString(R.string.screen_framing), this::chooseScreenFraming);
             LinearLayout patches = card(getString(R.string.patches));
             patches.addView(text(getString(R.string.graphics_patches_info), 14, MUTED, false));
             sourceActions.add(action(patches, getString(R.string.configure_patches), () -> choosePerformance(true)));
@@ -301,6 +302,8 @@ public final class PortActivity extends Activity {
             LinearLayout controls = card(getString(R.string.controls_hud));
             action(controls, getString(R.string.adjust_controls), () -> PlayOverlaySettings.show(this, this::body));
             action(controls, getString(R.string.test_controls), () -> startActivity(new Intent(this, ControlsPreviewActivity.class)));
+            action(controls, getString(R.string.edit_wheel), () -> startActivity(
+                    new Intent(this, ControlsPreviewActivity.class).putExtra("editWheel", true)));
             action(controls, getString(R.string.test_hud), () -> startActivity(
                     new Intent(this, ControlsPreviewActivity.class).putExtra("performancePreview", true)));
             pad = text(controller, 14, MUTED, false);
@@ -600,30 +603,37 @@ public final class PortActivity extends Activity {
         driverTask("Consultando os drivers instalados…", () -> DriverManager.list(this), drivers -> {
             String selected = DriverManager.selected(this);
             String[] labels = new String[drivers.size()];
+            String[] details = new String[labels.length];
+            int active = -1;
             for (int i = 0; i < drivers.size(); ++i) {
                 DriverManager.Driver driver = drivers.get(i);
-                labels[i] = translateDriverLabel(driver.name)
-                        + (driver.imported && driver.version != null && !driver.version.isEmpty() ? "\n" + driver.version : "")
-                        + (driver.id.equals(selected) ? " · selecionado" : "")
-                        + (driver.available ? "" : " · indisponível");
+                labels[i] = translateDriverLabel(driver.name);
+                if (driver.id.equals(selected)) active = i;
+                String version = driver.version;
+                if (!driver.available) details[i] = getString(R.string.driver_unavailable);
+                else if (version != null && !version.isEmpty() && !version.equals(driver.name))
+                    details[i] = version;
             }
-            new AlertDialog.Builder(this).setTitle(getString(R.string.driver_list))
-                    .setItems(labels, (dialog, index) -> showDriver(drivers.get(index), false))
-                    .setPositiveButton("Adicionar (.zip)", (dialog, which) -> addDriver())
-                    .setNegativeButton(getString(R.string.close), null).show();
+            GarageChoices.show(this, getString(R.string.driver_list), labels, details, active,
+                    R.string.import_driver, this::addDriver, index -> showDriver(drivers.get(index), false));
         });
     }
 
     private void browseTurnip() {
         driverTask("Consultando as releases do StevenMXZ…", TurnipCatalog::list, releases -> {
-            CharSequence[] choices = new CharSequence[releases.size()];
-            for (int i = 0; i < choices.length; ++i) choices[i] = releases.get(i).label();
-            new AlertDialog.Builder(this).setTitle("Turnip · StevenMXZ")
-                    .setItems(choices, (dialog, index) -> {
-                        TurnipCatalog.Asset asset = releases.get(index);
-                        driverTask(getString(R.string.download_status, asset.name),
-                                () -> TurnipCatalog.install(this, asset, log), driver -> showDriver(driver, true));
-                    }).setNegativeButton(getString(R.string.close), null).show();
+            String[] labels = new String[releases.size()];
+            String[] details = new String[labels.length];
+            for (int i = 0; i < labels.length; ++i) {
+                String release = releases.get(i).label();
+                int split = release.lastIndexOf(" · ");
+                labels[i] = split >= 0 ? release.substring(0, split) : release;
+                if (split >= 0) details[i] = release.substring(split + 3);
+            }
+            GarageChoices.show(this, "Turnip · StevenMXZ", labels, details, -1, 0, null, index -> {
+                TurnipCatalog.Asset asset = releases.get(index);
+                driverTask(getString(R.string.download_status, asset.name),
+                        () -> TurnipCatalog.install(this, asset, log), driver -> showDriver(driver, true));
+            });
         });
     }
 
@@ -730,6 +740,16 @@ public final class PortActivity extends Activity {
             });
         });
         dialog.show();
+    }
+
+    private void chooseScreenFraming() {
+        GarageChoices.show(this, getString(R.string.screen_framing),
+                new String[]{getString(R.string.keep_aspect), getString(R.string.fill_screen)},
+                new String[]{getString(R.string.keep_aspect_hint), getString(R.string.fill_screen_hint)},
+                PlayOverlaySettings.isScreenFilled(this) ? 1 : 0, 0, null, selected -> {
+                    try { PlayOverlaySettings.saveScreenFilled(this, selected == 1); }
+                    catch (IOException error) { notice(getString(R.string.screen_framing), error.getMessage()); }
+                });
     }
 
     private void chooseGameLanguage() {

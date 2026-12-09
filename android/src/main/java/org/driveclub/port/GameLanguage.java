@@ -1,7 +1,6 @@
 package org.driveclub.port;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.Context;
 import android.os.LocaleList;
 import android.os.ParcelFileDescriptor;
@@ -71,22 +70,30 @@ final class GameLanguage {
     }
 
     static void show(Activity activity, List<Integer> installed, Runnable changed) {
-        List<Integer> ids = new ArrayList<>();
-        ids.add(AUTO);
-        if (installed == null) {
-            for (int i = 0; i < TEXT.length; ++i) ids.add(i);
-        } else {
-            ids.addAll(installed);
-        }
-        String[] choices = new String[ids.size()];
-        for (int i = 0; i < choices.length; ++i) choices[i] = label(activity, ids.get(i));
+        Set<Integer> order = new LinkedHashSet<>();
+        order.add(AUTO);
         int previous = preference(activity);
-        new AlertDialog.Builder(activity).setTitle(R.string.game_language)
-                .setSingleChoiceItems(choices, ids.indexOf(previous), (dialog, choice) -> {
-                    activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putInt("id", ids.get(choice)).apply();
-                    dialog.dismiss();
+        if (previous >= 0) order.add(previous);
+        add(order, forLocale(android.content.res.Resources.getSystem().getConfiguration().getLocales().get(0)));
+        add(order, AMERICAN_ENGLISH);
+        add(order, 20);
+        if (installed == null) {
+            for (int i = 0; i < TEXT.length; ++i) order.add(i);
+        } else {
+            order.addAll(installed);
+            order.removeIf(id -> id != AUTO && !installed.contains(id));
+        }
+        List<Integer> ids = new ArrayList<>(order);
+        String[] choices = new String[ids.size()];
+        String[] details = new String[choices.length];
+        for (int i = 0; i < choices.length; ++i)
+            choices[i] = ids.get(i) == AUTO ? activity.getString(R.string.automatic) : label(activity, ids.get(i));
+        details[0] = activity.getString(R.string.follows_android);
+        GarageChoices.show(activity, activity.getString(R.string.game_language), choices, details,
+                ids.indexOf(previous), 0, null, index -> {
+                    activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putInt("id", ids.get(index)).apply();
                     changed.run();
-                }).setNegativeButton(R.string.close, null).show();
+                });
     }
 
     static int forLocale(Locale locale) {

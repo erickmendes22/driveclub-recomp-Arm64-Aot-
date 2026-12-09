@@ -3,6 +3,7 @@ package org.driveclub.port;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
+import android.graphics.PointF;
 import android.graphics.Path;
 import android.graphics.Rect;
 import android.graphics.RectF;
@@ -65,12 +66,19 @@ public final class RacingControls extends View {
     private boolean menu;
     private float unit=1, scale=1, steeringCurve=1.25f;
 
+    static final float DEFAULT_WHEEL_X = .18f, DEFAULT_WHEEL_Y = .77f;
     private int drivingMethod = PlayOverlaySettings.WHEEL, wheelPosition;
+    private PointF editedWheel;
+    private boolean editingWheel;
+    private int wheelPointer = -1;
+    private float dragOffsetX, dragOffsetY;
     private Runnable recenter = () -> {};
 
     void setTiltRecenter(Runnable callback) { recenter = callback; }
 
-    void configure(float scale, float opacity, float steeringCurve, int drivingMethod, int wheelPosition) {
+    void configure(float scale, float opacity, float steeringCurve, int drivingMethod, int wheelPosition,
+                   PointF wheelCenter) {
+        editedWheel = wheelCenter;
         this.drivingMethod = drivingMethod;
         this.wheelPosition = wheelPosition;
         releaseAll();
@@ -107,11 +115,54 @@ public final class RacingControls extends View {
         announceForAccessibility(menu ? "Botões de menu" : "Controles de corrida");
     }
     public void releaseAll() {
+        wheelPointer = -1;
         ++generation; touches.clear(); state=State.neutral();
         if (getParent()!=null) getParent().requestDisallowInterceptTouchEvent(false);
         if (listener!=null) listener.onInput(state);
         invalidate();
     }
+    void setEditingWheel(boolean editing) {
+        editingWheel = editing;
+        if (editing) menu = false;
+        releaseAll();
+        rebuild();
+    }
+
+    void resetWheelCenter() {
+        editedWheel = new PointF(DEFAULT_WHEEL_X, DEFAULT_WHEEL_Y);
+        rebuild();
+    }
+
+    PointF wheelCenter() {
+        return editedWheel == null ? new PointF(DEFAULT_WHEEL_X, DEFAULT_WHEEL_Y - .07f * wheelPosition)
+                : new PointF(editedWheel.x, editedWheel.y);
+    }
+
+    private boolean dragWheel(MotionEvent event) {
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            Control wheel = hit(event.getX(), event.getY());
+            if (wheel == null || wheel.id != LEFT) return false;
+            wheelPointer = event.getPointerId(0);
+            dragOffsetX = wheel.bounds.centerX() - event.getX();
+            dragOffsetY = wheel.bounds.centerY() - event.getY();
+            return true;
+        }
+        if (wheelPointer == -1) return false;
+        int index = event.findPointerIndex(wheelPointer);
+        if (index >= 0 && (action == MotionEvent.ACTION_MOVE || action == MotionEvent.ACTION_UP)) {
+            float radius = 52 * unit;
+            float x = clamp(event.getX(index) + dragOffsetX, radius + 10 * unit, getWidth() * .46f - radius);
+            float y = clamp(event.getY(index) + dragOffsetY, radius + 53 * unit, getHeight() - radius - 10 * unit);
+            editedWheel = new PointF(x / getWidth(), y / getHeight());
+            rebuild();
+        }
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL
+                || (action == MotionEvent.ACTION_POINTER_UP && event.getPointerId(event.getActionIndex()) == wheelPointer))
+            wheelPointer = -1;
+        return true;
+    }
+
     @Override protected void onSizeChanged(int w,int h,int oldw,int oldh) {
         releaseAll(); rebuild();
     }
@@ -132,9 +183,13 @@ public final class RacingControls extends View {
         add(MODE,0,
                 menu?"Mostrar controles de corrida":"Mostrar botões de menu",w-m-48*u,m,48*u,48*u,false);
         add(PAUSE,0x8,"Pausar (Options)",w-m-104*u,m,48*u,48*u,false);
-        if (menu || drivingMethod == PlayOverlaySettings.WHEEL) {
+        if (menu || editingWheel || drivingMethod == PlayOverlaySettings.WHEEL) {
+            PointF center = wheelCenter();
+            float radius = 52 * u;
+            float x = clamp(center.x*w, m+radius, w*.46f-radius) - radius;
+            float y = clamp(center.y*h, 53*u+radius, h-m-radius) - radius;
             add(LEFT,0,"Direção analógica; deslize o volante para virar",
-                    menu ? m : m+14*u,h-m-(menu?104:132+22*wheelPosition)*u,104*u,104*u,true);
+                    menu ? m : x,menu ? h-m-104*u : y,104*u,104*u,true);
         } else if (drivingMethod == PlayOverlaySettings.ARROWS) {
             add(TURN_LEFT,0,"Virar à esquerda",m+8*u,h-m-64*u,60*u,58*u,false);
             add(TURN_RIGHT,0,"Virar à direita",m+76*u,h-m-64*u,60*u,58*u,false);
@@ -184,6 +239,7 @@ public final class RacingControls extends View {
         return false;
     }
     @Override public boolean onTouchEvent(MotionEvent event) {
+        if (editingWheel) return dragWheel(event);
         int action=event.getActionMasked(),index=event.getActionIndex();
         if (action==MotionEvent.ACTION_CANCEL) { releaseAll(); return true; }
         if (action==MotionEvent.ACTION_DOWN) {
@@ -288,6 +344,12 @@ public final class RacingControls extends View {
         float u=unit,cx=control.bounds.centerX(),cy=control.bounds.centerY(),r=40*u;
         paint.setStyle(Paint.Style.FILL);paint.setColor(active?0x6820242d:0x30101720);
         canvas.drawCircle(cx,cy,r,paint);
+        if (editingWheel) {
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(1.5f*u);
+            paint.setColor(RED);
+            canvas.drawCircle(cx,cy,r+9*u,paint);
+        }
         canvas.save();canvas.rotate(state.lx*110,cx,cy);
         paint.setStyle(Paint.Style.STROKE);paint.setStrokeCap(Paint.Cap.ROUND);
         paint.setStrokeWidth(4*u);paint.setColor(active?0xeef4f6fa:0xaaf4f6fa);

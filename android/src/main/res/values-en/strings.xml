@@ -250,4 +250,17 @@
     <string name="group_geometry_hint">Uses the original distant object culling to reduce rendering work.</string>
     <string name="group_photo_hint">Reduces photo mode processing and removes camera limits.</string>
     <string name="group_fsr_hint">Changes apply the next time you start the game. FSR keeps the blur data needed for reconstruction.</string>
+    <string name="screen_framing">Display framing</string>
+    <string name="keep_aspect">Keep aspect ratio</string>
+    <string name="keep_aspect_hint">Preserves the original image proportions.</string>
+    <string name="fill_screen">Fill screen (stretch)</string>
+    <string name="fill_screen_hint">Uses the full screen width. The picture may look wider.</string>
+    <string name="edit_wheel">Edit steering wheel position</string>
+    <string name="wheel_position">Steering wheel position</string>
+    <string name="drag_wheel_hint">Drag the wheel to a place your thumb can reach.</string>
+    <string name="reset_wheel">Reset position</string>
+    <string name="save_wheel">Save position</string>
+    <string name="driver_unavailable">Driver unavailable</string>
+    <string name="automatic">Automatic</string>
+    <string name="follows_android">Uses the Android language</string>
 </resources>
