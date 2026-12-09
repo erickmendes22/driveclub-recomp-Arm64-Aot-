@@ -37,6 +37,9 @@ public final class DriverSelectionUiTest extends ActivityInstrumentationTestCase
                 View system = described(activity.getWindow().getDecorView(), "Sistema");
                 assertNotNull("System tab must be available", system);
                 assertTrue(system.performClick());
+            });
+            awaitDriverButtonEnabled(activity, ui, "Adicionar driver (.zip)");
+            ui.onUi(() -> {
                 Button add = button(activity.getWindow().getDecorView(), "Adicionar driver (.zip)");
                 assertNotNull("Custom driver import must be exposed in the graphics card", add);
                 assertTrue(add.isEnabled());
@@ -84,7 +87,12 @@ public final class DriverSelectionUiTest extends ActivityInstrumentationTestCase
         getInstrumentation().addMonitor(picker);
         try {
             ui.onUi(() -> {
-                assertTrue(described(activity.getWindow().getDecorView(), "Sistema").performClick());
+                View system = described(activity.getWindow().getDecorView(), "Sistema");
+                assertNotNull("System tab must be available", system);
+                assertTrue(system.performClick());
+            });
+            awaitDriverButtonEnabled(activity, ui, "Adicionar driver (.zip)");
+            ui.onUi(() -> {
                 Button add = button(activity.getWindow().getDecorView(), "Adicionar driver (.zip)");
                 assertNotNull(add);
                 assertTrue(add.isEnabled());
@@ -116,6 +124,23 @@ public final class DriverSelectionUiTest extends ActivityInstrumentationTestCase
         } finally {
             getInstrumentation().removeMonitor(picker);
         }
+    }
+
+    /** The startup Vulkan probe and PKG recovery run on the worker, not the UI thread.
+     *  Wait for real action availability, then still assert and click the live control. */
+    private static void awaitDriverButtonEnabled(PortActivity activity, PerformanceTestSupport ui,
+                                                  String label) throws Exception {
+        long deadline = SystemClock.uptimeMillis() + 15000;
+        java.util.concurrent.atomic.AtomicBoolean ready = new java.util.concurrent.atomic.AtomicBoolean();
+        do {
+            ui.onUi(() -> {
+                Button current = button(activity.getWindow().getDecorView(), label);
+                ready.set(current != null && current.isEnabled());
+            });
+            if (ready.get()) return;
+            SystemClock.sleep(50);
+        } while (SystemClock.uptimeMillis() < deadline);
+        fail("Driver action did not become enabled after launcher startup: " + label);
     }
 
     private boolean waitForText(String text) {
