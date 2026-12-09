@@ -203,6 +203,38 @@ public final class ArchiveQualityTest extends InstrumentationTestCase {
         } catch (java.io.IOException expected) { assertTrue(Arrays.equals(pack, original)); }
     }
 
+    public void testIndexedXmlPreservesPrologAndTailAndHonorsItsRecordSize() throws Exception {
+        String prolog = "\u00ef\u00bb\u00bf<?xml version='1.0'?>\r\n" +
+                "<!-- <ViewportQuality> is documentation -->";
+        String document = prolog + "<ViewportQuality version='1'>" +
+                "<Configuration name='default'><Lighting maxShadowCastingSpots='8'/></Configuration>" +
+                "</ViewportQuality >\0\u00ff";
+        byte[] pack = rpk(document, "other.xml");
+        int length = pack.length;
+        assertEquals(ArchiveQuality.LOCAL_SPOTS,
+                RpkViewportResource.apply(pack, ArchiveQuality.LOCAL_SPOTS, ignored -> {}));
+        String changed = new String(pack, StandardCharsets.ISO_8859_1);
+        assertTrue(changed.contains(prolog + "<ViewportQuality version='1'>"));
+        assertTrue(changed.contains("maxShadowCastingSpots='6'"));
+        assertTrue(changed.contains("</ViewportQuality >\0\u00ff"));
+        assertEquals(length, pack.length);
+
+        pack = rpk(document, "other.xml");
+        java.nio.ByteBuffer index = java.nio.ByteBuffer.wrap(pack)
+                .order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        int toc = index.getInt(34);
+        int namesSize = index.getInt(toc + 36);
+        int firstEntry = toc + 60 + namesSize;
+        index.putInt(firstEntry + 8, latin(document).length + 23);
+        byte[] before = pack.clone();
+        try {
+            RpkViewportResource.apply(pack, ArchiveQuality.LOCAL_SPOTS, ignored -> {});
+            fail("The indexed span must cover the full XML header and contents");
+        } catch (java.io.IOException expected) {
+            assertTrue(Arrays.equals(pack, before));
+        }
+    }
+
     public void testAbsentPatchTargetLeavesOriginalPackIntact() throws Exception {
         byte[] original = "<ViewportQuality><Configuration name=\"default\" /></ViewportQuality>"
                 .getBytes(StandardCharsets.UTF_8);

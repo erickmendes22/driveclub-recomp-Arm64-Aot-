@@ -83,8 +83,14 @@ final class RpkViewportResource {
             selected = e;
         }
         if (selected == null) throw bad("viewportquality.xml ausente nos nomes de " + xml.size() + " recursos XML");
-        int boundary = pack.length;
-        if (toc > selected.offset) boundary = toc;
+        // The TOC resource size includes the EVOS header. A readable byte
+        // after the record may still belong to the following resource.
+        final int xmlHeaderSize = 8 + 8 + 4 + 4;
+        long declaredEnd = (long) selected.offset + selected.size;
+        if (selected.size < xmlHeaderSize || declaredEnd > pack.length)
+            throw bad("registro XML fora do pacote");
+        int boundary = (int) declaredEnd;
+        if (toc > selected.offset) boundary = Math.min(boundary, toc);
         for (int offset : offsets) if (offset > selected.offset) boundary = Math.min(boundary, offset);
         b.position(selected.offset);
         b.limit(boundary);
@@ -93,13 +99,14 @@ final class RpkViewportResource {
         if (b.getLong() != selected.uid) throw bad("identificador XML não corresponde à tabela");
         int xmlVersion = b.getInt();
         int length = number(b);
-        if (length == 0 || length > MAX_XML || length > selected.size) throw bad("tamanho XML inválido");
+        if (length == 0 || length > MAX_XML || length > selected.size - xmlHeaderSize)
+            throw bad("tamanho XML inválido");
         need(b, length);
         int payload = b.position();
         byte[] document = Arrays.copyOfRange(pack, payload, payload + length);
         diagnostic.accept(String.format(Locale.ROOT, "viewportquality.xml UID=%016x versão=%08x offset=%d bytes=%d RPK=%d",
                 selected.uid, xmlVersion, payload, length, pack.length));
-        int applied = ArchiveQualityEditor.apply(document, requested, diagnostic);
+        int applied = ArchiveQualityEditor.applyResource(document, requested, diagnostic);
         if (applied != 0) System.arraycopy(document, 0, pack, payload, length);
         return applied;
     }

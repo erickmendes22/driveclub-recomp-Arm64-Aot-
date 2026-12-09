@@ -15,7 +15,7 @@ import java.math.BigDecimal;
 
 /** Byte-preserving editor for the embedded viewport-quality resource. No XML reserialization. */
 final class ArchiveQualityEditor {
-    private static final String OPEN = "<ViewportQuality>", CLOSE = "</ViewportQuality>";
+    private static final String OPEN = "<ViewportQuality>";
     private static final Pattern ATTR = Pattern.compile("([A-Za-z_][A-Za-z0-9_.:-]*)\\s*=\\s*(['\"])(.*?)\\2", Pattern.DOTALL);
     private static final String[] TAGS = {"static_objects", "ground", "transient"};
     private static final class Edit {
@@ -238,10 +238,11 @@ final class ArchiveQualityEditor {
         }
         out.append(original, at, original.length());
         int pad = original.length() - out.length();
-        if (pad < 0 || !out.toString().endsWith(CLOSE)) throw invalid("tamanho inválido após edição");
+        int closing = out.lastIndexOf("</ViewportQuality");
+        if (pad < 0 || closing < 0) throw invalid("tamanho inválido após edição");
         char[] spaces = new char[pad];
         Arrays.fill(spaces, ' ');
-        out.insert(out.length() - CLOSE.length(), new String(spaces));
+        out.insert(closing, new String(spaces));
         String changed = out.toString();
         if (!doc.recovered.equals(parse(changed).recovered))
             throw invalid("edição alterou a estrutura legada");
@@ -256,8 +257,15 @@ final class ArchiveQualityEditor {
     }
     // Locate the actual closing root, not the first occurrence of its text.
     // A commented example, CDATA or a quoted attribute is not a root boundary.
-    private static int rootEnd(String source) throws IOException {
-        int at = 0, depth = 0;
+    private static boolean isRootTag(String source, int start, int end, boolean closing) {
+        String prefix = closing ? "</ViewportQuality" : "<ViewportQuality";
+        int suffix = start + prefix.length();
+        return suffix <= end && source.startsWith(prefix, start) &&
+                (suffix == end || Character.isWhitespace(source.charAt(suffix)));
+    }
+
+    private static int rootEnd(String source, int from) throws IOException {
+        int at = from, depth = 0;
         while (at < source.length()) {
             int start = source.indexOf('<', at);
             if (start < 0) break;
@@ -271,8 +279,8 @@ final class ArchiveQualityEditor {
                 continue;
             }
             int end = tagEnd(source, start);
-            if (source.startsWith(OPEN, start)) ++depth;
-            if (source.startsWith(CLOSE, start) && --depth == 0) return end + 1;
+            if (isRootTag(source, start, end, false)) ++depth;
+            if (isRootTag(source, start, end, true) && --depth == 0) return end + 1;
             at = end + 1;
         }
         throw invalid("fechamento real ViewportQuality ausente");
@@ -294,7 +302,7 @@ final class ArchiveQualityEditor {
             try {
                 String tail = new String(pack, start, Math.min(pack.length - start, 4 << 20),
                         StandardCharsets.ISO_8859_1);
-                String candidate = tail.substring(0, rootEnd(tail));
+                String candidate = tail.substring(0, rootEnd(tail, 0));
                 Document structure = parse(candidate);
                 if (structure.root.child("Configuration", "default") == null)
                     throw invalid("configuração padrão ausente ou ambígua");
@@ -313,6 +321,41 @@ final class ArchiveQualityEditor {
         diagnostic.accept("ViewportQuality offset=" + selected + " bytes=" + document.length() +
                 " candidatos=" + candidates + " recuperações=" + parsed.recovered.size() +
                 " " + String.join(", ", parsed.recovered.subList(0, Math.min(8, parsed.recovered.size()))));
+        return applyEdits(pack, selected, document, requested, diagnostic);
+    }
+
+    // The RPK table already identifies the resource. Accept its XML prolog
+    // and compiler padding while avoiding matches in other pack entries.
+    static int applyResource(byte[] resource, int requested,
+                             java.util.function.Consumer<String> diagnostic) throws IOException {
+        if (requested == 0) return 0;
+        String source = new String(resource, StandardCharsets.ISO_8859_1);
+        int start = source.startsWith("\u00ef\u00bb\u00bf") ? 3 : 0;
+        for (;;) {
+            while (start < source.length() && Character.isWhitespace(source.charAt(start))) ++start;
+            String terminal = source.startsWith("<?", start) ? "?>" :
+                    source.startsWith("<!--", start) ? "-->" : null;
+            if (terminal == null) break;
+            int end = source.indexOf(terminal, start + 2);
+            if (end < 0) throw invalid("prólogo ViewportQuality incompleto");
+            start = end + terminal.length();
+        }
+        if (start >= source.length() || source.charAt(start) != '<' ||
+                !isRootTag(source, start, tagEnd(source, start), false))
+            throw invalid("raiz ViewportQuality ausente no recurso indexado");
+        int end = rootEnd(source, start);
+        String document = source.substring(start, end);
+        Document parsed = parse(document);
+        if (parsed.root.child("Configuration", "default") == null)
+            throw invalid("configuração padrão ausente ou ambígua");
+        diagnostic.accept("ViewportQuality offset=" + start + " bytes=" + document.length() +
+                " recuperações=" + parsed.recovered.size() + " " +
+                String.join(", ", parsed.recovered.subList(0, Math.min(8, parsed.recovered.size()))));
+        return applyEdits(resource, start, document, requested, diagnostic);
+    }
+
+    private static int applyEdits(byte[] pack, int selected, String document, int requested,
+                                  java.util.function.Consumer<String> diagnostic) {
         int length = document.length(), applied = 0;
         for (int patch = 1; patch <= 8; patch <<= 1) {
             if ((requested & patch) == 0) continue;
