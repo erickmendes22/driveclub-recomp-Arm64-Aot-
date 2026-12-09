@@ -8,7 +8,14 @@
 #include "common/types.h"
 #include "video_core/renderer_vulkan/vk_common.h"
 
+namespace Shader {
+struct Info;
+struct RuntimeInfo;
+}
+
 namespace Vulkan {
+
+class Instance;
 
 /**
  * @brief Creates a vulkan shader module from SPIR-V bytecode.
@@ -16,5 +23,7 @@ namespace Vulkan {
  * @param device The vulkan device handle
  */
 vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device);
+vk::ShaderModule CompileGuestSPV(std::span<const u32> code, const Instance& instance,
+                                const Shader::Info& info, const Shader::RuntimeInfo& runtime);
 
 } // namespace Vulkan

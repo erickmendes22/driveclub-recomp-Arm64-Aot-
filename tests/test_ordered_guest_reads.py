@@ -16,16 +16,7 @@ STUB = r'''
 #include <cstdio>
 #include <vector>
 #include "bbport_android_perf.h"
-using u64 = uint64_t;
-using VAddr = uint64_t;
-namespace Common {
-struct OrderedGuestReads {
-    void* context{};
-    using Wait = void (*)(void*, VAddr, u64);
-    Wait wait{};
-    void Before(VAddr address, u64 size) { if (wait) wait(context, address, size); }
-};
-}
+#include "common/ordered_guest_reads.h"
 struct DrawPipe {
     u64 tail{};
     std::vector<u64> waits;
@@ -51,7 +42,7 @@ struct Rasterizer {
     void WaitQueuedMemoryWrites(BbAndroidPerf::MemoryWait source) {
         draw_pipe->WaitFor(last_memory_task, source);
     }
-    void WaitGuestRange(VAddr, u64, BbAndroidPerf::MemoryWait);
+    void WaitGuestRanges(std::span<const Common::OrderedGuestReads::Range>, BbAndroidPerf::MemoryWait);
     Common::OrderedGuestReads OrderGuestReads(BbAndroidPerf::MemoryWait);
 };
 '''
@@ -68,27 +59,47 @@ int main() {
     rasterizer.ordered_guest_max = 0x2010;
     rasterizer.last_memory_task = 256;
     rasterizer.last_unknown_memory_task = 96;
-    auto order = rasterizer.OrderGuestReads(BbAndroidPerf::MemoryWait::Graphics);
-    assert(order.wait && pipe.waits == std::vector<u64>{96});
-    order.Before(0x3000, 4);
-    order.Before(0x1008, 0);
-    order.Before(0x1018, 1);
-    assert(pipe.waits.size() == 1);
-    order.Before(0x1009, 4);
-    assert((pipe.waits == std::vector<u64>{96, 192}));
-    order.Before(0x1001, 4);
-    assert(pipe.waits.size() == 2);
-    order.Before(0x2000, 4);
-    assert((pipe.waits == std::vector<u64>{96, 192, 256}));
-    assert(!rasterizer.OrderGuestReads(BbAndroidPerf::MemoryWait::Graphics).wait);
+    using Order = Common::OrderedGuestReads;
+    const auto before = [](VAddr address, u64 size) {
+        Order::Before(reinterpret_cast<const void*>(address), size);
+    };
+    {
+        const auto order = rasterizer.OrderGuestReads(BbAndroidPerf::MemoryWait::Graphics);
+        assert(Order::Active() && pipe.waits == std::vector<u64>{96});
+        before(0x3000, 4);
+        before(0x1008, 0);
+        before(0x1018, 1);
+        assert(pipe.waits.size() == 1);
+        const Order::Range ranges[]{{0x1001, 4}, {0x1800, 32}, {0x1009, 4}};
+        Order::BeforeRanges(ranges);
+        assert((pipe.waits == std::vector<u64>{96, 192}));
+        before(0x1001, 4);
+        assert(pipe.waits.size() == 2);
+        const Order::Range later[]{{0x1001, 4}, {0x1fff, 1}, {0x2000, 4}};
+        Order::BeforeRanges(later);
+        assert((pipe.waits == std::vector<u64>{96, 192, 256}));
+        const auto no_wait = rasterizer.OrderGuestReads(BbAndroidPerf::MemoryWait::Graphics);
+        // A nested empty scope leaves the caller's hook intact.
+        assert(Order::Active());
+    }
+    assert(!Order::Active());
     rasterizer.last_memory_task = 320; // no pending known range (zero-byte producer)
-    assert(!rasterizer.OrderGuestReads(BbAndroidPerf::MemoryWait::Graphics).wait);
+    {
+        const auto order = rasterizer.OrderGuestReads(BbAndroidPerf::MemoryWait::Graphics);
+        assert(!Order::Active());
+    }
     rasterizer.last_unknown_memory_task = 320;
-    assert(!rasterizer.OrderGuestReads(BbAndroidPerf::MemoryWait::Graphics).wait);
+    {
+        const auto order = rasterizer.OrderGuestReads(BbAndroidPerf::MemoryWait::Graphics);
+        assert(!Order::Active());
+    }
     assert(pipe.waits.back() == 320);
     rasterizer.last_memory_task = 384;
     rasterizer.address_order = false;
-    assert(!rasterizer.OrderGuestReads(BbAndroidPerf::MemoryWait::Graphics).wait);
+    {
+        const auto order = rasterizer.OrderGuestReads(BbAndroidPerf::MemoryWait::Graphics);
+        assert(!Order::Active());
+    }
     assert(pipe.waits.back() == 384);
     std::puts("PASS: latest overlapping producer, unknown ordering, empty ranges and conservative fallback");
 }
@@ -97,7 +108,7 @@ int main() {
 def main():
     source = SOURCE.read_text()
     code = STUB + "\n" + "\n".join([
-        function(source, "void Rasterizer::WaitGuestRange("),
+        function(source, "void Rasterizer::WaitGuestRanges("),
         function(source, "Common::OrderedGuestReads Rasterizer::OrderGuestReads("),
     ]) + TEST
     with tempfile.TemporaryDirectory(prefix="driveclub-order-") as directory:
@@ -105,7 +116,7 @@ def main():
         exe = Path(directory) / "test"
         cpp.write_text(code)
         subprocess.run([os.environ.get("CXX", "c++"), "-std=c++20", "-D__ANDROID__", "-O2",
-                        "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "gpu/shim"),
+                        "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "gpu/shim"), "-I", str(ROOT / "gpu/shadps4"),
                         str(cpp), "-o", str(exe)], check=True)
         subprocess.run([str(exe)], check=True)
 

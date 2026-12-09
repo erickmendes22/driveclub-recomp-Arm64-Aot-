@@ -1076,18 +1076,19 @@ void Rasterizer::WaitQueuedMemoryWrites(BbAndroidPerf::MemoryWait source) {
     }
 }
 
-void Rasterizer::WaitGuestRange(VAddr address, u64 bytes, BbAndroidPerf::MemoryWait source) {
-    if (bytes == 0 || address >= ordered_guest_max) {
+void Rasterizer::WaitGuestRanges(std::span<const Common::OrderedGuestReads::Range> ranges,
+                                 BbAndroidPerf::MemoryWait source) {
+    const auto overlaps = [](const auto& range, VAddr begin, VAddr end) {
+        return range.size != 0 && range.address < end &&
+               (range.address >= begin || range.size > begin - range.address);
+    };
+    if (std::ranges::none_of(ranges, [&](const auto& range) {
+            return overlaps(range, ordered_guest_min, ordered_guest_max);
+        })) {
         return;
     }
-    // Positions are in submission order. Waiting for the last overlapping
-    // producer observes all earlier writes to the same bytes as well.
-    const VAddr end = address + std::min<u64>(bytes, ~VAddr{0} - address);
-    if (end <= ordered_guest_min) {
-        return;
-    }
-    // A single acquire snapshot is sufficient: producer positions increase
-    // monotonically. WaitFor rechecks progress before actually parking.
+    // The ranges are all known before the SRT starts. A single wait for the
+    // latest overlapping writer covers all earlier writers in queue order.
     const u64 consumed = draw_pipe->ConsumedPosition();
     if (consumed >= last_memory_task) {
         return;
@@ -1096,7 +1097,9 @@ void Rasterizer::WaitGuestRange(VAddr address, u64 bytes, BbAndroidPerf::MemoryW
         if (it->position <= consumed) {
             break;
         }
-        if (it->begin < end && address < it->end) {
+        if (std::ranges::any_of(ranges, [&](const auto& range) {
+                return overlaps(range, it->begin, it->end);
+            })) {
             draw_pipe->WaitFor(it->position, source);
             break;
         }
@@ -1127,9 +1130,9 @@ Common::OrderedGuestReads Rasterizer::OrderGuestReads(BbAndroidPerf::MemoryWait 
 #ifdef __ANDROID__
     BbAndroidPerf::range_order_scopes.fetch_add(1, std::memory_order_relaxed);
 #endif
-    return {this, [](void* context, VAddr address, u64 size) {
+    return {this, [](void* context, std::span<const Common::OrderedGuestReads::Range> ranges) {
                 auto& self = *static_cast<Rasterizer*>(context);
-                self.WaitGuestRange(address, size, self.current_guest_read_source);
+                self.WaitGuestRanges(ranges, self.current_guest_read_source);
             }};
 }
 
@@ -1138,7 +1141,8 @@ void Rasterizer::OrderConstantDump(VAddr address, u64 bytes) {
         WaitQueuedMemoryWrites(BbAndroidPerf::MemoryWait::ConstDump);
     } else if (draw_pipe && OnStageA()) {
         draw_pipe->WaitFor(last_unknown_memory_task, BbAndroidPerf::MemoryWait::ConstDump);
-        WaitGuestRange(address, bytes, BbAndroidPerf::MemoryWait::ConstDump);
+        const Common::OrderedGuestReads::Range range{address, bytes};
+        WaitGuestRanges(std::span{&range, 1}, BbAndroidPerf::MemoryWait::ConstDump);
     }
 }
 
@@ -3324,13 +3328,33 @@ void Rasterizer::ApplySceneVrs(const GraphicsPipeline& pipeline, const RenderSta
         state.width, state.height, VideoCore::PlannedRenderHeight(), drive_aa->Upscaling(),
         fg_depth && db_desc.first == fg_depth);
     const unsigned color_targets = std::popcount(key.mrt_mask & 0x7f);
-    const bool primed = GraphicsCompat::PrimedGbuffer(
-        GraphicsCompat::AndroidBuild, depth.depth_enable, depth.depth_write_enable,
-        depth.depth_func == AmdGpu::CompareFunc::Equal, depth.stencil_enable,
-        depth.depth_bounds_enable, depth.enable_color_writes_on_depth_fail ||
-        depth.disable_color_writes_on_depth_pass, color_targets);
-    const bool opaque_gbuffer = depth.depth_enable && state.depth_stencil_attachment.has_depth &&
-                                color_targets >= 3 && (depth.depth_write_enable || primed);
+    const auto& db = state.depth_stencil_attachment;
+    bool read_only_gbuffer = false;
+    if (db.has_depth && !depth.depth_write_enable && color_targets == 3) {
+        bool stencil_writes = false;
+        if (db.has_stencil && depth.stencil_enable) {
+            constexpr auto keep = AmdGpu::StencilFunc::Keep;
+            const auto& ops = regs.stencil_control;
+            stencil_writes = GraphicsCompat::StencilFaceWrites(
+                regs.stencil_ref_front.stencil_write_mask, ops.stencil_fail_front == keep,
+                ops.stencil_zpass_front == keep, ops.stencil_zfail_front == keep);
+            if (depth.backface_enable) {
+                stencil_writes |= GraphicsCompat::StencilFaceWrites(
+                    regs.stencil_ref_back.stencil_write_mask, ops.stencil_fail_back == keep,
+                    ops.stencil_zpass_back == keep, ops.stencil_zfail_back == keep);
+            }
+        }
+        read_only_gbuffer = GraphicsCompat::ReadOnlyGbuffer(
+            GraphicsCompat::AndroidBuild, depth.depth_enable, depth.depth_write_enable,
+            depth.depth_func != AmdGpu::CompareFunc::Always &&
+                depth.depth_func != AmdGpu::CompareFunc::Never,
+            stencil_writes || db.stencil_clear, depth.depth_bounds_enable,
+            depth.enable_color_writes_on_depth_fail || depth.disable_color_writes_on_depth_pass ||
+                db.depth_clear,
+            color_targets);
+    }
+    const bool opaque_gbuffer = depth.depth_enable && db.has_depth && color_targets >= 3 &&
+                                (depth.depth_write_enable || read_only_gbuffer);
     if (scaled_scene && opaque_gbuffer) {
         GraphicsForensics::Note(GraphicsForensics::Event::SceneVrsScaledCandidate);
     }
@@ -3356,7 +3380,7 @@ void Rasterizer::ApplySceneVrs(const GraphicsPipeline& pipeline, const RenderSta
 
     const u32 rate = eligible ? 2 : 1;
     if (eligible) {
-        if (primed) {
+        if (read_only_gbuffer) {
             auto& hits = reflection ? BbAndroidPerf::vrs_primed_reflection :
                                       BbAndroidPerf::vrs_primed_scene;
             hits.fetch_add(1, std::memory_order_relaxed);

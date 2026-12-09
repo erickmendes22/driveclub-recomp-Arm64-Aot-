@@ -143,8 +143,11 @@ int main() {
     struct Writes { u64* pointer; u32* descriptor; int count = 0; };
     Writes writes{&pointer, &descriptor};
     {
-        Common::OrderedGuestReads order(&writes, [](void* opaque, VAddr address, u64 size) {
+        using Order = Common::OrderedGuestReads;
+        const Order order(&writes, [](void* opaque, std::span<const Order::Range> ranges) {
             auto& writes = *static_cast<Writes*>(opaque);
+            assert(ranges.size() == 1);
+            const auto [address, size] = ranges.front();
             if (++writes.count == 1) {
                 assert(address == reinterpret_cast<VAddr>(writes.pointer) && size == 8);
                 *writes.pointer = reinterpret_cast<u64>(writes.descriptor);

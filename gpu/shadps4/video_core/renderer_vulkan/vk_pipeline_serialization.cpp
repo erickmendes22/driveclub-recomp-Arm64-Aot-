@@ -333,7 +333,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
 
     auto [it_pgm, new_program] = program_cache.try_emplace(program->info.pgm_hash);
     if (new_program) {
-        module = CompileSPV(spv, instance.GetDevice());
+        module = CompileGuestSPV(spv, instance, program->info, spec.runtime_info);
         it_pgm.value() = std::move(program);
     } else {
         const auto it = std::ranges::find(it_pgm.value()->modules, cache_hash,
@@ -347,7 +347,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
             }
             return true;
         }
-        module = CompileSPV(spv, instance.GetDevice());
+        module = CompileGuestSPV(spv, instance, program->info, spec.runtime_info);
     }
     sel.runtime_infos[stage] = spec.runtime_info;
     spec.info = &it_pgm.value()->info;

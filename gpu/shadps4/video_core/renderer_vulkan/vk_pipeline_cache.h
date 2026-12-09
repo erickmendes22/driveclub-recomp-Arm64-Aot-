@@ -105,6 +105,13 @@ struct PipelineSelection {
     size_t fetch_permutation{};
     // Workers and disk preload own their snapshots.
     std::optional<Shader::Gcn::FetchShaderData> owned_fetch_shader{};
+    struct ColorRegisterMemo {
+        u32 info{};
+        AmdGpu::BlendControl blend{};
+        Shader::PsColorBuffer format{};
+        bool valid{};
+    };
+    std::array<ColorRegisterMemo, AmdGpu::NUM_COLOR_BUFFERS> color_registers{};
     GraphicsPipelineKey graphics_key{};
     bool motion = false;
     DrawIndirectParams draw_indirect_params{};

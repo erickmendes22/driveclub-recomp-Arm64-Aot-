@@ -760,7 +760,8 @@ private:
     u64 last_unknown_memory_task = 0;
     BbAndroidPerf::MemoryWait current_guest_read_source{};
     Common::OrderedGuestReads OrderGuestReads(BbAndroidPerf::MemoryWait source);
-    void WaitGuestRange(VAddr address, u64 bytes, BbAndroidPerf::MemoryWait source);
+    void WaitGuestRanges(std::span<const Common::OrderedGuestReads::Range> ranges,
+                         BbAndroidPerf::MemoryWait source);
     /// bbport: position of a write noted for the packet being built (resolved after its Commit).
     static constexpr u64 UnresolvedWrite = ~0ull;
     void TrackPendingGpuWrite(VAddr address, u64 size, u64 position);

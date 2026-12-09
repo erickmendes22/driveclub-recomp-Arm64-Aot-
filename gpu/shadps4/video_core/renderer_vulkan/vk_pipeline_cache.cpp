@@ -6,6 +6,7 @@
 #include "bbport_frametrace.h"
 #include "shader_recompiler/depth_size_fix.h"
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -558,48 +559,51 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
     const bool skip_cb_binding =
         regs.color_control.mode == AmdGpu::ColorControl::OperationMode::Disable;
 
-    // DriveClub's vehicle G-buffer has three color targets. Keep the depth, sample,
-    // clip and stage checks so motion output is not added to incompatible passes.
-    // Inspect the ordinary stage variant before selecting motion resources.
-    bool motion_possible = false;
-    u32 motion_bound_targets = 0;
-    {
-        u32& bound = motion_bound_targets;
-        for (s32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS && !skip_cb_binding; ++cb) {
-            bound += (regs.color_buffers[cb] && regs.color_target_mask.GetMask(cb)) ? 1 : 0;
-        }
-        motion_possible = Shader::MotionVectors::positions_address != 0 && bound >= 3 &&
-                          !regs.color_buffers[Shader::MotionVectors::Output] &&
-                          regs.depth_buffer.DepthValid() &&
-                          regs.depth_buffer.NumSamples() == 1 && !regs.IsClipDisabled() &&
-                          regs.stage_enable.raw == AmdGpu::ShaderStageEnable::VgtStages::Vs;
-    }
     sel.motion = false;
-
-    // First pass to fill render target information needed by shader recompiler
-    for (s32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS && !skip_cb_binding; ++cb) {
-        const auto& col_buf = regs.color_buffers[cb];
-        if (!col_buf || !regs.color_target_mask.GetMask(cb)) {
-            // No attachment bound or writing to it is disabled.
-            continue;
+    u32 active_colors = 0;
+    // Cache the fields derived solely from color registers. Guest addresses and
+    // shader resource data still follow their ordinary validation paths.
+    if (!skip_cb_binding) {
+        for (u32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb) {
+            const auto& col_buf = regs.color_buffers[cb];
+            if (!col_buf || !regs.color_target_mask.GetMask(cb)) {
+                continue;
+            }
+            active_colors |= 1u << cb;
+            auto& memo = sel.color_registers[cb];
+            const auto& bc = regs.blend_control[cb];
+            const auto export_format = regs.color_export_format.GetFormat(cb);
+            if (!memo.valid || memo.info != col_buf.info.raw || memo.blend != bc ||
+                memo.format.export_format != export_format) {
+                memo.info = col_buf.info.raw;
+                memo.blend = bc;
+                memo.format = {
+                    .data_format = col_buf.GetDataFmt(),
+                    .num_format = col_buf.GetNumberFmt(),
+                    .num_conversion = col_buf.GetNumberConversion(),
+                    .export_format = export_format,
+                    .blend_self_scale = bc.enable && !col_buf.info.blend_bypass &&
+                        (bc.color_func == AmdGpu::BlendControl::BlendFunc::Min ||
+                         bc.color_func == AmdGpu::BlendControl::BlendFunc::Max) &&
+                        bc.color_src_factor == AmdGpu::BlendControl::BlendFactor::SrcColor &&
+                        bc.color_dst_factor == AmdGpu::BlendControl::BlendFactor::DstColor,
+                    .swizzle = col_buf.Swizzle(),
+                };
+                memo.valid = true;
+            }
+            key.color_buffers[cb] = memo.format;
         }
-
-        // Fill color target information
-        auto& color_buffer = key.color_buffers[cb];
-        color_buffer.data_format = col_buf.GetDataFmt();
-        color_buffer.num_format = col_buf.GetNumberFmt();
-        color_buffer.num_conversion = col_buf.GetNumberConversion();
-        color_buffer.export_format = regs.color_export_format.GetFormat(cb);
-        color_buffer.swizzle = col_buf.Swizzle();
-
-        const auto& bc = regs.blend_control[cb];
-        color_buffer.blend_self_scale =
-            bc.enable && !col_buf.info.blend_bypass &&
-            (bc.color_func == AmdGpu::BlendControl::BlendFunc::Min ||
-             bc.color_func == AmdGpu::BlendControl::BlendFunc::Max) &&
-            bc.color_src_factor == AmdGpu::BlendControl::BlendFactor::SrcColor &&
-            bc.color_dst_factor == AmdGpu::BlendControl::BlendFactor::DstColor;
     }
+    // FSR already gets the game's motion. Skip the extra admission work unless
+    // the separate object-history buffer is enabled.
+    const u32 motion_bound_targets = Shader::MotionVectors::positions_address != 0
+                                        ? std::popcount(active_colors)
+                                        : 0;
+    const bool motion_possible = motion_bound_targets >= 3 &&
+                                 !regs.color_buffers[Shader::MotionVectors::Output] &&
+                                 regs.depth_buffer.DepthValid() &&
+                                 regs.depth_buffer.NumSamples() == 1 && !regs.IsClipDisabled() &&
+                                 regs.stage_enable.raw == AmdGpu::ShaderStageEnable::VgtStages::Vs;
 
     static const bool force_all_motion =
         VehicleMotionScope::ExplicitAll(std::getenv("BB_OBJECT_MOTION_ALL"));
@@ -667,12 +671,11 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
     // Second pass to mask out render targets not written by shader and fill remaining info
     u8 color_samples = 0;
     bool all_color_samples_same = true;
-    for (s32 cb = 0; cb < key.num_color_attachments && !skip_cb_binding; ++cb) {
+    const u32 pipeline_colors = active_colors & ((1u << key.num_color_attachments) - 1);
+    for (u32 remaining = pipeline_colors; remaining; remaining &= remaining - 1) {
+        const u32 cb = std::countr_zero(remaining);
         const auto& col_buf = regs.color_buffers[cb];
         const u32 target_mask = regs.color_target_mask.GetMask(cb);
-        if (!col_buf || !target_mask) {
-            continue;
-        }
         if ((key.mrt_mask & (1u << cb)) == 0) {
             std::memset(&key.color_buffers[cb], 0, sizeof(Shader::PsColorBuffer));
             continue;
@@ -896,7 +899,7 @@ std::pair<vk::ShaderModule, u64> PipelineCache::CompileModule(
         LOG_INFO(Loader, "Loaded patch for {} shader {:#x}", info.hw_stage, info.pgm_hash);
         module = CompileSPV(*patch, instance.GetDevice());
     } else {
-        module = CompileSPV(spv, instance.GetDevice());
+        module = CompileGuestSPV(spv, instance, info, runtime_info);
     }
 
     const u64 binary_hash = RegisterShaderBinary(std::move(spv));

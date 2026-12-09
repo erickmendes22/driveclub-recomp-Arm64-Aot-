@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
+#include <span>
+
 #include "common/types.h"
 
 namespace Common {
@@ -9,7 +11,11 @@ namespace Common {
 /// Worker threads and the Vulkan recording thread have no hook.
 class OrderedGuestReads {
 public:
-    using Wait = void (*)(void*, VAddr, u64);
+    struct Range {
+        VAddr address;
+        u64 size;
+    };
+    using Wait = void (*)(void*, std::span<const Range>);
 
     OrderedGuestReads() = default;
     OrderedGuestReads(void* context, Wait wait) : context{context}, wait{wait}, previous{current} {
@@ -27,7 +33,14 @@ public:
 
     static void Before(const void* address, u64 size) {
         if (auto* order = current) [[unlikely]] {
-            order->wait(order->context, reinterpret_cast<VAddr>(address), size);
+            const Range range{reinterpret_cast<VAddr>(address), size};
+            order->wait(order->context, std::span{&range, 1});
+        }
+    }
+
+    static void BeforeRanges(std::span<const Range> ranges) {
+        if (auto* order = current; order && !ranges.empty()) [[unlikely]] {
+            order->wait(order->context, ranges);
         }
     }
 

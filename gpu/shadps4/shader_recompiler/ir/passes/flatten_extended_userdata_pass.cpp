@@ -9,6 +9,7 @@
 #include <xbyak/xbyak.h>
 #include <xbyak/xbyak_util.h>
 #else
+#include <array>
 #include <atomic>
 #include <cstring>
 #include <vector>
@@ -395,6 +396,9 @@ void RunSrtWalker(const SrtProgramData* program, const u32* user_data, u32* flat
                 RunSrtProgram(program->words.data(), user_data, flat);
                 return;
             }
+            using OrderedReads = Common::OrderedGuestReads;
+            std::array<OrderedReads::Range, 32> ranges;
+            size_t used = 0;
             u32 root_offset = ~u32{0};
             VAddr base = 0;
             for (const auto& range : *program->guest_ranges) {
@@ -405,9 +409,13 @@ void RunSrtWalker(const SrtProgramData* program, const u32* user_data, u32* flat
                                 sizeof(address));
                     base = address & 0xFFFFFFFFFFFFULL;
                 }
-                Common::OrderedGuestReads::Before(
-                    reinterpret_cast<const void*>(base + range.first), range.end - range.first);
+                ranges[used++] = {base + range.first, range.end - range.first};
+                if (used == ranges.size()) {
+                    OrderedReads::BeforeRanges(ranges);
+                    used = 0;
+                }
             }
+            OrderedReads::BeforeRanges(std::span{ranges}.first(used));
         }
         static thread_local u32 sequence{};
         // Compare each walker on its first use and sample it thereafter. The check's

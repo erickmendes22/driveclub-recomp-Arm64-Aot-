@@ -83,6 +83,19 @@ struct OwnedGuestState : GuestState {
     Thread* const owner;
 };
 
+// One writer per guest thread. Publish once per block to keep the diagnostic
+// reader off the dispatch path. A live thread can have at most 255 unpublished events.
+struct EventCounter {
+    uint64_t local{};
+    std::atomic<uint64_t> published{};
+
+    void Increment() {
+        if ((++local & 255) == 0) Flush();
+    }
+    void Flush() { published.store(local, std::memory_order_relaxed); }
+    uint64_t Read() const { return published.load(std::memory_order_relaxed); }
+};
+
 struct Thread {
     OwnedGuestState* s = nullptr;
     uintptr_t stack_top = 0;        // given by guest_cpu_thread_stack, or our own allocation
@@ -95,8 +108,8 @@ struct Thread {
     Event trace[TraceSize];
     unsigned trace_n = 0;
     // Statistics (only with BB_AOT_STATS).
-    std::atomic<uint64_t> unit_dispatch{}, host_calls{}, host_ticks{}, host_timing_samples{};
-    std::atomic<uint64_t> vector_hooks{}, other_hooks{}, word_host_calls{};
+    EventCounter unit_dispatch{}, host_calls{}, word_host_calls{};
+    std::atomic<uint64_t> host_ticks{}, host_timing_samples{}, vector_hooks{}, other_hooks{};
     uint64_t prev_host = 0, prev_units = 0;  // accessed only by the reporter
     struct DispatchEntry { uint32_t key{}; const UnitFn* slot{}; };
     static constexpr size_t DispatchCacheSize = 128;
@@ -206,9 +219,9 @@ void Report(const char* why) {
     const std::lock_guard lock{report_mutex};
     uint64_t unit = 0, host = 0, vector = 0, hooks = 0, timing_samples = 0, words = 0;
     for (Thread* t = E.threads.load(); t; t = t->next_registered) {
-        unit += t->unit_dispatch.load(std::memory_order_relaxed);
-        host += t->host_calls.load(std::memory_order_relaxed);
-        words += t->word_host_calls.load(std::memory_order_relaxed);
+        unit += t->unit_dispatch.Read();
+        host += t->host_calls.Read();
+        words += t->word_host_calls.Read();
         timing_samples += t->host_timing_samples.load(std::memory_order_relaxed);
         vector += t->vector_hooks.load(std::memory_order_relaxed);
         hooks += t->other_hooks.load(std::memory_order_relaxed);
@@ -236,7 +249,7 @@ void Report(const char* why) {
                      window / TicksPerSecond());
         for (Thread* t = E.threads.load(); t; t = t->next_registered) {
             const uint64_t host_ticks = t->host_ticks.load(std::memory_order_relaxed);
-            const uint64_t dispatch = t->unit_dispatch.load(std::memory_order_relaxed);
+            const uint64_t dispatch = t->unit_dispatch.Read();
             const uint64_t dhost = host_ticks - t->prev_host, dunits = dispatch - t->prev_units;
             t->prev_host = host_ticks;
             t->prev_units = dispatch;
@@ -438,8 +451,8 @@ void RestoreLibunwindContext(GuestState& state) {
     const auto bridge = bbcpu_aot_host_call;
 #endif
     if (E.stats) {
-        AddThreadStat(t->host_calls);
-        if (words_only) AddThreadStat(t->word_host_calls);
+        t->host_calls.Increment();
+        if (words_only) t->word_host_calls.Increment();
         bool sample = false;
         if (t->host_depth++ == 0) {
             const uint32_t call = t->host_outer_calls++;
@@ -497,7 +510,7 @@ bool GranularEntry(GuestState* s, uint64_t target, Thread* t) {
         s->_pad1 = 1;
         fn(s);
         if (s->_pad1 == 0) {                      // the unit took it and ran the code from there
-            if (E.stats) AddThreadStat(t->unit_dispatch);
+            if (E.stats) t->unit_dispatch.Increment();
             return true;
         }
     }
@@ -663,7 +676,7 @@ bool IsUnitEntry(uint64_t offset) {
         if (offset < E.size) {
             if (hops) {
                 if (UnitFn unit = Lookup(offset, t)) {
-                    if (E.stats) AddThreadStat(t->unit_dispatch);
+                    if (E.stats) t->unit_dispatch.Increment();
                     s->rip = target;
                     unit(s);
                     return;
@@ -886,7 +899,7 @@ inline void Dispatch(GuestState* s, uint64_t target, bool tail) {
     const uint64_t offset = target - E.base;
     if (__builtin_expect(offset < E.size, 1)) {
         if (UnitFn fn = Lookup(offset, t)) {
-            if (E.stats) AddThreadStat(t->unit_dispatch);
+            if (E.stats) t->unit_dispatch.Increment();
             fn(s);
             return;
         }
@@ -921,7 +934,7 @@ BBR_EXPORT void bbr_unwound(GuestState* s) {
         return;
     }
     unwound_runs.fetch_add(1, std::memory_order_relaxed);
-    if (E.stats) AddThreadStat(t->unit_dispatch);
+    if (E.stats) t->unit_dispatch.Increment();
     ++t->unwound_depth;
     fn(s);
     --t->unwound_depth;
@@ -1132,7 +1145,7 @@ uint64_t guest_cpu_call_xmm(uintptr_t fn, unsigned count, const uint64_t* args,
         Trace(t, EvUnwind, rip, s.gregs[RSP]);
         UnitFn unit = offset < E.size ? Lookup(offset, t) : nullptr;
         if (unit) {
-            if (E.stats) AddThreadStat(t->unit_dispatch);
+            if (E.stats) t->unit_dispatch.Increment();
             unit(&s);
         }
         else if (void* host = StubFunction(rip)) HostCall(&s, host, t, rip);
@@ -1169,7 +1182,13 @@ void guest_cpu_thread_end(void) {
         delete t->s;
         if (t->own_stack) munmap(reinterpret_cast<void*>(t->own_stack - t->own_stack_size), t->own_stack_size);
         t->s = nullptr;
-        if (!E.stats) delete t;  // with statistics the thread stays on the list
+        if (E.stats) {
+            t->unit_dispatch.Flush();
+            t->host_calls.Flush();
+            t->word_host_calls.Flush();
+        } else {
+            delete t;  // with statistics the thread stays on the list
+        }
     }
 }
 
