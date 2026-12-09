@@ -592,14 +592,17 @@ void ReportDrawBudget(Scheduler& scheduler, u32 batch_limit,
     }
     const u64 guest_temporal_samples = samples(Work::GuestTemporalDispatch);
     const u64 motion_prep_samples = samples(Work::FsrMotionPreparation);
-    if (guest_temporal_samples || motion_prep_samples) {
+    const auto temporal_replaced = take(BbAndroidPerf::guest_temporal_replaced);
+    if (guest_temporal_samples || motion_prep_samples || temporal_replaced) {
         std::printf("PERF_TEMPORAL frames=%u guest_ms_per_sample=%.3f/%llu "
-                    "motion_ms_per_sample=%.3f/%llu\n", frames,
+                    "motion_ms_per_sample=%.3f/%llu replaced=%llu\n", frames,
                     sample_ms(Work::GuestTemporalDispatch),
                     static_cast<unsigned long long>(guest_temporal_samples),
                     sample_ms(Work::FsrMotionPreparation),
-                    static_cast<unsigned long long>(motion_prep_samples));
+                    static_cast<unsigned long long>(motion_prep_samples), temporal_replaced);
     }
+    std::printf("PERF_DESCRIPTOR_WRITES frames=%u graphics_elided=%llu\n", frames,
+                take(BbAndroidPerf::graphics_descriptor_writes_elided));
     if (BbStats::mirror_skipping.load(std::memory_order_relaxed)) {
         const auto skipped = BbStats::mirror_skipped.exchange(0, std::memory_order_relaxed);
         std::printf("PERF_MIRROR frames=%u skipped_draws=%llu\n", frames,

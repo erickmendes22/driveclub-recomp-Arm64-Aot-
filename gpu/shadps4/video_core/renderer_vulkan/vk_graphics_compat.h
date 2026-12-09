@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <string_view>
 namespace Vulkan::GraphicsCompat {
@@ -74,6 +75,13 @@ constexpr bool ReducedPass(bool scene_started, bool has_attachments,
                            bool raster_scaling, std::uint32_t samples) {
     return scene_started && has_attachments && raster_scaling && samples == 1;
 }
+constexpr bool IsReplaceableTemporalShader(std::uint64_t hash, std::uint32_t output_slot,
+                                          std::size_t image_writes, bool other_side_effects) {
+    return image_writes == 1 && !other_side_effects &&
+           ((hash == 0xfdd72cf1 && output_slot == 3) ||
+            (hash == 0x403f86d4 && output_slot == 4));
+}
+
 constexpr bool MirrorSceneExtent(std::uint32_t width, std::uint32_t height) {
     return width == 768 && height == 512;
 }

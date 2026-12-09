@@ -2816,8 +2816,68 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     }
 #endif
 
+    const auto run_temporal_upscaler = [&](bool copy_only) {
+        DriveAA::DcInputs dc_inputs{};
+        bool dc_ok = false;
+        if (cs.buffers.size() >= 3 &&
+            !cs.buffers[0].IsSpecial() && !cs.buffers[1].IsSpecial() && !cs.buffers[2].IsSpecial()) {
+            const u64 alignment = instance.StorageMinAlignment();
+            dc_ok = true;
+            for (u32 b = 0; b < 3; ++b) {
+                const auto sharp = cs.buffers[b].GetSharp(cs);
+                const VAddr addr = sharp.base_address;
+                const u32 size = sharp.GetSize();
+                if (!addr || !size) {
+                    dc_ok = false;
+                    break;
+                }
+                auto [buf, offset] = buffer_cache.ObtainBuffer(addr, size, false);
+                if (!buf) {
+                    dc_ok = false;
+                    break;
+                }
+                const u64 offset_aligned = Common::AlignDown(offset, alignment);
+                const u64 adjust = offset - offset_aligned;
+                dc_inputs.buffers[b] = {
+                    .buffer = buf->Handle(),
+                    .offset = offset_aligned,
+                    .size = size + adjust,
+                };
+                dc_inputs.dword_offsets[b] = static_cast<u32>(adjust / 4);
+            }
+            if (dc_ok && memory->IsValidGpuMapping(cs.buffers[0].GetSharp(cs).base_address, 0)) {
+                const auto* f0 = reinterpret_cast<const float*>(cs.buffers[0].GetSharp(cs).base_address);
+                dc_inputs.tan_half_fov_y = f0[93];
+            }
+        }
+        return drive_aa->OnTaa(bound_images[0], fg_depth, bound_images[aa_out], bound_images[1],
+                               dc_ok ? &dc_inputs : nullptr, copy_only);
+    };
     FlushDrawBarriers();
 
+#ifdef __ANDROID__
+    // Only the two observed variants whose sole effect is a write to the
+    // color image can be replaced by the upscale path's full-color copy.
+    const bool replaceable_temporal = upscaler_temporal && main_temporal &&
+        BbSettings::Get().upscaler.load(std::memory_order_relaxed) == BbSettings::UpscalerFsr3 &&
+        !trace_temporal && !temporal_test && !FrameCapture::Active() &&
+        cs_program.dim_x != 0 && cs_program.dim_y != 0 && cs_program.dim_z == 1 &&
+        !cs.images[aa_out].is_array && !cs.images[aa_out].is_atomic &&
+        cs.images[aa_out].mip_fallback_mode == Shader::MipStorageFallbackMode::None &&
+        GraphicsCompat::IsReplaceableTemporalShader(
+            cs.pgm_hash, aa_out,
+            std::ranges::count_if(cs.images, [](const auto& image) { return image.is_written; }),
+            cs.uses_dma || std::ranges::any_of(cs.buffers, [](const auto& buffer) {
+                return buffer.is_written || buffer.buffer_type == Shader::BufferType::GdsBuffer;
+            }));
+    if (replaceable_temporal && run_temporal_upscaler(true)) {
+        BbAndroidPerf::guest_temporal_replaced.fetch_add(1, std::memory_order_relaxed);
+        ResetBindings(true);
+        CaptureLightingList();
+        scheduler.KickRecording();
+        return;
+    }
+#endif
     scheduler.EndRendering();
     mark();
     pipeline->BindResources(set_writes, push_data);
@@ -2858,43 +2918,8 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     }
 #endif
 
-    // The optional port upscaler can replace the game's native temporal result.
     if (upscaler_temporal && aa_out) {
-        DriveAA::DcInputs dc_inputs{};
-        bool dc_ok = false;
-        if (cs.buffers.size() >= 3 &&
-            !cs.buffers[0].IsSpecial() && !cs.buffers[1].IsSpecial() && !cs.buffers[2].IsSpecial()) {
-            const u64 alignment = instance.StorageMinAlignment();
-            dc_ok = true;
-            for (u32 b = 0; b < 3; ++b) {
-                const auto sharp = cs.buffers[b].GetSharp(cs);
-                const VAddr addr = sharp.base_address;
-                const u32 size = sharp.GetSize();
-                if (!addr || !size) {
-                    dc_ok = false;
-                    break;
-                }
-                auto [buf, offset] = buffer_cache.ObtainBuffer(addr, size, false);
-                if (!buf) {
-                    dc_ok = false;
-                    break;
-                }
-                const u64 offset_aligned = Common::AlignDown(offset, alignment);
-                const u64 adjust = offset - offset_aligned;
-                dc_inputs.buffers[b] = {
-                    .buffer = buf->Handle(),
-                    .offset = offset_aligned,
-                    .size = size + adjust,
-                };
-                dc_inputs.dword_offsets[b] = static_cast<u32>(adjust / 4);
-            }
-            if (dc_ok && memory->IsValidGpuMapping(cs.buffers[0].GetSharp(cs).base_address, 0)) {
-                const auto* f0 = reinterpret_cast<const float*>(cs.buffers[0].GetSharp(cs).base_address);
-                dc_inputs.tan_half_fov_y = f0[93];
-            }
-        }
-        drive_aa->OnTaa(bound_images[0], fg_depth, bound_images[aa_out], bound_images[1],
-                        dc_ok ? &dc_inputs : nullptr);
+        run_temporal_upscaler(false);
     }
 
     ResetBindings(true);

@@ -778,25 +778,65 @@ bool DriveAA::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool dlss) {
     return true;
 }
 
-void DriveAA::OnTaa(VideoCore::ImageId color_id, VideoCore::ImageId depth_id,
-                    VideoCore::ImageId output_id, VideoCore::ImageId gbuffer_id,
-                    const DcInputs* dc_inputs) {
+bool DriveAA::OnTaa(VideoCore::ImageId color_id, VideoCore::ImageId depth_id,
+                   VideoCore::ImageId output_id, VideoCore::ImageId gbuffer_id,
+                   const DcInputs* dc_inputs, bool copy_only) {
     static int reported = 0;
     const auto skip = [&](const char* why) {
-        reset = true;
-        if (reported++ < 6) {
-            std::printf("Anti-aliasing: skipped, %s", why);
-            std::puts("");
+        if (!copy_only) {
+            reset = true;
+            if (reported++ < 6) {
+                std::printf("Anti-aliasing: skipped, %s\n", why);
+            }
         }
+        return false;
     };
-    late_pending = false;
-    redirect_valid = false;
-    jitter_due = true;
+    const auto begin_temporal = [&] {
+        late_pending = false;
+        redirect_valid = false;
+        jitter_due = true;
+    };
+    if (!copy_only) {
+        begin_temporal();
+    }
     if (!Active() || !color_id || !depth_id || !output_id) {
         return skip("no image");
     }
     if (!dc_inputs && !motion.Ready()) {
         return skip("the game camera is not known yet");
+    }
+    auto& color = texture_cache.GetImage(color_id);
+    auto& depth = texture_cache.GetImage(depth_id);
+    auto& output = texture_cache.GetImage(output_id);
+    const u32 w = color.info.size.width, h = color.info.size.height;
+    if (depth.info.size.width != w || depth.info.size.height != h || output.info.size.width != w ||
+        output.info.size.height != h || !(output.usage_flags & vk::ImageUsageFlagBits::eStorage)) {
+        if (!copy_only) {
+            std::printf("Anti-aliasing: sizes color %ux%u depth %ux%u output %ux%u storage %d\n",
+                        w, h, depth.info.size.width, depth.info.size.height, output.info.size.width,
+                        output.info.size.height,
+                        int(bool(output.usage_flags & vk::ImageUsageFlagBits::eStorage)));
+        }
+        return skip("image sizes or usage differ");
+    }
+    const u32 display_w = BbFrame::output_w.load(std::memory_order_relaxed);
+    const u32 display_h = BbFrame::output_h.load(std::memory_order_relaxed);
+    const bool forward = Upscaling() && display_w > w && display_h > h;
+    if (copy_only) {
+        const auto single_plane = [](const auto& image) {
+            return image.info.size.depth == 1 && image.info.num_samples == 1 &&
+                   image.info.resources.levels == 1 && image.info.resources.layers == 1 &&
+                   image.aspect_mask == vk::ImageAspectFlagBits::eColor &&
+                   image.backing->image.image_ci.imageType == vk::ImageType::e2D;
+        };
+        if (!forward || !dc_inputs || !w || !h || color.GetImage() == output.GetImage() ||
+            !single_plane(color) || !single_plane(output) ||
+            color.backing->image.image_ci.format != output.backing->image.image_ci.format ||
+            !(color.usage_flags & vk::ImageUsageFlagBits::eTransferSrc) ||
+            !(output.usage_flags & vk::ImageUsageFlagBits::eTransferDst)) {
+            return false;
+        }
+        begin_temporal();
     }
     if (dc_inputs) {
         has_dc_inputs = true;
@@ -807,24 +847,10 @@ void DriveAA::OnTaa(VideoCore::ImageId color_id, VideoCore::ImageId depth_id,
         current_dc_inputs = {};
         current_gbuffer_id = {};
     }
-    auto& color = texture_cache.GetImage(color_id);
-    auto& depth = texture_cache.GetImage(depth_id);
-    auto& output = texture_cache.GetImage(output_id);
-    const u32 w = color.info.size.width, h = color.info.size.height;
-    if (depth.info.size.width != w || depth.info.size.height != h || output.info.size.width != w ||
-        output.info.size.height != h || !(output.usage_flags & vk::ImageUsageFlagBits::eStorage)) {
-        std::printf("Anti-aliasing: sizes color %ux%u depth %ux%u output %ux%u storage %d", w, h,
-                    depth.info.size.width, depth.info.size.height, output.info.size.width,
-                    output.info.size.height, int(bool(output.usage_flags & vk::ImageUsageFlagBits::eStorage)));
-        std::puts("");
-        return skip("image sizes or usage differ");
-    }
-    const u32 display_w = BbFrame::output_w.load(std::memory_order_relaxed);
-    const u32 display_h = BbFrame::output_h.load(std::memory_order_relaxed);
-    if (!Upscaling() || display_w <= w || display_h <= h) {
+    if (!forward) {
         // At the render size: the reconstructed picture replaces the pass's result.
         Reconstruct(color_id, depth_id, output_id, jitter, false);
-        return;
+        return false;
     }
     // Upscaling: the passes after this one (transparents, bloom, motion blur and depth of field)
     // draw at the render size, and the picture only reaches the output size when the game scales
@@ -867,6 +893,7 @@ void DriveAA::OnTaa(VideoCore::ImageId color_id, VideoCore::ImageId depth_id,
     late_has_dc_inputs = has_dc_inputs;
     late_dc_inputs = current_dc_inputs;
     late_gbuffer_id = current_gbuffer_id;
+    return true;
 }
 
 bool DriveAA::WantsComposite(const VideoCore::Image& image) const {

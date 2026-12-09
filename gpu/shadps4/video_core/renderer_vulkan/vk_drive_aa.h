@@ -76,8 +76,11 @@ public:
         float tan_half_fov_y = 0.0f;
     };
 
-    void OnTaa(VideoCore::ImageId color, VideoCore::ImageId depth, VideoCore::ImageId output,
-               VideoCore::ImageId gbuffer = {}, const DcInputs* dc_inputs = nullptr);
+    /// Returns true when the color copy for a late upscale was recorded. A
+    /// copy-only attempt leaves the temporal state alone if it cannot record it.
+    bool OnTaa(VideoCore::ImageId color, VideoCore::ImageId depth, VideoCore::ImageId output,
+               VideoCore::ImageId gbuffer = {}, const DcInputs* dc_inputs = nullptr,
+               bool copy_only = false);
 
     /// Upscaling: OnTaa left the picture for the pass that scales it into the display buffer, and
     /// `image` (sampled by the first draw into the display buffer) is that picture.

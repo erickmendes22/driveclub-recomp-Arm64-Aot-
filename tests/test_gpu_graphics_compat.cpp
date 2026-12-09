@@ -55,4 +55,12 @@ static_assert(MirrorSceneExtent(768, 512));
 static_assert(!MirrorSceneExtent(752, 424)); // Android Balanced at 720p can have a 768-wide pitch.
 static_assert(!MirrorSceneExtent(0, 0));
 
+static_assert(IsReplaceableTemporalShader(0xfdd72cf1, 3, 1, false));
+static_assert(IsReplaceableTemporalShader(0x403f86d4, 4, 1, false));
+static_assert(!IsReplaceableTemporalShader(0x446ed5af, 4, 2, false));
+static_assert(!IsReplaceableTemporalShader(0x430587e6, 5, 2, false));
+static_assert(!IsReplaceableTemporalShader(0x403f86d4, 4, 2, false));
+static_assert(!IsReplaceableTemporalShader(0x403f86d4, 4, 1, true));
+static_assert(!IsReplaceableTemporalShader(0x403f86d4, 3, 1, false));
+
 int main(){assert(!RangeBarriers(nullptr,true));std::puts("PASS: Android Vulkan defaults, attachmentless and mirror extent guards");}

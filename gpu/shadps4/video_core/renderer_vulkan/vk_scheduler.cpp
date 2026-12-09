@@ -667,9 +667,11 @@ void Scheduler::WaitDeferredSignals() {
     BbStats::WaitTimer timer{BbStats::host_copies_wait_ns};
     KickRecording(true);
     while (deferred_signals_done->load(std::memory_order_acquire) < issued) {
-        // Helps the copy threads the signals wait for.
-        BbCopy::WaitAsync();
-        std::this_thread::yield();
+        // A signal is published by AfterCopies only after its prior copies.
+        // Help one copy at a time so later uploads cannot keep this wait open.
+        if (!BbCopy::TryRunOne()) {
+            std::this_thread::yield();
+        }
     }
 }
 

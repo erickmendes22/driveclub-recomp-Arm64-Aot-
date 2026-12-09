@@ -20,6 +20,9 @@
 
 #include "bbport_toggles.h"
 #include "video_core/renderer_vulkan/vk_reflex.h"
+#ifdef __ANDROID__
+#include "video_core/renderer_vulkan/vk_push_descriptor_delta.h"
+#endif
 #include "common/assert.h"
 #include "common/interval_set.h"
 #include "common/unique_function.h"
@@ -831,6 +834,14 @@ public:
         return graphics_binding_epoch;
     }
 
+#ifdef __ANDROID__
+    std::span<vk::WriteDescriptorSet> FilterGraphicsPushDescriptors(
+        vk::PipelineLayout layout, std::span<vk::WriteDescriptorSet> writes) {
+        return graphics_push_descriptors.Filter(layout, graphics_binding_epoch, writes);
+    }
+    void InvalidateGraphicsPushDescriptors() { graphics_push_descriptors.Invalidate(); }
+#endif
+
     /// BB_RECORDER_TRACE=1: prints the most frequent CommandBuffer() callers every 2000 calls.
     static void TraceDirectRecording(void* caller);
 
@@ -1068,6 +1079,9 @@ private:
     PrepareSubmitFunc prepare_submit{};
     SubmitFunc on_submit{};
     u64 graphics_binding_epoch = 0;
+#ifdef __ANDROID__
+    PushDescriptorDelta graphics_push_descriptors;
+#endif
     vk::CommandBuffer current_cmdbuf;
     /// bbport: the recording identity state machine (see vk_reflex.h). It applies an accepted
     /// submission identity immediately and keeps it across every allocation of that submission.

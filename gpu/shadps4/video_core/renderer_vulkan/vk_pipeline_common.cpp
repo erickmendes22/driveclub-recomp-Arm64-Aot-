@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <chrono>
+#include <cstdlib>
 #include <thread>
 #include <memory>
 #include <span>
@@ -10,6 +11,7 @@
 #include <boost/container/small_vector.hpp>
 #include <boost/container/static_vector.hpp>
 
+#include "bbport_android_perf.h"
 #include "shader_recompiler/resource.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
@@ -58,16 +60,33 @@ void Pipeline::BindResources(DescriptorWrites& set_writes,
     }
 
     if (uses_push_descriptors) {
+        std::span<vk::WriteDescriptorSet> updates = set_writes;
+#ifdef __ANDROID__
+        static const bool reuse_graphics = [] {
+            const char* setting = std::getenv("BB_ANDROID_REUSE_DRAW_BINDINGS");
+            return !setting || setting[0] != '0';
+        }();
+        if (reuse_graphics && !IsCompute()) {
+            updates = scheduler.FilterGraphicsPushDescriptors(layout, updates);
+            if (const auto omitted = set_writes.size() - updates.size()) {
+                BbAndroidPerf::graphics_descriptor_writes_elided.fetch_add(
+                    omitted, std::memory_order_relaxed);
+            }
+            if (updates.empty()) {
+                return;
+            }
+        }
+#endif
         if (!scheduler.IsRecordingDeferred()) {
             scheduler.Record([&](vk::CommandBuffer cmdbuf) {
-                cmdbuf.pushDescriptorSetKHR(bind_point, layout, 0, set_writes);
+                cmdbuf.pushDescriptorSetKHR(bind_point, layout, 0, updates);
             });
             return;
         }
         // Writes and the infos they point to are laid out in the recording chunk, with the
         // pointers already aimed at those copies: the command only carries a span.
-        size_t bytes = set_writes.size() * sizeof(vk::WriteDescriptorSet) + 64;
-        for (const auto& write : set_writes) {
+        size_t bytes = updates.size() * sizeof(vk::WriteDescriptorSet) + 64;
+        for (const auto& write : updates) {
             bytes += write.descriptorCount *
                          (sizeof(vk::DescriptorBufferInfo) + sizeof(vk::DescriptorImageInfo) +
                           sizeof(vk::BufferView)) +
@@ -83,7 +102,7 @@ void Pipeline::BindResources(DescriptorWrites& set_writes,
                 std::vector<std::vector<vk::BufferView>> texel_views;
             };
             auto heap = std::make_shared<HeapWrites>();
-            heap->writes.assign(set_writes.begin(), set_writes.end());
+            heap->writes.assign(updates.begin(), updates.end());
             heap->buffers.resize(heap->writes.size());
             heap->images.resize(heap->writes.size());
             heap->texel_views.resize(heap->writes.size());
@@ -109,7 +128,7 @@ void Pipeline::BindResources(DescriptorWrites& set_writes,
             return;
         }
         scheduler.ReserveRecordData(bytes);
-        const auto writes = scheduler.RecordData(std::span<const vk::WriteDescriptorSet>{set_writes});
+        const auto writes = scheduler.RecordData(std::span<const vk::WriteDescriptorSet>{updates});
         auto* patched = const_cast<vk::WriteDescriptorSet*>(writes.data());
         for (size_t i = 0; i < writes.size(); ++i) {
             auto& write = patched[i];
@@ -130,6 +149,11 @@ void Pipeline::BindResources(DescriptorWrites& set_writes,
         return;
     }
 
+#ifdef __ANDROID__
+    if (!IsCompute()) {
+        scheduler.InvalidateGraphicsPushDescriptors();
+    }
+#endif
     // Descriptor set updates are device calls: they stay on this thread.
     const auto desc_set = desc_heap.Commit(*desc_layout);
     for (auto& set_write : set_writes) {

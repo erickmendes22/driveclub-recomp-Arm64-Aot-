@@ -65,6 +65,7 @@ inline std::atomic<std::uint64_t> pm4_write_faults_avoided{};
 inline std::atomic<std::uint64_t> deferred_compute{};
 inline std::atomic<std::uint64_t> range_order_scopes{};
 inline std::atomic<std::uint64_t> draw_batch_extensions{};
+inline std::atomic<std::uint64_t> graphics_descriptor_writes_elided{}, guest_temporal_replaced{};
 inline std::atomic<std::uint64_t> compute_fence_waits_avoided{};
 inline std::atomic<std::uint64_t> stream_spill_bytes{};
 inline std::atomic<std::uint64_t> stream_spills{};
