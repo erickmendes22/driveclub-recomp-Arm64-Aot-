@@ -51,6 +51,16 @@ final class RuntimeFiles implements Closeable {
         this.base = base; this.update = update == null ? base : update;
     }
 
+    static String rootDocumentId(Uri tree) {
+        return tree.getPathSegments().size() >= 4
+                ? DocumentsContract.getDocumentId(tree) : DocumentsContract.getTreeDocumentId(tree);
+    }
+
+    static Uri grantUri(Uri tree) {
+        if (tree == null || !"content".equals(tree.getScheme())) return tree;
+        return DocumentsContract.buildTreeDocumentUri(tree.getAuthority(), DocumentsContract.getTreeDocumentId(tree));
+    }
+
     static String checked(String path) throws IOException {
         if (path == null || path.indexOf('\0') >= 0 || path.indexOf('\\') >= 0 || path.startsWith("/"))
             throw new IOException("Caminho de conteúdo inválido");
@@ -109,7 +119,7 @@ final class RuntimeFiles implements Closeable {
         } else {
             if (!"content".equals(tree.getScheme()) || !DocumentsContract.isTreeUri(tree))
                 throw new IOException("Selecione uma pasta pelo seletor do Android");
-            String id = DocumentsContract.getTreeDocumentId(tree);
+            String id = rootDocumentId(tree);
             node = new Node(tree, DocumentsContract.buildDocumentUriUsingTree(tree, id), id, true, 0, 0);
         }
         if (path.isEmpty()) return node;
@@ -122,10 +132,27 @@ final class RuntimeFiles implements Closeable {
                     if (part.equalsIgnoreCase(entry.getKey())) { next = entry.getValue(); break; }
                 }
             }
+            if (next == null && "eboot.bin".equals(path)) next = queryExternalEboot(node);
             if (next == null) return null;
             node = next;
         }
         return node;
+    }
+
+    private Node queryExternalEboot(Node root) {
+        if (!"com.android.externalstorage.documents".equals(root.tree.getAuthority())) return null;
+        // ExternalStorageProvider derives document IDs from paths. Query the exact
+        // document under the existing tree grant when its directory listing omitted it.
+        String id = root.id + (root.id.endsWith(":") || root.id.endsWith("/") ? "" : "/") + "eboot.bin";
+        Uri uri = DocumentsContract.buildDocumentUriUsingTree(root.tree, id);
+        String[] columns = {Document.COLUMN_DOCUMENT_ID, Document.COLUMN_MIME_TYPE,
+                Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED};
+        try (Cursor row = context.getContentResolver().query(uri, columns, null, null, null)) {
+            if (row == null || !row.moveToFirst() || !id.equals(row.getString(0))
+                    || Document.MIME_TYPE_DIR.equals(row.getString(1))) return null;
+            return new Node(root.tree, uri, id, false,
+                    row.isNull(2) ? -1 : row.getLong(2), row.isNull(3) ? 0 : row.getLong(3));
+        }
     }
 
     static Path checkedInstalledRoot(Context context, Uri uri) throws IOException {

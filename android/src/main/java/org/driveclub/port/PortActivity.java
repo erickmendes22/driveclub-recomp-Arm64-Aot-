@@ -31,7 +31,7 @@ public final class PortActivity extends Activity {
 
     private static final int SFO = 1, BASE = 2, UPDATE = 3, EXPORT_LOG = 4, INSTALL_PKG = 5,
             IMPORT_DRIVER = 6, EXPORT_GRAPHICS = 7, PKG_WRITE_ACCESS = 8, EXPORT_PGO = 9,
-            PKG_BASE_FOLDER = 10, UPDATE_PKG = 11;
+            PKG_BASE_FOLDER = 10, UPDATE_PKG = 11, EXPORT_SAVES = 12, IMPORT_SAVES = 13;
     private static final int BG = 0xff101116, PANEL = 0xff202128, RED = 0xffff394e,
             WHITE = 0xfffafafa, MUTED = 0xffc0c1ca;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
@@ -44,6 +44,7 @@ public final class PortActivity extends Activity {
     private PerformanceSettings preparedSettings;
     private boolean preparing;
     private boolean gameLaunched;
+    private boolean saveBusy;
     private Button play, rebuild;
     private Button installButton, updateButton, cancelInstallButton;
     private ProgressBar installProgress;
@@ -315,6 +316,9 @@ public final class PortActivity extends Activity {
             }));
             language.addView(text(GameLanguage.label(this, GameLanguage.preference(this)), 14, MUTED, false));
             sourceActions.add(action(language, getString(R.string.choose_language), this::chooseGameLanguage));
+            LinearLayout saves = card(getString(R.string.saves));
+            sourceActions.add(action(saves, getString(R.string.export_saves), () -> chooseSaveBackup(false)));
+            sourceActions.add(action(saves, getString(R.string.import_saves), () -> chooseSaveBackup(true)));
             LinearLayout logs = card(getString(R.string.diagnostics));
             action(logs, getString(R.string.view_logs), this::showLog);
             action(logs, getString(R.string.export_logs), () -> startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
@@ -416,7 +420,7 @@ public final class PortActivity extends Activity {
         worker.execute(() -> {
             try {
                 library.recoverMergedUpdate(log);
-                Uri base = library.folder(GameLibrary.BASE), update = library.effectiveUpdate();
+                Uri base = library.folder(GameLibrary.BASE), update = library.recoverBootSource(base, log);
                 java.nio.file.Path ready = LocalGame.prepare(getApplicationContext(), library, base, update, refresh, options, log,
                         (stage, message) -> {
                             if (stage == LocalGame.EXECUTABLE_BUILD) {
@@ -479,7 +483,7 @@ public final class PortActivity extends Activity {
         enabled(rebuild, nativeReady && !preparing && !packageBusy && !driverBusy && library.folder(GameLibrary.BASE) != null);
         enabled(installButton, !packageBusy && !preparing && !driverBusy);
         enabled(updateButton, !packageBusy && !preparing && !driverBusy);
-        for (Button button : sourceActions) enabled(button, !packageBusy && !preparing && !driverBusy);
+        for (Button button : sourceActions) enabled(button, !packageBusy && !preparing && !driverBusy && !saveBusy);
         enabled(cancelInstallButton, packageBusy && pkg.active() && !pkg.cancelling());
     }
 
@@ -489,7 +493,7 @@ public final class PortActivity extends Activity {
 
     private boolean canLaunch() {
         return nativeReady && BuildConfig.GAME_RUNTIME && hostPageSize == 4096
-                && prepared != null && !preparing && !packageBusy && !driverBusy && !gameLaunched;
+                && prepared != null && !preparing && !packageBusy && !driverBusy && !gameLaunched && !saveBusy;
     }
 
     private boolean directLaunchEnabled() {
@@ -553,7 +557,7 @@ public final class PortActivity extends Activity {
         dialog.show();
     }
 
-    private void chooseBaseInstallFolder() { pickGameFolder(PKG_BASE_FOLDER); }
+    private void chooseBaseInstallFolder() { pickPackage(INSTALL_PKG); }
 
     private void pickGameFolder(int request) {
         if (preparing || packageBusy || driverBusy) return;
@@ -812,6 +816,15 @@ public final class PortActivity extends Activity {
         if (plan.isUpdate != update)
             throw new IOException(update ? getString(R.string.choose_patch_pkg)
                     : getString(R.string.choose_base_pkg));
+        if (!update && target == null) {
+            pendingPackage = source;
+            pendingPackagePlan = plan;
+            packageBusy = false;
+            pickGameFolder(PKG_BASE_FOLDER);
+            packageBusy = true;
+            body();
+            return;
+        }
         if (target == null)
             throw new IOException(update ? getString(R.string.need_base_first)
                     : getString(R.string.choose_pkg_folder));
@@ -820,7 +833,7 @@ public final class PortActivity extends Activity {
         packageStatus = "";
         body();
         String destination = getString(update ? R.string.update_destination : R.string.install_destination,
-                packageLocation(target));
+                update ? packageLocation(target) : packageLocation(target) + " / " + PkgMerge.INSTALL_DIRECTORY);
         new AlertDialog.Builder(this).setTitle(update ? getString(R.string.update_driveclub) : getString(R.string.install_base))
                 .setMessage(plan.title + " · " + plan.titleId + "\n"
                         + destination + "\n"
@@ -829,14 +842,17 @@ public final class PortActivity extends Activity {
                 .setOnCancelListener(dialog -> cancelBaseDestination())
                 .setPositiveButton(update ? getString(R.string.update_now) : getString(R.string.install), (dialog, which) -> {
                     if (update) chooseUpdateTarget(source, plan, target);
-                    else installPackage(source, plan, target);
+                    else {
+                        try { installPackage(source, plan, PkgMerge.baseInstallDirectory(this, target)); }
+                        catch (IOException | RuntimeException error) { finishPackageError(error.getMessage()); }
+                    }
                 }).show();
     }
 
     private String packageLocation(Uri target) {
         if (target == null) return getString(R.string.selected_folder);
         String name = "file".equals(target.getScheme()) ? target.getLastPathSegment()
-                : android.provider.DocumentsContract.getTreeDocumentId(target);
+                : RuntimeFiles.rootDocumentId(target);
         if (name == null || name.isEmpty()) return getString(R.string.selected_folder);
         int separator = name.lastIndexOf('/');
         if (separator < 0) separator = name.indexOf(':');
@@ -1028,10 +1044,25 @@ public final class PortActivity extends Activity {
         }
         if (code != RESULT_OK || data == null || data.getData() == null) {
             if (request == INSTALL_PKG) cancelBaseDestination();
+            if (request == PKG_BASE_FOLDER) {
+                pendingPackage = null;
+                pendingPackagePlan = null;
+                packageBusy = false;
+                cancelBaseDestination();
+                packageStatus = "";
+                body();
+            }
             return;
         }
         Uri uri = data.getData();
-        if (request == EXPORT_LOG) {
+        if (request == EXPORT_SAVES) {
+            transferSaves(uri, false);
+        } else if (request == IMPORT_SAVES) {
+            new AlertDialog.Builder(this).setTitle(R.string.import_saves)
+                    .setMessage(R.string.replace_saves)
+                    .setNegativeButton(R.string.cancel, null)
+                    .setPositiveButton(R.string.import_saves, (dialog, which) -> transferSaves(uri, true)).show();
+        } else if (request == EXPORT_LOG) {
             worker.execute(() -> exportLog(uri));
         } else if (request == EXPORT_PGO && BuildConfig.PGO_CAPTURE) {
             worker.execute(() -> exportPgo(uri));
@@ -1040,14 +1071,19 @@ public final class PortActivity extends Activity {
         } else if (request == BASE || request == UPDATE) {
             try {
                 library.select(request == BASE ? GameLibrary.BASE : GameLibrary.UPDATE, uri, data.getFlags());
-                prepareLocal(true);
+                prepareLocal(false);
             }
             catch (IOException | SecurityException e) { notice("Pasta", "Falha ao selecionar a pasta: " + e.getMessage()); }
             body();
         } else if (request == PKG_BASE_FOLDER) {
             try {
+                Uri source = pendingPackage;
+                PkgInstaller.Plan plan = pendingPackagePlan;
+                pendingPackage = null;
+                pendingPackagePlan = null;
+                if (source == null || plan == null) throw new IOException(getString(R.string.choose_base_pkg));
                 baseInstallTarget = persistInstallFolder(data);
-                pickPackage(INSTALL_PKG);
+                confirmPackage(source, plan);
             } catch (IOException | RuntimeException error) {
                 finishPackageError(error.getMessage());
             }
@@ -1064,6 +1100,48 @@ public final class PortActivity extends Activity {
             runOnUiThread(() -> {
                 if (!isFinishing() && !isDestroyed()) new AlertDialog.Builder(this).setTitle("param.sfo")
                         .setMessage(result).setPositiveButton(getString(R.string.close), null).show();
+            });
+        });
+    }
+
+    private void chooseSaveBackup(boolean importing) {
+        if (saveBusy || gameLaunched) return;
+        directLaunchPending = false;
+        Intent picker = new Intent(importing ? Intent.ACTION_OPEN_DOCUMENT : Intent.ACTION_CREATE_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE).setType(importing ? "*/*" : "application/zip");
+        if (!importing) picker.putExtra(Intent.EXTRA_TITLE, "driveclub-saves.zip");
+        startActivityForResult(picker, importing ? IMPORT_SAVES : EXPORT_SAVES);
+    }
+
+    private void transferSaves(Uri uri, boolean importing) {
+        if (saveBusy || gameLaunched) return;
+        saveBusy = true;
+        updateActions();
+        worker.execute(() -> {
+            String message;
+            try {
+                java.nio.file.Path user = SaveBackup.userDirectory(this);
+                if (importing) {
+                    try (java.io.InputStream input = getContentResolver().openInputStream(uri)) {
+                        if (input == null) throw new IOException(getString(R.string.save_source_unavailable));
+                        SaveBackup.importFrom(user, input);
+                    }
+                } else {
+                    try (java.io.OutputStream output = getContentResolver().openOutputStream(uri, "wt")) {
+                        if (output == null) throw new IOException(getString(R.string.save_source_unavailable));
+                        SaveBackup.exportTo(user, output);
+                    }
+                }
+                message = getString(importing ? R.string.saves_imported : R.string.saves_exported);
+            } catch (IOException | RuntimeException failure) {
+                message = getString(R.string.save_backup_failure, failure.getMessage());
+            }
+            String result = message;
+            runOnUiThread(() -> {
+                saveBusy = false;
+                if (isDestroyed()) return;
+                updateActions();
+                notice(getString(R.string.saves), result);
             });
         });
     }

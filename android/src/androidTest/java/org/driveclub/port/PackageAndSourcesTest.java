@@ -210,6 +210,43 @@ public final class PackageAndSourcesTest extends InstrumentationTestCase {
         assertFalse(library.recoverMergedUpdate(log));
     }
 
+    public void testUnavailableOverlayUsesTheVerifiedExecutableInTheBaseFolder() throws Exception {
+        Path combined = Files.createDirectories(installed.resolve("combined"));
+        Path overlay = Files.createDirectories(installed.resolve("old-update"));
+        Uri base = Uri.fromFile(combined.toFile()), update = Uri.fromFile(overlay.toFile());
+        java.nio.ByteBuffer elf = java.nio.ByteBuffer.allocate(512).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        elf.put(new byte[]{0x7f, 'E', 'L', 'F', 2, 1, 1});
+        elf.putShort(18, (short) 62).putLong(32, 64).putShort(54, (short) 56).putShort(56, (short) 1);
+        elf.putInt(64, 1).putInt(68, 5).putLong(96, 512).putLong(104, 512);
+        elf.position(256);
+        elf.put("PM.01.28.1.2".getBytes(StandardCharsets.US_ASCII));
+        Files.write(combined.resolve("eboot.bin"), elf.array());
+        SharedPreferences selection = context.getSharedPreferences("game-library", Context.MODE_PRIVATE);
+        assertTrue(selection.edit().putString(GameLibrary.BASE, base.toString())
+                .putString(GameLibrary.UPDATE, update.toString()).commit());
+        System.loadLibrary("driveclub_android");
+        assertEquals(base, library.recoverBootSource(base, log));
+        assertTrue(library.matches(base, base));
+        assertTrue(library.canRestorePrevious());
+        assertEquals(SAVE, read(save));
+    }
+
+    public void testSaveBackupRoundTripAndRejectedImportPreserveProgress() throws Exception {
+        Path user = SaveBackup.userDirectory(context);
+        ByteArrayOutputStream backup = new ByteArrayOutputStream();
+        SaveBackup.exportTo(user, backup);
+        Files.write(save, "newer session".getBytes(StandardCharsets.UTF_8));
+        try {
+            SaveBackup.importFrom(user, new java.io.ByteArrayInputStream(new byte[]{1, 2, 3}));
+            fail("An invalid backup must be rejected before replacing any files");
+        } catch (IOException expected) {
+            assertEquals("newer session", read(save));
+        }
+        SaveBackup.importFrom(user, new java.io.ByteArrayInputStream(backup.toByteArray()));
+        assertEquals(SAVE, read(save));
+        assertEquals("newer session", read(user.resolve(".savedata.previous/CUSA00093/progress.dat")));
+    }
+
     public void testUnifiedFolderNeedsNoSeparateUpdateAndUsesTheSameRuntimeAccess() throws Exception {
         Path merged = Files.createDirectories(installed.resolve("unified-fixture"));
         Files.write(merged.resolve("game000.dat"), BASE_ARCHIVE.getBytes(StandardCharsets.UTF_8));

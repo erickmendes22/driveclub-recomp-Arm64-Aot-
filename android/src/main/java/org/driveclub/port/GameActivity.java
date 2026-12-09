@@ -195,12 +195,12 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         if (!loaded || started || ending) return;
         started = true;
         new Thread(() -> {
-            try {
+            Path user = SaveBackup.userDirectory(this);
+            try (java.nio.channels.FileChannel saves = SaveBackup.lock(user)) {
                 Path prepared = new File(getIntent().getStringExtra("prepared")).toPath().toRealPath();
                 Path root = getNoBackupFilesDir().toPath().resolve("driveclub").toRealPath();
                 if (!prepared.startsWith(root) || !Files.isRegularFile(prepared.resolve("work/prep/boot-linked.bin")))
                     throw new java.io.IOException("Preparação local inválida");
-                Path user = Files.createDirectories(root.resolve("user"));
                 PerformanceSettings applied = PerformanceSettings.readPrepared(prepared);
                 runOnUiThread(() -> performanceHud.setSettings(applied));
                 Path current = getFilesDir().toPath().resolve("driveclub-runtime.log");

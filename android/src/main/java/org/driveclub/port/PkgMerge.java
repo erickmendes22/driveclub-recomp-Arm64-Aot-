@@ -325,6 +325,17 @@ final class PkgMerge {
         }
     }
 
+    static final String INSTALL_DIRECTORY = "Drive Club";
+
+    static Uri baseInstallDirectory(Context context, Uri parent) throws IOException {
+        DocumentTree tree = new DocumentTree(context.getContentResolver(), parent);
+        DocumentTree.Node directory = tree.find(INSTALL_DIRECTORY);
+        if (directory == null) return tree.create(INSTALL_DIRECTORY, Document.MIME_TYPE_DIR);
+        if (directory.kind != DIRECTORY || tree.child(directory.uri, null) != null)
+            throw new IOException("Já existe conteúdo em " + INSTALL_DIRECTORY + ". Use a instalação existente ou escolha outro destino.");
+        return directory.uri;
+    }
+
     private static final class DocumentTree implements Tree {
         private final ContentResolver resolver;
         private final Uri grant, root;
@@ -337,7 +348,7 @@ final class PkgMerge {
         DocumentTree(ContentResolver resolver, Uri tree) {
             this.resolver = resolver;
             grant = tree;
-            root = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree));
+            root = DocumentsContract.buildDocumentUriUsingTree(tree, RuntimeFiles.rootDocumentId(tree));
         }
 
         private Node find(String name) throws IOException {

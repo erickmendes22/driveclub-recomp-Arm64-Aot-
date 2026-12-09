@@ -55,7 +55,7 @@
     <string name="cancelling_installation">Cancelando la instalación…</string>
     <string name="prepare_again">Preparar de nuevo</string>
     <string name="add_driveclub">Añadir Driveclub</string>
-    <string name="first_run">Elige una carpeta vacía para instalar el PKG o selecciona el juego ya extraído.</string>
+    <string name="first_run">Elige un PKG para instalar el juego o selecciona una carpeta con el juego extraído.</string>
     <string name="later">Más tarde</string>
     <string name="add_game_hint">Elige cómo añadir el juego base.</string>
     <string name="loading">Consultando…</string>
@@ -263,4 +263,12 @@
     <string name="driver_unavailable">Controlador no disponible</string>
     <string name="automatic">Automático</string>
     <string name="follows_android">Usa el idioma de Android</string>
+    <string name="saves">Partidas guardadas</string>
+    <string name="export_saves">Exportar partidas</string>
+    <string name="import_saves">Importar partidas</string>
+    <string name="replace_saves">La importación sustituye las partidas activas. Se guarda una copia de las partidas actuales en el dispositivo.</string>
+    <string name="save_source_unavailable">No se pudo abrir el archivo.</string>
+    <string name="saves_imported">Partidas importadas.</string>
+    <string name="saves_exported">Partidas exportadas.</string>
+    <string name="save_backup_failure">No se pudieron transferir las partidas: %1$s</string>
 </resources>

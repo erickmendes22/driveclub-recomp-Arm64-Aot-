@@ -38,6 +38,25 @@ final class GameLibrary {
         return update == null ? folder(BASE) : update;
     }
 
+    Uri recoverBootSource(Uri base, PortLog log) throws IOException {
+        Uri update = effectiveUpdate();
+        if (base.equals(update)) return base;
+        try (RuntimeFiles files = new RuntimeFiles(context, update, update);
+             android.os.ParcelFileDescriptor executable = files.openDescriptor("eboot.bin")) {
+            return update;
+        } catch (IOException | SecurityException unavailable) {
+            try (RuntimeFiles files = new RuntimeFiles(context, base, base)) {
+                if (!LocalGame.isVersion128(LocalGame.readInstalledEbootBuild(context, files))) return update;
+            } catch (IOException | SecurityException unreadableBase) {
+                unavailable.addSuppressed(unreadableBase);
+                throw new IOException("Não foi possível ler eboot.bin da atualização nem da pasta do jogo.", unavailable);
+            }
+            clearUpdate();
+            log.write("Executável", "A atualização separada ficou inacessível; usando a versão 1.28 da pasta do jogo.");
+            return base;
+        }
+    }
+
     boolean matches(Uri base, Uri update) {
         return Objects.equals(base, folder(BASE)) && Objects.equals(update, effectiveUpdate());
     }
@@ -66,20 +85,23 @@ final class GameLibrary {
     }
 
     void releaseUnusedGrant(Uri old) {
-        if (old == null || !"content".equals(old.getScheme()) || old.equals(folder(BASE)) || old.equals(folder(UPDATE))
-                || old.equals(folder(PREVIOUS_BASE)) || old.equals(folder(PREVIOUS_UPDATE))) return;
+        if (old == null || !"content".equals(old.getScheme())) return;
+        Uri grant = RuntimeFiles.grantUri(old);
+        for (String key : new String[]{BASE, UPDATE, PREVIOUS_BASE, PREVIOUS_UPDATE})
+            if (grant.equals(RuntimeFiles.grantUri(folder(key)))) return;
         try {
             int flags = Intent.FLAG_GRANT_READ_URI_PERMISSION;
             if (hasWriteGrant(old)) flags |= Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
-            context.getContentResolver().releasePersistableUriPermission(old, flags);
+            context.getContentResolver().releasePersistableUriPermission(grant, flags);
         } catch (SecurityException ignored) { /* The provider may already have revoked it. */ }
     }
 
     boolean hasWriteGrant(Uri tree) {
         if (tree == null) return false;
         if ("file".equals(tree.getScheme())) return true;
+        Uri grant = RuntimeFiles.grantUri(tree);
         return context.getContentResolver().getPersistedUriPermissions().stream()
-                .anyMatch(permission -> tree.equals(permission.getUri()) && permission.isWritePermission());
+                .anyMatch(permission -> grant.equals(permission.getUri()) && permission.isWritePermission());
     }
 
     private void publishMergedSelection(Uri base) throws IOException {

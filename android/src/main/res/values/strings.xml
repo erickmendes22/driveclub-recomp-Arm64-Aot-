@@ -55,7 +55,7 @@
     <string name="cancelling_installation">Cancelando a instalação…</string>
     <string name="prepare_again">Preparar novamente</string>
     <string name="add_driveclub">Adicionar Driveclub</string>
-    <string name="first_run">Escolha uma pasta vazia para instalar o PKG ou selecione o jogo já extraído.</string>
+    <string name="first_run">Escolha um PKG para instalar o jogo ou selecione uma pasta com o jogo já extraído.</string>
     <string name="later">Depois</string>
     <string name="add_game_hint">Escolha como adicionar o jogo base.</string>
     <string name="loading">Consultando…</string>
@@ -263,4 +263,12 @@
     <string name="driver_unavailable">Driver indisponível</string>
     <string name="automatic">Automático</string>
     <string name="follows_android">Segue o idioma do Android</string>
+    <string name="saves">Saves</string>
+    <string name="export_saves">Exportar saves</string>
+    <string name="import_saves">Importar saves</string>
+    <string name="replace_saves">A importação substitui os saves ativos. Uma cópia dos saves atuais fica guardada no aparelho.</string>
+    <string name="save_source_unavailable">Não foi possível abrir o arquivo.</string>
+    <string name="saves_imported">Saves importados.</string>
+    <string name="saves_exported">Saves exportados.</string>
+    <string name="save_backup_failure">Falha ao transferir os saves: %1$s</string>
 </resources>

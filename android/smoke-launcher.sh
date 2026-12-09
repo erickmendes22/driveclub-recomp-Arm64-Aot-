@@ -115,7 +115,10 @@ for attempt in 1 2 3 4 5; do
     sleep 1
 done
 grep -qi 'package="[^"]*documentsui"' /tmp/launcher-window.xml
-grep -qi 'Use this folder' /tmp/launcher-window.xml
+if grep -qi 'Use this folder' /tmp/launcher-window.xml; then
+    echo 'Base installation must select the PKG before its destination folder.' >&2
+    exit 1
+fi
 adb shell input keyevent BACK
 node 'Jogo base'
 adb exec-out screencap -p > out/launcher-preview/biblioteca.png
