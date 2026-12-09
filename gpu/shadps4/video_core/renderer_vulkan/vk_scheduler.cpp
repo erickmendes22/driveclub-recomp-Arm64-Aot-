@@ -269,11 +269,11 @@ void Scheduler::EndDepthCopyTiming(u32 slot) {
     queue_timing->EndSample(*this, slot);
 }
 
-std::optional<u32> Scheduler::BeginFsr31Timing() {
-    return queue_timing ? queue_timing->BeginSample(*this, SampledWork::Fsr31Dispatch, 17) : std::nullopt;
+std::optional<u32> Scheduler::BeginTemporalTiming(SampledWork work) {
+    return queue_timing ? queue_timing->BeginSample(*this, work, 17) : std::nullopt;
 }
 
-void Scheduler::EndFsr31Timing(u32 slot) {
+void Scheduler::EndTemporalTiming(u32 slot) {
     queue_timing->EndSample(*this, slot);
 }
 #endif

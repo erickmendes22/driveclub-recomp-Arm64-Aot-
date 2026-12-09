@@ -53,10 +53,14 @@ struct Program {
     Shader::Info info;
     ModuleList modules{};
     size_t last_used = 0; ///< bbport: permutation of the previous lookup, compared first
-    /// bbport (BB_SPEC_MEMO): the specialization inputs of the lookup that chose `last_used`.
-    Shader::StageSpecializationKey memo_key;
-    Shader::Backend::Bindings memo_end{};
-    bool memo_valid = false;
+    struct MemoEntry {
+        Shader::StageSpecializationKey key;
+        Shader::Backend::Bindings end{};
+        size_t permutation = ~size_t{0};
+    };
+    // Some shaders alternate two resource layouts or starting bindings.
+    std::array<MemoEntry, 2> memo;
+    u32 memo_recent = 0;
     Shader::SpecializationMemoValidation memo_validation;
     /// bbport: `info` as translated, for draw-preparation workers (they must not read `info`,
     /// whose user data the GPU thread rewrites every draw). Guarded by programs_mutex.

@@ -608,7 +608,7 @@ void DriveAA::CreatePipeline() {
             }));
     device.destroyShaderModule(sharpen_module);
 
-    const std::array<vk::DescriptorSetLayoutBinding, 7> dc_bindings = {{
+    const std::array<vk::DescriptorSetLayoutBinding, 6> dc_bindings = {{
         {.binding = 0,
          .descriptorType = vk::DescriptorType::eStorageBuffer,
          .descriptorCount = 1,
@@ -630,10 +630,6 @@ void DriveAA::CreatePipeline() {
          .descriptorCount = 1,
          .stageFlags = vk::ShaderStageFlagBits::eCompute},
         {.binding = 5,
-         .descriptorType = vk::DescriptorType::eStorageImage,
-         .descriptorCount = 1,
-         .stageFlags = vk::ShaderStageFlagBits::eCompute},
-        {.binding = 6,
          .descriptorType = vk::DescriptorType::eStorageImage,
          .descriptorCount = 1,
          .stageFlags = vk::ShaderStageFlagBits::eCompute},
@@ -674,7 +670,6 @@ bool DriveAA::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool dlss) {
     for (auto& slot : swizzled_views) {
         slot.second.reset();
     }
-    depth_copy_view.reset();
     if (context) {
         ffxVkPortableUpscaleContextDestroy(context);
         context = nullptr;
@@ -767,8 +762,6 @@ bool DriveAA::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool dlss) {
          vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled |
              vk::ImageUsageFlagBits::eTransferSrc,
          ow, oh);
-    make(depth_copy_image, depth_copy_view, vk::Format::eR32Sfloat,
-         vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled, w, h);
     if (dlss) {
         make(raw_image, raw_view, vk::Format::eR16G16B16A16Sfloat,
              vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled, ow, oh);
@@ -835,30 +828,37 @@ void DriveAA::OnTaa(VideoCore::ImageId color_id, VideoCore::ImageId depth_id,
     }
     // Upscaling: the passes after this one (transparents, bloom, motion blur and depth of field)
     // draw at the render size, and the picture only reaches the output size when the game scales
-    // it into its display buffer. So the upscale waits for that pass (OnComposite), and the
-    // game's own anti-aliasing is skipped here: its result is the lit picture as it is, still
-    // aliased and jittered, as FSR and DLSS want their input.
+    // it into its display buffer. Leave its auxiliary temporal outputs in place and forward
+    // the jittered scene color through the main output to the later passes.
     scheduler.EndRendering();
-    runtime.Transit(&color, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eTransfer,
+    runtime.Transit(&color, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eCopy,
                     vk::AccessFlagBits2::eTransferRead);
-    runtime.Transit(&output, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eTransfer,
+    runtime.Transit(&output, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eCopy,
                     vk::AccessFlagBits2::eTransferWrite);
-    runtime.FlushBarriers();
-    const auto cmdbuf = scheduler.CommandBuffer();
-    const vk::ImageCopy region{
-        .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-        .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-        .extent = {w, h, 1},
-    };
-    cmdbuf.copyImage(color.GetImage(), vk::ImageLayout::eGeneral, output.GetImage(),
-                     vk::ImageLayout::eGeneral, region);
-    const vk::MemoryBarrier2 copied{
-        .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
-        .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
-        .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-        .dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
-    };
-    cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &copied});
+    runtime.FlushImageBarriers();
+    scheduler.Record([source = color.GetImage(), destination = output.GetImage(), w, h](
+                         vk::CommandBuffer cmdbuf) {
+        const vk::ImageCopy region{
+            .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+            .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+            .extent = {w, h, 1},
+        };
+        cmdbuf.copyImage(source, vk::ImageLayout::eGeneral, destination,
+                         vk::ImageLayout::eGeneral, region);
+        const vk::ImageMemoryBarrier2 copied{
+            .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
+            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
+            .oldLayout = vk::ImageLayout::eGeneral,
+            .newLayout = vk::ImageLayout::eGeneral,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = destination,
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+        };
+        cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &copied});
+    });
     late_pending = true;
     late_depth = depth_id;
     late_jitter = jitter;  // the jitter the scene was drawn with (NextFrame moves on before the composite)
@@ -1014,9 +1014,6 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
         auto& gbuffer = texture_cache.GetImage(current_gbuffer_id);
         const auto gbuffer_format = gbuffer.info.pixel_format;
         gbuffer_view = View(gbuffer, gbuffer_format, vk::ImageAspectFlagBits::eColor);
-        barrier(vk::Image(depth_copy_image), vk::ImageLayout::eUndefined, all, vk::AccessFlagBits2::eNone,
-                vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite);
-
         const vk::DescriptorBufferInfo buf0_info{
             current_dc_inputs.buffers[0].buffer,
             current_dc_inputs.buffers[0].offset,
@@ -1044,12 +1041,7 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
             .imageView = *motion_view,
             .imageLayout = vk::ImageLayout::eGeneral,
         };
-        const vk::DescriptorImageInfo depth_copy_desc_info{
-            .imageView = *depth_copy_view,
-            .imageLayout = vk::ImageLayout::eGeneral,
-        };
-
-        const std::array<vk::WriteDescriptorSet, 7> writes = {{
+        const std::array<vk::WriteDescriptorSet, 6> writes = {{
             {.dstBinding = 0,
              .descriptorCount = 1,
              .descriptorType = vk::DescriptorType::eStorageBuffer,
@@ -1074,10 +1066,6 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
              .descriptorCount = 1,
              .descriptorType = vk::DescriptorType::eStorageImage,
              .pImageInfo = &motion_desc_info},
-            {.dstBinding = 6,
-             .descriptorCount = 1,
-             .descriptorType = vk::DescriptorType::eStorageImage,
-             .pImageInfo = &depth_copy_desc_info},
         }};
         const struct {
             float size_x, size_y;
@@ -1098,10 +1086,16 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
                                     writes);
         cmdbuf.pushConstants(*dc_motion_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
                              sizeof(dc_push), &dc_push);
+#ifdef __ANDROID__
+        const auto motion_timing =
+            scheduler.BeginTemporalTiming(Scheduler::SampledWork::FsrMotionPreparation);
+#endif
         cmdbuf.dispatch((w + 7) / 8, (h + 7) / 8, 1);
-        barrier(vk::Image(depth_copy_image), vk::ImageLayout::eGeneral,
-                vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite, all,
-                vk::AccessFlagBits2::eShaderRead);
+#ifdef __ANDROID__
+        if (motion_timing) {
+            scheduler.EndTemporalTiming(*motion_timing);
+        }
+#endif
     } else if (dlss && camera_motion.Ready()) {
         camera_motion.RecordMotion(cmdbuf, depth_view, *motion_view, w, h, color_view);
     } else {
@@ -1371,11 +1365,11 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
                 fsr_capture->Skip(CaptureStage::FsrInput, "scene image cannot be copied to a buffer");
             }
         }
-        const auto timing = scheduler.BeginFsr31Timing();
+        const auto timing = scheduler.BeginTemporalTiming(Scheduler::SampledWork::Fsr31Dispatch);
 #endif
         const auto recorded = ffxVkPortableUpscaleContextRecordDispatch(context, &info);
 #ifdef __ANDROID__
-        if (timing) scheduler.EndFsr31Timing(*timing);
+        if (timing) scheduler.EndTemporalTiming(*timing);
 #endif
         if (recorded != FFX_VK_PORTABLE_OK) {
             std::printf("GPU_FSR31 dispatch failed: %s (%d)\n", PortableResultName(recorded), int(recorded));

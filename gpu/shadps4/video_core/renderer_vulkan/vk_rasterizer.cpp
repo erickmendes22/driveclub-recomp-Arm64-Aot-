@@ -2752,6 +2752,27 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                                           scheduler.CurrentTick()));
         }
     };
+    if (upscaler_temporal && main_temporal) {
+        // Report each main temporal shader once. A write to another image,
+        // buffer or GDS rules out dropping the whole dispatch by this signature.
+        static std::array<u64, 16> reported{};
+        static size_t reported_count = 0;
+        const auto seen = std::span(reported).first(reported_count);
+        if (reported_count < reported.size() &&
+            std::ranges::find(seen, cs.pgm_hash) == seen.end()) {
+            reported[reported_count++] = cs.pgm_hash;
+            u32 image_writes = 0;
+            for (u32 i = 0; i < cs.images.size(); ++i) {
+                image_writes |= u32(cs.images[i].is_written) << i;
+            }
+            const auto buffer_writes = std::ranges::count_if(
+                cs.buffers, [](const auto& buffer) { return buffer.is_written; });
+            std::printf("PERF_TEMPORAL_LAYOUT cs=%016llx hdr_slot=%u image_writes=%#x "
+                        "buffer_writes=%zu dma=%d\n",
+                        static_cast<unsigned long long>(cs.pgm_hash), aa_out, image_writes,
+                        static_cast<size_t>(buffer_writes), int(cs.uses_dma));
+        }
+    }
     capture_temporal(CaptureStage::TemporalInput, 0);
     capture_temporal(CaptureStage::TemporalMotion, 1);
     capture_temporal(CaptureStage::TemporalDepth, 2);
@@ -2794,6 +2815,11 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     if (FrameCapture::Active()) {
         FrameCapture::Dispatch(cs.pgm_hash, dim_x, dim_y, dim_z);
     }
+#ifdef __ANDROID__
+    const auto temporal_timing = upscaler_temporal && main_temporal
+        ? scheduler.BeginTemporalTiming(Scheduler::SampledWork::GuestTemporalDispatch)
+        : std::nullopt;
+#endif
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, handle);
         cmdbuf.dispatch(dim_x, dim_y, dim_z);
@@ -2803,6 +2829,9 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     });
     DebugState.IncDispatch();
 #ifdef __ANDROID__
+    if (temporal_timing) {
+        scheduler.EndTemporalTiming(*temporal_timing);
+    }
     capture_temporal(CaptureStage::TemporalOutput, aa_out);
     if (temporal_test && !upscaler_temporal && main_temporal &&
         CopyPastTemporal(bound_images[0], bound_images[aa_out])) {

@@ -998,8 +998,8 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     info.user_data = params.user_data;
     info.RefreshFlatBuf();
 
-    // bbport: BB_SPEC_MEMO: a program whose specialization inputs equal its previous lookup's reuses that
-    // permutation without building and comparing a StageSpecialization (~13% of the GPU command thread).
+    // Reuse either of the last two exact specializations without constructing a
+    // StageSpecialization. Alternating material layouts can keep both entries hot.
     // 0 = off; 1 = reuse; 2 = check every hit; 3 = first hit and one in 1024 per program.
     // Android samples by default. A mismatch repairs this lookup and disables
     // only this program's memo; diagnostics never keep using a known wrong module.
@@ -1017,21 +1017,26 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         return mode;
     }();
     static u64 memo_lookups = 0, memo_hits = 0, memo_checked = 0, memo_mismatches = 0;
+    static u64 memo_alternate_hits = 0;
     std::optional<Shader::StageSpecialization> checked_spec;
     const auto memo_start = binding;
     const bool keyed = spec_memo != 0 && !program->memo_validation.disabled &&
                        Shader::StageSpecializationKey::Supported(info);
     if (keyed) {
         if ((++memo_lookups & ((1u << 20) - 1)) == 0) {
-            std::printf("Spec memo: mode=%d %.1f%% reused; checked=%llu mismatches=%llu "
-                        "(mismatches use full lookup)\n", spec_memo,
+            std::printf("Spec memo: mode=%d %.1f%% reused; alternate=%.1f%% checked=%llu "
+                        "mismatches=%llu (mismatches use full lookup)\n", spec_memo,
                         100.0 * memo_hits / memo_lookups,
+                        100.0 * memo_alternate_hits / memo_lookups,
                         static_cast<unsigned long long>(memo_checked),
                         static_cast<unsigned long long>(memo_mismatches));
         }
-        if (program->memo_valid && program->last_used < program->modules.size() &&
-            program->memo_key.Matches(info, runtime_info, memo_start)) {
-            const size_t idx = program->last_used;
+        for (const u32 slot : {program->memo_recent, program->memo_recent ^ 1u}) {
+            const auto& memo = program->memo[slot];
+            const size_t idx = memo.permutation;
+            if (idx >= program->modules.size() || !memo.key.Matches(info, runtime_info, memo_start)) {
+                continue;
+            }
             const auto probe = program->memo_validation.Probe(spec_memo, [&] {
                 checked_spec.emplace(info, runtime_info, profile, binding);
                 if (!(program->modules[idx].spec == *checked_spec)) {
@@ -1039,7 +1044,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
                 }
                 auto checked_end = memo_start;
                 info.AddBindings(checked_end);
-                return checked_end == program->memo_end;
+                return checked_end == memo.end;
             });
             if (probe == Shader::SpecializationMemoProbe::Checked ||
                 probe == Shader::SpecializationMemoProbe::Mismatch) {
@@ -1047,7 +1052,6 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
             }
             if (probe == Shader::SpecializationMemoProbe::Mismatch) {
                 ++memo_mismatches;
-                program->memo_valid = false;
                 if (memo_mismatches <= 8) {
                     LOG_WARNING(Render_Vulkan,
                                 "Shader memo mismatch repaired: shader={:#x} stage={} "
@@ -1056,12 +1060,16 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
                 }
             } else if (probe != Shader::SpecializationMemoProbe::Disabled) {
                 ++memo_hits;
+                memo_alternate_hits += slot != program->memo_recent;
+                program->memo_recent = slot;
+                program->last_used = idx;
                 // The exact memo key includes the starting binding and all
                 // image mip-level ranges. Reuse the validated end instead of
                 // fetching every image descriptor again on an ordinary hit.
-                binding = program->memo_end;
+                binding = memo.end;
                 return select(*program, idx, info);
             }
+            break;
         }
     }
     auto spec = checked_spec ? std::move(*checked_spec)
@@ -1091,15 +1099,17 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         perm_idx = std::distance(program->modules.begin(), it);
     }
     if (keyed && !program->memo_validation.disabled) {
-        program->memo_key.Build(info, runtime_info, memo_start);
-        program->memo_end = binding;
+        program->memo_recent ^= 1u;
+        auto& memo = program->memo[program->memo_recent];
+        memo.key.Build(info, runtime_info, memo_start);
+        memo.end = binding;
         if (new_permutation) {
             // Compilation advances a separate Info; match the established
             // cache-hit behavior for the persistent program's Info exactly.
-            program->memo_end = memo_start;
-            info.AddBindings(program->memo_end);
+            memo.end = memo_start;
+            info.AddBindings(memo.end);
         }
-        program->memo_valid = true;
+        memo.permutation = perm_idx;
         program->last_used = perm_idx;
     }
     return select(*program, perm_idx, info);

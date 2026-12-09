@@ -590,6 +590,16 @@ void ReportDrawBudget(Scheduler& scheduler, u32 batch_limit,
         std::printf("PERF_FSR31 frames=%u samples=%llu gpu_ms_per_sample=%.3f\n", frames,
                     static_cast<unsigned long long>(fsr_samples), sample_ms(Work::Fsr31Dispatch));
     }
+    const u64 guest_temporal_samples = samples(Work::GuestTemporalDispatch);
+    const u64 motion_prep_samples = samples(Work::FsrMotionPreparation);
+    if (guest_temporal_samples || motion_prep_samples) {
+        std::printf("PERF_TEMPORAL frames=%u guest_ms_per_sample=%.3f/%llu "
+                    "motion_ms_per_sample=%.3f/%llu\n", frames,
+                    sample_ms(Work::GuestTemporalDispatch),
+                    static_cast<unsigned long long>(guest_temporal_samples),
+                    sample_ms(Work::FsrMotionPreparation),
+                    static_cast<unsigned long long>(motion_prep_samples));
+    }
     if (BbStats::mirror_skipping.load(std::memory_order_relaxed)) {
         const auto skipped = BbStats::mirror_skipped.exchange(0, std::memory_order_relaxed);
         std::printf("PERF_MIRROR frames=%u skipped_draws=%llu\n", frames,

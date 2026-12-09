@@ -169,8 +169,6 @@ private:
     vk::UniqueDescriptorSetLayout copy_desc_layout;
     vk::UniquePipelineLayout copy_pipeline_layout;
     vk::UniquePipeline copy_pipeline;
-    VideoCore::UniqueImage depth_copy_image;
-    vk::UniqueImageView depth_copy_view;
     vk::UniqueDescriptorSetLayout dc_motion_desc_layout;
     vk::UniquePipelineLayout dc_motion_pipeline_layout;
     vk::UniquePipeline dc_motion_pipeline;

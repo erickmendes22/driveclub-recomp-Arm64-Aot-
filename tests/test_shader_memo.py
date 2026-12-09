@@ -16,6 +16,7 @@ SOURCE = "gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp"
 
 STUBS = r'''
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -31,6 +32,7 @@ using u32 = unsigned;
 #define LOG_WARNING(...) ((void)0)
 namespace vk { using ShaderModule = unsigned; }
 unsigned built_specs{}, compiled_modules{}, bindings_added{};
+bool exact_keys = false;
 namespace Shader {
 struct Params { unsigned value; unsigned code{}; };
 struct Info {
@@ -50,8 +52,9 @@ struct StageSpecialization {
 struct StageSpecializationKey {
     unsigned value{};
     static bool Supported(const Info&) { return true; }
-    void Build(const Info&, int, unsigned) { value = 55; }
-    bool Matches(const Info&, int, unsigned) const { return value == 55; }
+    static unsigned Key(const Info& info) { return 55 + (exact_keys ? info.value : 0); }
+    void Build(const Info& info, int, unsigned) { value = Key(info); }
+    bool Matches(const Info& info, int, unsigned) const { return value == Key(info); }
     bool operator==(const StageSpecializationKey&) const = default;
 };
 }
@@ -60,9 +63,23 @@ struct Program {
     Shader::Info info;
     std::vector<Module> modules;
     size_t last_used{};
+#ifdef TEST_TWO_MEMO_KEYS
+    struct MemoEntry {
+        Shader::StageSpecializationKey key{};
+        unsigned end{};
+        size_t permutation = ~size_t{0};
+    };
+    std::array<MemoEntry, 2> memo{{{Shader::StageSpecializationKey{55}, 1, 0}, {}}};
+    unsigned memo_recent = 0;
+    void SetCachedEnd(unsigned end) { memo[memo_recent].end = end; }
+    bool MemoDisabled() const { return memo_validation.disabled; }
+#else
     Shader::StageSpecializationKey memo_key{55};
     unsigned memo_end{1};
     bool memo_valid{true};
+    void SetCachedEnd(unsigned end) { memo_end = end; }
+    bool MemoDisabled() const { return memo_validation.disabled && !memo_valid; }
+#endif
     Shader::SpecializationMemoValidation memo_validation;
     void AddPermut(vk::ShaderModule module, Shader::StageSpecialization spec, u64 hash) {
         modules.push_back({module, std::move(spec), hash});
@@ -123,7 +140,7 @@ int main() {
     Check(harness.sel.fetch_program == program.get() && harness.sel.fetch_permutation == 1,
           "selected fetch data belongs to the repaired permutation");
 #endif
-    Check(program->memo_validation.disabled && !program->memo_valid,
+    Check(program->MemoDisabled(),
           "only the mismatching program stops trusting memo entries");
     Check(built_specs == 1 && compiled_modules == 0 && bindings_added == 1,
           "repair reuses its checked specialization and advances bindings once");
@@ -135,7 +152,7 @@ int main() {
     const auto compiled = harness.Lookup(program);
     Check(std::get<1>(compiled) == 103 && compiled_modules == 1 && bindings_added == 3,
           "missing repaired permutation compiles instead of returning stale module");
-    Check(program->modules.size() == 4 && !program->memo_valid,
+    Check(program->modules.size() == 4 && program->MemoDisabled(),
           "newly compiled permutation does not reenable suspect memo");
     auto unaffected = std::make_unique<Program>();
     unaffected->AddPermut(77, Shader::StageSpecialization{}, 7);
@@ -150,10 +167,31 @@ int main() {
     }
     auto bad_end = std::make_unique<Program>();
     bad_end->AddPermut(88, Shader::StageSpecialization{}, 8);
-    bad_end->memo_end = 99;
+    bad_end->SetCachedEnd(99);
     Check(std::get<1>(harness.Lookup(bad_end)) == 88 && harness.last_binding == 1 &&
-              bad_end->memo_validation.disabled && !bad_end->memo_valid,
+              bad_end->MemoDisabled(),
           "sampled hit repairs incorrect cached end bindings immediately");
+#ifdef TEST_TWO_MEMO_KEYS
+    exact_keys = true;
+    auto alternating = std::make_unique<Program>();
+    alternating->AddPermut(11, Shader::StageSpecialization{}, 11);
+    Shader::StageSpecialization second;
+    second.value = 1;
+    alternating->AddPermut(22, second, 22);
+    alternating->info.value = 1;
+    Check(std::get<1>(harness.Lookup(alternating)) == 22, "second key caches its own permutation");
+    const auto before_alternation = bindings_added;
+    for (unsigned value : {0u, 1u, 0u, 1u}) {
+        alternating->info.value = value;
+        Check(std::get<1>(harness.Lookup(alternating)) == (value + 1) * 11 &&
+                  harness.last_binding == 1 && !alternating->MemoDisabled(),
+              "alternate key selects its own shader and advances the binding range");
+    }
+    if (std::atoi(std::getenv("BB_SPEC_MEMO")) == 3) {
+        Check(bindings_added <= before_alternation + 1,
+              "alternation reuses both keys without recounting on ordinary hits");
+    }
+#endif
     std::printf("%s: %u actual GetProgram memo-repair checks, %u failures\n",
                 failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;
@@ -170,9 +208,12 @@ def main():
     text = (subprocess.check_output(["git", "show", f"{args.baseline_ref}:{SOURCE}"],
                                    cwd=ROOT, text=True) if args.baseline_ref
             else (ROOT / SOURCE).read_text())
-    start = text.index("    // bbport: BB_SPEC_MEMO")
+    two_keys = "program->memo_recent" in text
+    start = text.index("    static const int spec_memo = []" if two_keys
+                       else "    // bbport: BB_SPEC_MEMO")
     end = text.index("\nstd::optional<vk::ShaderModule> PipelineCache::ReplaceShader", start)
-    stubs, selection = STUBS, ""
+    stubs = ("#define TEST_TWO_MEMO_KEYS\n" if two_keys else "") + STUBS
+    selection = ""
     helper = text.find("    const auto select = [&](const Program& program", 0, start)
     if helper != -1:
         selection = text[helper:text.index("\n    if (sel.worker)", helper)]
