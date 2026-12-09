@@ -12,6 +12,7 @@ import java.util.Arrays;
 import java.util.Locale;
 import javax.xml.parsers.DocumentBuilderFactory;
 import javax.xml.transform.OutputKeys;
+import javax.xml.transform.Transformer;
 import javax.xml.transform.TransformerFactory;
 import javax.xml.transform.dom.DOMSource;
 import javax.xml.transform.stream.StreamResult;
@@ -207,7 +208,7 @@ final class ArchiveQuality {
             if (applied == 0) return 0;
 
             removeWhitespace(root);
-            var formatter = TransformerFactory.newInstance().newTransformer();
+            Transformer formatter = TransformerFactory.newInstance().newTransformer();
             formatter.setOutputProperty(OutputKeys.OMIT_XML_DECLARATION, "yes");
             formatter.setOutputProperty(OutputKeys.INDENT, "no");
             ByteArrayOutputStream buffer = new ByteArrayOutputStream(length);
