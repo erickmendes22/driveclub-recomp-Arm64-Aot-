@@ -1009,25 +1009,37 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
 
     const auto all = vk::PipelineStageFlagBits2::eAllCommands;
     const auto rw = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
-    const auto barrier = [&](vk::Image image, vk::ImageLayout old_layout,
-                             vk::PipelineStageFlags2 src_stage, vk::AccessFlags2 src_access,
-                             vk::PipelineStageFlags2 dst_stage, vk::AccessFlags2 dst_access) {
-        const vk::ImageMemoryBarrier2 b{
+    const auto image_barrier = [](vk::Image image, vk::ImageLayout old_layout,
+                                  vk::PipelineStageFlags2 src_stage, vk::AccessFlags2 src_access,
+                                  vk::PipelineStageFlags2 dst_stage, vk::AccessFlags2 dst_access) {
+        return vk::ImageMemoryBarrier2{
             .srcStageMask = src_stage,
             .srcAccessMask = src_access,
             .dstStageMask = dst_stage,
             .dstAccessMask = dst_access,
             .oldLayout = old_layout,
             .newLayout = vk::ImageLayout::eGeneral,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
             .image = image,
             .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
         };
+    };
+    const auto barrier = [&](vk::Image image, vk::ImageLayout old_layout,
+                             vk::PipelineStageFlags2 src_stage, vk::AccessFlags2 src_access,
+                             vk::PipelineStageFlags2 dst_stage, vk::AccessFlags2 dst_access) {
+        const auto b = image_barrier(image, old_layout, src_stage, src_access, dst_stage, dst_access);
         cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b});
     };
-    barrier(vk::Image(motion_image), vk::ImageLayout::eUndefined, all, vk::AccessFlagBits2::eNone,
-            vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite);
-    barrier(vk::Image(result_image), vk::ImageLayout::eUndefined, all, vk::AccessFlagBits2::eNone,
-            all, rw);
+    const std::array initial_barriers{
+        image_barrier(vk::Image(motion_image), vk::ImageLayout::eUndefined, all,
+                      vk::AccessFlagBits2::eNone, vk::PipelineStageFlagBits2::eComputeShader,
+                      vk::AccessFlagBits2::eShaderWrite),
+        image_barrier(vk::Image(result_image), vk::ImageLayout::eUndefined, all,
+                      vk::AccessFlagBits2::eNone, all, rw),
+    };
+    cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = static_cast<u32>(initial_barriers.size()),
+                            .pImageMemoryBarriers = initial_barriers.data()});
 
     const bool has_stencil = depth.info.pixel_format == vk::Format::eD32SfloatS8Uint ||
                              depth.info.pixel_format == vk::Format::eD24UnormS8Uint ||
@@ -1497,13 +1509,10 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
         // The pass scaling the game's picture into its display buffer samples the upscaled one
         // instead (by UV, so the size does not matter); what reads the picture by pixel keeps
         // the game's.
-        const vk::MemoryBarrier2 ready_to_read{
-            .srcStageMask = all,
-            .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
-            .dstStageMask = all,
-            .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
-        };
-        cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &ready_to_read});
+        barrier(vk::Image(result_image), vk::ImageLayout::eGeneral, all,
+                vk::AccessFlagBits2::eShaderWrite,
+                vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader,
+                vk::AccessFlagBits2::eShaderRead);
         redirect_id = color_id;
         redirect_valid = true;
         return;

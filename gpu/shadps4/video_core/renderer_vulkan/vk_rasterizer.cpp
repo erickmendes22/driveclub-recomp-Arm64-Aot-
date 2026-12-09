@@ -53,6 +53,12 @@ extern "C" int runtime_motion_blur_clock(float*, uint64_t*);
 #include "video_core/texture_cache/texture_cache.h"
 
 namespace Vulkan {
+namespace {
+constexpr vk::PipelineStageFlags2 SampledTextureStages = GraphicsCompat::AndroidBuild
+    ? vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader
+    : vk::PipelineStageFlags2{vk::PipelineStageFlagBits2::eAllCommands};
+}
+
 
 namespace {
 #ifdef __ANDROID__
@@ -743,7 +749,7 @@ bool Rasterizer::WaitForLabelProducer(u64 position) {
 }
 
 void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDraw* prepared,
-                           boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>& out) {
+                                     std::span<const RingBindings> earlier, RingBindings& out) {
     const PreparedStage* prepared_stage = nullptr;
     if (prepared && !BbToggle::Disabled(BbToggle::PreparedResources)) {
         for (u32 i = 0; i < prepared->num_stages; ++i) {
@@ -758,11 +764,6 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
     const u64 alignment = std::max<u64>(instance.StorageMinAlignment(),
                                         instance.UniformMinAlignment());
     const auto copy = [&](u32 index, const void* source, VAddr address, u64 size) {
-        const auto offset = constant_ring->Allocate(size, alignment);
-        if (!offset) {
-            return;
-        }
-        u8* dst = constant_ring->Data(*offset);
         const bool motion_blur = MotionBlurConstants(stage, index, size);
         // bbport: the bindings the CPU reads again (the anti-aliasing camera check's 416/512-byte slots 0 and 1, the
         // 864-byte camera motion constants, the cube prefilter's LOD, the motion-blur correction) are written to the
@@ -772,6 +773,31 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
             constant_ring->HasHostCopy() &&
             (motion_blur || size == 864 || (index <= 1 && (size == 416 || size == 512)) ||
              (index == 0 && stage.pgm_hash == 0xc56053b9 && stage.sw_stage == Shader::SwStage::Compute));
+        const bool shareable = GraphicsCompat::AndroidBuild && !source && !motion_blur;
+#ifdef __ANDROID__
+        if (shareable && !earlier.empty()) {
+            // Both bindings live in the same draw packet and therefore retire
+            // at the same GPU tick. Never reuse across independently stamped draws.
+            for (const auto& bindings : earlier) {
+                const auto match = std::ranges::find_if(bindings, [&](const auto& binding) {
+                    return binding.shareable && binding.address == address &&
+                           binding.size == size && binding.host_copy == host_read;
+                });
+                if (match != bindings.end()) {
+                    out.push_back({index, match->size, match->offset, address, host_read, true});
+                    BbAndroidPerf::draw_constant_bytes_reused.fetch_add(size, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        }
+#else
+        (void)earlier;
+#endif
+        const auto offset = constant_ring->Allocate(size, alignment);
+        if (!offset) {
+            return;
+        }
+        u8* dst = constant_ring->Data(*offset);
         u8* write = host_read ? constant_ring->HostCopy(*offset) : dst;
         if (source) {
             std::memcpy(write, source, size);
@@ -784,7 +810,7 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
             std::memcpy(dst, write, size);
         }
         constant_ring->Flush(*offset, size);
-        out.push_back({index, static_cast<u32>(size), *offset, address, host_read});
+        out.push_back({index, static_cast<u32>(size), *offset, address, host_read, shareable});
     };
     for (u32 index = 0; index < stage.buffers.size(); ++index) {
         const auto& desc = stage.buffers[index];
@@ -835,9 +861,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     const auto stages =
         pipeline ? pipeline->GetBoundStages() : std::span<const Shader::Info* const>{};
     // Constants: copied here into the ring, the recording thread only binds them.
-    thread_local std::array<boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>,
-                            Shader::MaxStageTypes>
-        rings;
+    thread_local std::array<RingBindings, Shader::MaxStageTypes> rings;
     // bbport: the vertex V#s, read now through the user-data pointer: stage B binds these, so the constant
     // engine may dump new tables over the old ones without waiting for B (BB_PIPE_CE_NODRAIN).
     thread_local boost::container::static_vector<Shader::Info::PointerRead, 32> pointer_reads;
@@ -887,7 +911,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
             auto& ring = rings[num_stages];
             ring.clear();
             if (constant_ring && !BbToggle::Disabled(BbToggle::ConstantRing)) {
-                CollectRingBindings(*stage, used_prepared, ring);
+                CollectRingBindings(*stage, used_prepared, std::span(rings).first(num_stages), ring);
             }
             ++num_stages;
             size += sizeof(PacketStage) +
@@ -5216,7 +5240,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                         DumpVertexTexture(instance, scheduler, runtime, image);
                     }
                     barrier |= runtime.Transit(
-                        &image, new_layout, vk::PipelineStageFlagBits2::eAllCommands,
+                        &image, new_layout, SampledTextureStages,
                         vk::AccessFlagBits2::eShaderRead, desc.view_info.range);
                 }
             }
@@ -5478,7 +5502,7 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
         const auto new_layout = image.info.props.is_depth
                                     ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
                                     : vk::ImageLayout::eShaderReadOnlyOptimal;
-        barrier |= runtime.Transit(&image, new_layout, vk::PipelineStageFlagBits2::eAllCommands,
+        barrier |= runtime.Transit(&image, new_layout, SampledTextureStages,
                                    vk::AccessFlagBits2::eShaderRead, entry.range);
         image_infos.emplace_back(VK_NULL_HANDLE, entry.view, image.backing->state.layout);
     }

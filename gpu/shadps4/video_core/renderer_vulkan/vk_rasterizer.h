@@ -397,8 +397,9 @@ private:
     const AmdGpu::ComputeProgram& CsRegs() const;
     static void RunDrawPacket(void* rasterizer, const u8* packet, u32 size);
     struct RingBinding;
+    using RingBindings = boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>;
     void CollectRingBindings(const Shader::Info& stage, const PreparedDraw* prepared,
-                             boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>& out);
+                             std::span<const RingBindings> earlier, RingBindings& out);
     void PrintPipeStats();
     /// The registers of the draw being recorded: stage B's copy there, else Liverpool's.
     const AmdGpu::Regs& Regs() const;
@@ -746,6 +747,7 @@ private:
         u64 offset; ///< in the ring
         VAddr address;
         bool host_copy{}; ///< also in the ring's cached copy: read it there (ConstantRing::HostCopy)
+        bool shareable{}; ///< immutable, unpatched snapshot of these guest bytes
     };
     struct PendingWrite {
         VAddr begin;

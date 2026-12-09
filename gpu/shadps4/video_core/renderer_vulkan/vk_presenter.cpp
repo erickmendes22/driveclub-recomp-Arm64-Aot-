@@ -601,8 +601,10 @@ void ReportDrawBudget(Scheduler& scheduler, u32 batch_limit,
                     sample_ms(Work::FsrMotionPreparation),
                     static_cast<unsigned long long>(motion_prep_samples), temporal_replaced);
     }
-    std::printf("PERF_DESCRIPTOR_WRITES frames=%u graphics_elided=%llu\n", frames,
-                take(BbAndroidPerf::graphics_descriptor_writes_elided));
+    std::printf("PERF_DRAW_BINDINGS frames=%u descriptor_writes_elided=%llu "
+                "constant_bytes_reused=%llu\n", frames,
+                take(BbAndroidPerf::graphics_descriptor_writes_elided),
+                take(BbAndroidPerf::draw_constant_bytes_reused));
     if (BbStats::mirror_skipping.load(std::memory_order_relaxed)) {
         const auto skipped = BbStats::mirror_skipped.exchange(0, std::memory_order_relaxed);
         std::printf("PERF_MIRROR frames=%u skipped_draws=%llu\n", frames,
