@@ -36,6 +36,30 @@ public final class ArchiveQualityTest extends InstrumentationTestCase {
         }
     }
 
+    public void testDatxCompressedNameAndHashMustAgree() throws Exception {
+        byte[] compressed = new byte[]{(byte)128, (byte)129, 'a', 'l', '.', 'r', 'p', 'k', 0};
+        java.nio.ByteBuffer ndx = java.nio.ByteBuffer.allocate(0x45 + 256 + compressed.length + 32).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        ndx.putInt(0x58544144).putInt(4300).putLong(Long.MAX_VALUE);
+        ndx.putInt(0x18,13); ndx.putInt(0x1c,1); ndx.putInt(0x24,65536); ndx.putInt(0x38,1);
+        ndx.put(0x3c,(byte)128);
+        ndx.put(0x3d,(byte)'g'); ndx.put(0x3e,(byte)'o');
+        ndx.put(0x3d+128,(byte)'l'); ndx.put(0x3e+128,(byte)'b');
+        ndx.position(0x3d+256);
+        ndx.putInt(compressed.length).put(compressed).putInt(0x12345678);
+        ndx.putLong((280858L<<16)|966).putInt(21082459).putInt(0x78bfea9d).put(new byte[16]);
+        DatxQualityIndex.Entry entry = DatxQualityIndex.read(ndx);
+        assertEquals("game966.dat",entry.volumeName());
+        assertEquals(280858L,entry.offset);
+        assertEquals(21082459,entry.size);
+        ndx.put(0x3d,(byte)'x');
+        try {
+            DatxQualityIndex.read(ndx);
+            fail("A different decoded name must not be trusted solely by hash");
+        } catch (java.io.IOException expected) {
+            assertTrue(expected.getMessage().contains("nome"));
+        }
+    }
+
     public void testArchiveOverlayIsVisibleThroughEveryRuntimeFileEntryPoint() throws Exception {
         android.content.Context context = getInstrumentation().getTargetContext();
         java.nio.file.Path root = context.getNoBackupFilesDir().toPath()
@@ -51,18 +75,26 @@ public final class ArchiveQualityTest extends InstrumentationTestCase {
             int chunk = 512, offset = 200;
             byte[] plain = new byte[chunk * 2];
             System.arraycopy(original, 0, plain, offset, original.length);
-            java.nio.ByteBuffer ndx = java.nio.ByteBuffer.allocate(105).order(java.nio.ByteOrder.LITTLE_ENDIAN);
-            ndx.put("DATX".getBytes(StandardCharsets.US_ASCII));
-            ndx.putLong(8, Long.MAX_VALUE);
-            ndx.putInt(0x18, 7); ndx.putInt(0x1c, 31); ndx.putInt(0x24, chunk); ndx.putInt(0x38, 1);
-            ndx.put(0x3c, (byte)0); ndx.putInt(0x3d, 0); ndx.putInt(0x41, 0x12345678);
-            int a = 7, hash = 0;
-            for (char c : "GLOBAL.RPK".toCharArray()) {
-                a = Integer.remainderUnsigned(a * 31, 0x7ffffffe);
-                hash = Integer.remainderUnsigned(hash * a + c, 0x7fffffff);
+            byte[] names = "global.rpk\0".getBytes(StandardCharsets.US_ASCII);
+            java.nio.ByteBuffer ndx = java.nio.ByteBuffer.allocate(0x45 + names.length + 32).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            ndx.putInt(0x58544144).putInt(4300).putLong(Long.MAX_VALUE);
+            ndx.putInt(0x18, 13); ndx.putInt(0x1c, 1); ndx.putInt(0x24, chunk); ndx.putInt(0x38, 1);
+            ndx.position(0x3c);
+            ndx.put((byte)0).putInt(names.length).put(names).putInt(0x12345678);
+            ndx.putLong(((long)offset << 16) | 7).putInt(original.length).putInt(0x78bfea9d);
+            ndx.put(java.security.MessageDigest.getInstance("MD5").digest(original));
+            DatxQualityIndex.Entry record = DatxQualityIndex.read(ndx);
+            assertEquals(7, record.volume);
+            assertEquals((long)offset, record.offset);
+            record.verify(original);
+            byte[] corrupt = original.clone();
+            corrupt[0] ^= 1;
+            try {
+                record.verify(corrupt);
+                fail("Corrupted DATX content must not become an overlay");
+            } catch (java.io.IOException expected) {
+                assertTrue(expected.getMessage().contains("MD5"));
             }
-            ndx.putLong(0x45, ((long)offset << 16) | 7);
-            ndx.putInt(0x4d, original.length); ndx.putInt(0x51, hash);
             java.nio.ByteBuffer dat = java.nio.ByteBuffer.allocate(0x30 + plain.length)
                     .order(java.nio.ByteOrder.LITTLE_ENDIAN);
             dat.put("DATF".getBytes(StandardCharsets.US_ASCII));

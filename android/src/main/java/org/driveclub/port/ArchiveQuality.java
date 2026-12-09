@@ -5,7 +5,6 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
-import java.util.Locale;
 
 final class ArchiveQuality {
     static final String PACK = "global.rpk";
@@ -30,36 +29,13 @@ final class ArchiveQuality {
         try (FileChannel file = files.open("game.ndx")) {
             index = read(file, 0, bounded(file.size(), MAX_PACK));
         }
-        if (index.capacity() < 64 || !magic(index, 0, "DATX")) throw invalid("índice DATX");
-        int chunkSize = bounded(index.getInt(0x24), 0x40000);
-        int records = bounded(index.getInt(0x38), 1_000_000);
-        int namesAt = 0x3d + 2 * Byte.toUnsignedInt(index.get(0x3c));
-        if (namesAt > index.capacity() - 4) throw invalid("nomes DATX");
-        long marker = namesAt + 4L + Integer.toUnsignedLong(index.getInt(namesAt));
-        if (marker > index.capacity() - 4L - records * 32L ||
-                index.getInt((int) marker) != 0x12345678) throw invalid("registros DATX");
-        int start = (int) marker + 4;
-        int hash = archiveHash(index.getInt(0x18), index.getInt(0x1c));
-        int lo = 0, hi = records;
-        while (lo < hi) {
-            int mid = (lo + hi) / 2;
-            if (Integer.compareUnsigned(index.getInt(start + 32 * mid + 12), hash) < 0) lo = mid + 1;
-            else hi = mid;
-        }
-        int record = start + 32 * lo;
-        if (lo == records || index.getInt(record + 12) != hash) throw invalid("global.rpk ausente no DATX");
-        if (lo + 1 < records && index.getInt(record + 32 + 12) == hash)
-            throw invalid("hash global.rpk ambíguo no DATX");
-        long location = index.getLong(record);
-        int size = bounded(index.getInt(record + 8), MAX_PACK);
-        int volumeBits = index.getLong(8) <= (1408492800L + 11644473600L) * 10000000L ? 8 : 16;
-        int volume = (int) (location & ((1L << volumeBits) - 1));
-        String volumeName = String.format(Locale.ROOT, "game%03d.dat", volume);
-        diagnostic.accept(String.format(Locale.ROOT,
-                "DATX global.rpk: volume=%s hash=%08x offset=%d bytes=%d", volumeName, hash,
-                location >>> volumeBits, size));
-        try (FileChannel file = files.open(volumeName)) {
-            return extract(file, chunkSize, location >>> volumeBits, size);
+        DatxQualityIndex.Entry entry = DatxQualityIndex.read(index);
+        diagnostic.accept(entry.describe());
+        try (FileChannel file = files.open(entry.volumeName())) {
+            byte[] pack = extract(file, entry.chunkSize, entry.offset, entry.size);
+            entry.verify(pack);
+            diagnostic.accept("DATX global.rpk: MD5 original confirmado");
+            return pack;
         }
     }
 
@@ -137,15 +113,6 @@ final class ArchiveQuality {
         }
         if (out != length) throw invalid("saída LZ4");
         return result;
-    }
-
-    private static int archiveHash(int a, int b) {
-        int hash = 0;
-        for (char c : PACK.toUpperCase(Locale.ROOT).toCharArray()) {
-            a = Integer.remainderUnsigned(a * b, 0x7ffffffe);
-            hash = Integer.remainderUnsigned(hash * a + c, 0x7fffffff);
-        }
-        return hash;
     }
 
     private static int bounded(long size, int limit) throws IOException {
