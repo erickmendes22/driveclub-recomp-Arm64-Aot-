@@ -36,9 +36,10 @@ public final class PortActivity extends Activity {
             WHITE = 0xfffafafa, MUTED = 0xffc0c1ca;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private GameLibrary library;
-    private String localStatus = "Escolha como adicionar o jogo base.";
-    private String ebootBuild;
-    private boolean hasBaseArchives;
+    private String localStatus;
+    private String executableVersion;
+    private boolean directLaunchPending;
+    private static final String DIRECT_LAUNCH = "direct-launch";
     private java.nio.file.Path prepared;
     private PerformanceSettings preparedSettings;
     private boolean preparing;
@@ -59,17 +60,25 @@ public final class PortActivity extends Activity {
     private long graphicsQuery;
     private boolean driverBusy;
     private String driverStatus;
-    private String selectedDriverName = "Consultando…";
+    private String selectedDriverName;
     private TextView preparation;
     private PortLog log;
     private LinearLayout page, tabs, content;
     private TextView pad;
     private boolean system;
-    private String gpu = "Consultando o driver…";
-    private String controller = "Mova o analógico ou pressione um gatilho.";
+    private String gpu;
+    private String controller;
+
+    @Override protected void attachBaseContext(android.content.Context base) {
+        super.attachBaseContext(AppLanguage.wrap(base));
+    }
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        controller = getString(R.string.test_controller_hint);
+        gpu = getString(R.string.checking_driver);
+        selectedDriverName = getString(R.string.loading);
+        localStatus = getString(R.string.add_game_hint);
         log = new PortLog(this);
         log.session(this);
         log.write("JNI", "Carregando biblioteca nativa");
@@ -78,7 +87,7 @@ public final class PortActivity extends Activity {
             nativeReady = true;
         } catch (LinkageError e) {
             log.write("JNI", e.toString());
-            localStatus = "Falha ao carregar a biblioteca nativa. Consulte os logs.";
+            localStatus = getString(R.string.native_load_failure);
         }
         library = new GameLibrary(this);
         pkg = PkgInstallClient.get(this);
@@ -96,10 +105,11 @@ public final class PortActivity extends Activity {
             } catch (IOException failure) { log.write("PKG", failure.getMessage()); }
         }
         packageBusy = pkg.active() || pendingPackagePlan != null;
-        if (pkg.active()) packageStatus = pkg.installing() ? "Instalando PKG…" : "Lendo os metadados do PKG…";
+        if (pkg.active()) packageStatus = pkg.installing() ? getString(R.string.installing_pkg) : getString(R.string.reading_pkg);
         hostPageSize = android.system.Os.sysconf(android.system.OsConstants._SC_PAGESIZE);
         log.write("Memória", "Página do sistema: " + hostPageSize + " bytes");
         system = state != null && state.getBoolean("system");
+        directLaunchPending = state == null ? directLaunchEnabled() : state.getBoolean(DIRECT_LAUNCH);
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(BG);
         scroll.setFillViewport(true);
@@ -155,7 +165,7 @@ public final class PortActivity extends Activity {
         shade.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
                 new int[]{0x00000000, 0x30000000, 0xe8101116}));
         hero.addView(shade, -1, -1);
-        TextView title = text("Garagem", 44, WHITE, true);
+        TextView title = text(getString(R.string.garage), 44, WHITE, true);
         inset(title, 20, 8);
         hero.addView(title, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
         page.addView(hero, -1, dp(getResources().getConfiguration().screenHeightDp < 500 ? 118 : 178));
@@ -182,7 +192,11 @@ public final class PortActivity extends Activity {
         container.setSelected(system == target);
         container.setFocusable(true);
         container.setContentDescription(label);
-        container.setOnClickListener(v -> { system = target; body(); });
+        container.setOnClickListener(v -> {
+            system = target;
+            if (system) directLaunchPending = false;
+            body();
+        });
         tabs.addView(container, new LinearLayout.LayoutParams(0, -2, 1));
     }
 
@@ -213,10 +227,14 @@ public final class PortActivity extends Activity {
         return button;
     }
 
+    private String translateDriverLabel(String name) {
+        return getString(R.string.system_driver).equals(name) ? getString(R.string.system_driver) : name;
+    }
+
     private void body() {
         tabs.removeAllViews();
-        tab("Biblioteca", false);
-        tab("Sistema", true);
+        tab(getString(R.string.library), false);
+        tab(getString(R.string.system), true);
         content.removeAllViews();
         pad = null;
         play = null;
@@ -227,18 +245,18 @@ public final class PortActivity extends Activity {
         sourceActions.clear();
         preparation = null;
         if (system) {
-            LinearLayout device = card("Dispositivo");
+            LinearLayout device = card(getString(R.string.device));
             device.addView(text(Build.MANUFACTURER + " " + Build.MODEL + "  ·  Android " + Build.VERSION.RELEASE, 15, MUTED, false));
-            device.addView(text("Página de memória: " + hostPageSize + " bytes", 14, MUTED, false));
+            device.addView(text(getString(R.string.page_size, hostPageSize), 14, MUTED, false));
             if (hostPageSize != 4096)
-                device.addView(text("O renderizador desta versão exige páginas de 4 KB.", 14, RED, false));
-            LinearLayout graphics = card("Processador gráfico");
-            graphics.addView(text("Selecionado: " + selectedDriverName, 15, WHITE, true));
+                device.addView(text(getString(R.string.needs_4k), 14, RED, false));
+            LinearLayout graphics = card(getString(R.string.gpu));
+            graphics.addView(text(getString(R.string.selected_driver, translateDriverLabel(selectedDriverName)), 15, WHITE, true));
             graphics.addView(text(gpu, 16, WHITE, false));
-            graphics.addView(text("A troca de driver vale para a próxima abertura do jogo.", 14, MUTED, false));
-            sourceActions.add(action(graphics, "Selecionar driver", this::chooseDriver));
-            sourceActions.add(action(graphics, "Baixar Turnip", this::browseTurnip));
-            sourceActions.add(action(graphics, "Adicionar driver (.zip)", this::addDriver));
+            graphics.addView(text(getString(R.string.driver_next), 14, MUTED, false));
+            sourceActions.add(action(graphics, getString(R.string.choose_driver), this::chooseDriver));
+            sourceActions.add(action(graphics, getString(R.string.download_turnip), this::browseTurnip));
+            sourceActions.add(action(graphics, getString(R.string.import_driver), this::addDriver));
             if (driverBusy) {
                 graphics.addView(text(driverStatus, 14, MUTED, false));
                 ProgressBar progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
@@ -247,42 +265,47 @@ public final class PortActivity extends Activity {
             }
             PerformanceSettings options = PerformanceSettings.read(this);
             PerformanceSettings.RenderOptions render = PerformanceSettings.readRenderOptions(this);
-            LinearLayout performance = card("Gráficos e desempenho");
-            performance.addView(text(render.fsrScalesScene()
-                    ? options.frameLabel() + "\nInterna pelo preset FSR · saída " + options.outputLabel()
-                    : options.summary(), 16, WHITE, true));
-            performance.addView(text(render.fsrLabel(), 14, MUTED, false));
-            Button configure = action(performance, "FPS, resolução e FSR", () -> choosePerformance(false));
-            configure.setContentDescription("Configurar gráficos e desempenho");
+            LinearLayout performance = card(getString(R.string.graphics));
+            String resolution = render.fsrScalesScene()
+                    ? getString(R.string.fsr_frame_sizes, options.outputLabel())
+                    : getString(R.string.frame_sizes, options.internalLabel(), options.outputLabel());
+            performance.addView(text(options.frameLabel(this) + "\n" + resolution, 16, WHITE, true));
+            performance.addView(text(PerformanceSettings.RenderOptions.fsrLabels(this)[render.fsrMode], 14, MUTED, false));
+            Button configure = action(performance, getString(R.string.performance_options), () -> choosePerformance(false));
+            configure.setContentDescription(getString(R.string.configure_graphics));
             sourceActions.add(configure);
-            LinearLayout patches = card("Patches");
-            patches.addView(text(options.effectsSummary(), 14, MUTED, false));
-            sourceActions.add(action(patches, "Configurar patches", () -> choosePerformance(true)));
+            LinearLayout patches = card(getString(R.string.patches));
+            patches.addView(text(getString(R.string.graphics_patches_info), 14, MUTED, false));
+            sourceActions.add(action(patches, getString(R.string.configure_patches), () -> choosePerformance(true)));
 
-            LinearLayout controls = card("Controles e HUD");
-            action(controls, "Ajustar controles e HUD", () -> PlayOverlaySettings.show(this, this::body));
-            action(controls, "Testar controle na tela", () -> startActivity(new Intent(this, ControlsPreviewActivity.class)));
-            action(controls, "Testar indicador de desempenho", () -> startActivity(
+            LinearLayout controls = card(getString(R.string.controls_hud));
+            action(controls, getString(R.string.adjust_controls), () -> PlayOverlaySettings.show(this, this::body));
+            action(controls, getString(R.string.test_controls), () -> startActivity(new Intent(this, ControlsPreviewActivity.class)));
+            action(controls, getString(R.string.test_hud), () -> startActivity(
                     new Intent(this, ControlsPreviewActivity.class).putExtra("performancePreview", true)));
             pad = text(controller, 14, MUTED, false);
             controls.addView(pad);
-            LinearLayout language = card("Idioma do jogo");
-            language.addView(text(GameLanguage.label(GameLanguage.preference(this)), 14, MUTED, false));
-            sourceActions.add(action(language, "Escolher idioma", this::chooseGameLanguage));
-            LinearLayout logs = card("Diagnóstico");
-            action(logs, "Ver logs", this::showLog);
-            action(logs, "Exportar logs", () -> startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
+            LinearLayout language = card(getString(R.string.languages));
+            sourceActions.add(action(language, getString(R.string.app_language_choice, AppLanguage.label(this)), () -> {
+                directLaunchPending = false;
+                AppLanguage.show(this);
+            }));
+            language.addView(text(GameLanguage.label(this, GameLanguage.preference(this)), 14, MUTED, false));
+            sourceActions.add(action(language, getString(R.string.choose_language), this::chooseGameLanguage));
+            LinearLayout logs = card(getString(R.string.diagnostics));
+            action(logs, getString(R.string.view_logs), this::showLog);
+            action(logs, getString(R.string.export_logs), () -> startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
                     .addCategory(Intent.CATEGORY_OPENABLE).setType("text/plain")
                     .putExtra(Intent.EXTRA_TITLE, "driveclub-diagnostico.txt"), EXPORT_LOG));
             if (BuildConfig.PGO_CAPTURE) {
-                action(logs, "Exportar perfil PGO", () -> startActivityForResult(
+                action(logs, getString(R.string.export_pgo), () -> startActivityForResult(
                         new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
                                 .setType("application/zip").putExtra(Intent.EXTRA_TITLE,
                                         "driveclub-pgo-arm64.zip"), EXPORT_PGO));
             }
-            action(logs, "Exportar diagnóstico gráfico", () -> {
+            action(logs, getString(R.string.export_capture), () -> {
                 if (!new java.io.File(getFilesDir(), PortLog.GRAPHICS_CAPTURE_FILE).isFile()) {
-                    notice("Quadro", "Abra o menu em jogo e use Diagnóstico gráfico quando o defeito estiver visível.");
+                    notice("Quadro", getString(R.string.capture_instruction));
                     return;
                 }
                 startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
@@ -293,42 +316,52 @@ public final class PortActivity extends Activity {
         } else {
             Uri base = library.folder(GameLibrary.BASE);
             if (base != null) {
-                LinearLayout launch = card("Jogar");
-                String version = LocalGame.versionLabel(ebootBuild);
-                if (!version.isEmpty())
-                    launch.addView(text("Driveclub " + version + " · confirmado no eboot.bin", 14, MUTED, false));
-                play = action(launch, "Iniciar Driveclub", this::startGame);
+                LinearLayout launch = card(getString(R.string.play));
+                if (executableVersion != null && !executableVersion.isEmpty())
+                    launch.addView(text(getString(R.string.verified_eboot, executableVersion), 14, MUTED, false));
+                play = action(launch, getString(R.string.start_game), this::startGame);
+                Switch direct = new Switch(this);
+                direct.setText(R.string.direct_launch);
+                direct.setMinHeight(dp(48));
+                direct.setChecked(directLaunchEnabled());
+                direct.setOnCheckedChangeListener((button, enabled) -> {
+                    directLaunchPending = false;
+                    getPreferences(MODE_PRIVATE).edit().putBoolean(DIRECT_LAUNCH, enabled).apply();
+                });
+                launch.addView(direct);
                 preparation = text(localStatus, 14, MUTED, false);
                 launch.addView(preparation);
             }
-            LinearLayout game = card("Jogo base");
+            LinearLayout game = card(getString(R.string.base_game));
             if (base != null) game.addView(text(packageLocation(base), 14, MUTED, false));
-            sourceActions.add(action(game, base == null ? "Escolher pasta do jogo" : "Trocar pasta do jogo",
+            sourceActions.add(action(game, base == null ? getString(R.string.choose_game_folder) : getString(R.string.change_game_folder),
                     () -> pickGameFolder(BASE)));
-            installButton = action(game, "Instalar jogo base por PKG", this::chooseBaseInstallFolder);
+            installButton = action(game, getString(R.string.install_base_pkg), this::chooseBaseInstallFolder);
 
-            if (hasBaseArchives && (!LocalGame.isVersion128(ebootBuild) || library.folder(GameLibrary.UPDATE) != null)) {
-                LinearLayout updates = card("Atualização");
-                if (!LocalGame.isVersion128(ebootBuild)) {
-                    updates.addView(text("O Driveclub exige a versão 1.28. O PKG será aplicado na pasta do jogo.",
-                            14, MUTED, false));
-                    updateButton = action(updates, "Atualizar jogo por PKG", () -> pickPackage(UPDATE_PKG));
-                    sourceActions.add(action(updates, "Usar pasta de atualização existente", () -> pickGameFolder(UPDATE)));
+            boolean needsUpdate = base != null && !preparing && prepared == null;
+            if (needsUpdate || library.folder(GameLibrary.UPDATE) != null) {
+                LinearLayout updates = card(getString(R.string.update));
+                if (needsUpdate) {
+                    if (executableVersion != null && !executableVersion.isEmpty()
+                            && !LocalGame.SUPPORTED_VERSION.equals(executableVersion))
+                        updates.addView(text(getString(R.string.update_required), 14, MUTED, false));
+                    updateButton = action(updates, getString(R.string.update_game_pkg), () -> pickPackage(UPDATE_PKG));
+                    sourceActions.add(action(updates, getString(R.string.existing_update_folder), () -> pickGameFolder(UPDATE)));
                 }
                 if (library.folder(GameLibrary.UPDATE) != null)
-                    sourceActions.add(action(updates, "Usar executável da pasta do jogo", () -> {
+                    sourceActions.add(action(updates, getString(R.string.use_base_eboot), () -> {
                         try { library.clearUpdate(); prepareLocal(true); }
                         catch (IOException e) { notice("Pasta", e.getMessage()); }
                     }));
             }
             LinearLayout packages = game;
             if (packageBusy || !packageStatus.isEmpty()) {
-                packages = card("Instalação");
+                packages = card(getString(R.string.installation));
                 installText = text(packageStatus, 14, MUTED, false);
                 packages.addView(installText);
             }
             if (library.canRestorePrevious())
-                sourceActions.add(action(packages, "Restaurar seleção anterior", () -> {
+                sourceActions.add(action(packages, getString(R.string.restore_previous), () -> {
                     try { library.restorePrevious(); prepared = null; body(); prepareLocal(false); }
                     catch (IOException e) { notice("PKG", e.getMessage()); }
                 }));
@@ -337,13 +370,13 @@ public final class PortActivity extends Activity {
                 installProgress.setMax(1000);
                 installProgress.setProgress(packageProgress);
                 packages.addView(installProgress, -1, dp(16));
-                if (pkg.active()) cancelInstallButton = action(packages, pkg.cancelling() ? "Cancelando…" : "Cancelar instalação", () -> {
+                if (pkg.active()) cancelInstallButton = action(packages, pkg.cancelling() ? getString(R.string.cancelling) : getString(R.string.cancel_installation), () -> {
                     pkg.cancel();
-                    packageStatus = "Cancelando a instalação…";
+                    packageStatus = getString(R.string.cancelling_installation);
                     updatePackageProgress();
                 });
             }
-            if (base != null) rebuild = action(game, "Preparar novamente", () -> prepareLocal(true));
+            if (base != null) rebuild = action(game, getString(R.string.prepare_again), () -> prepareLocal(true));
             updateActions();
         }
     }
@@ -353,51 +386,25 @@ public final class PortActivity extends Activity {
         PerformanceSettings options = PerformanceSettings.read(this);
         prepared = null;
         preparedSettings = null;
-        ebootBuild = null;
-        hasBaseArchives = false;
+        executableVersion = null;
         preparing = true;
-        setPreparation("Verificando a versão no eboot.bin…");
+        setPreparation(getString(R.string.checking_eboot));
         body();
         worker.execute(() -> {
             try {
                 library.recoverMergedUpdate(log);
                 Uri base = library.folder(GameLibrary.BASE), update = library.effectiveUpdate();
-                try (RuntimeFiles files = new RuntimeFiles(this, base, base)) {
-                    if (!files.hasFile("game000.dat"))
-                        throw new IOException("A pasta selecionada não contém game000.dat.");
-                }
-                String build = "";
-                try (RuntimeFiles files = new RuntimeFiles(this, update, update)) {
-                    build = LocalGame.readEbootBuild(files);
-                    log.write("Executável", build == null || build.isEmpty() ? "Build ausente no eboot.bin" : build);
-                } catch (IOException | RuntimeException invalid) {
-                    log.write("Executável", "Falha ao identificar eboot.bin: " + invalid.getMessage());
-                }
-                if (!LocalGame.isVersion128(build)) {
-                    String detected = build;
-                    runOnUiThread(() -> {
-                        if (isDestroyed() || !library.matches(base, update)) return;
-                        hasBaseArchives = true;
-                        ebootBuild = detected;
-                        preparing = false;
-                        setPreparation(detected == null || detected.isEmpty()
-                                ? "Não foi possível confirmar a versão no eboot.bin."
-                                : "Atualize para a versão 1.28 para jogar.");
-                        body();
-                    });
-                    return;
-                }
-                String detected = build;
-                runOnUiThread(() -> {
-                    if (isDestroyed() || !library.matches(base, update)) return;
-                    ebootBuild = detected;
-                    hasBaseArchives = true;
-                    body();
-                });
                 java.nio.file.Path ready = LocalGame.prepare(getApplicationContext(), library, base, update, refresh, options, log,
                         (stage, message) -> {
-                            String[] steps = {"Verificando as pastas…", "Lendo os módulos…", "Convertendo o executável…",
-                                    "Vinculando os módulos…", "Preparando o conteúdo…", "Aplicando os patches…", "Preparação concluída."};
+                            if (stage == LocalGame.EXECUTABLE_BUILD) {
+                                String version = LocalGame.versionLabel(message);
+                                runOnUiThread(() -> {
+                                    if (!isDestroyed() && library.matches(base, update)) executableVersion = version;
+                                });
+                                return;
+                            }
+                            String[] steps = {getString(R.string.checking_folders), getString(R.string.reading_modules), getString(R.string.converting_eboot),
+                                    getString(R.string.linking_modules), getString(R.string.preparing_content), getString(R.string.applying_patches), getString(R.string.prepared)};
                             String status = stage >= 0 && stage < steps.length ? steps[stage] : message;
                             log.write("Preparação local", status);
                             runOnUiThread(() -> {
@@ -408,18 +415,20 @@ public final class PortActivity extends Activity {
                     if (!isDestroyed() && library.matches(base, update)) {
                         preparing = false;
                         if (!options.samePatches(PerformanceSettings.read(this))) {
-                            setPreparation("As opções mudaram. Atualizando a preparação local…");
+                            setPreparation(getString(R.string.profile_changed));
                             prepareLocal(false);
                             return;
                         }
                         prepared = ready;
                         preparedSettings = ready == null ? null : options;
-                        setPreparation(ready == null ? "Selecione novamente as pastas do jogo." :
+                        if (ready != null) executableVersion = LocalGame.SUPPORTED_VERSION;
+                        setPreparation(ready == null ? getString(R.string.reselect_folders) :
                                 BuildConfig.GAME_RUNTIME ? (hostPageSize == 4096 ?
-                                        "Pronto para iniciar. Os arquivos foram preparados neste aparelho." :
-                                        "Preparação concluída. O renderizador ainda não suporta o tamanho de página deste aparelho.") :
-                                "Preparação concluída. Esta compilação de teste não contém o runtime ARM64.");
+                                        getString(R.string.ready_to_start) :
+                                        getString(R.string.unsupported_pages)) :
+                                getString(R.string.test_build));
                         body();
+                        maybeDirectLaunch();
                     }
                 });
             } catch (IOException | RuntimeException e) {
@@ -428,7 +437,7 @@ public final class PortActivity extends Activity {
                 runOnUiThread(() -> {
                     if (!isDestroyed()) {
                         preparing = false;
-                        setPreparation("Não foi possível preparar: " + (message == null ? "consulte os logs." : message));
+                        setPreparation(getString(R.string.prepare_failure, message == null ? getString(R.string.check_logs) : message));
                         body();
                     }
                 });
@@ -443,7 +452,7 @@ public final class PortActivity extends Activity {
     }
 
     private void updateActions() {
-        enabled(play, nativeReady && BuildConfig.GAME_RUNTIME && hostPageSize == 4096 && prepared != null && !preparing && !packageBusy && !driverBusy);
+        enabled(play, canLaunch());
         enabled(rebuild, nativeReady && !preparing && !packageBusy && !driverBusy && library.folder(GameLibrary.BASE) != null);
         enabled(installButton, !packageBusy && !preparing && !driverBusy);
         enabled(updateButton, !packageBusy && !preparing && !driverBusy);
@@ -455,8 +464,27 @@ public final class PortActivity extends Activity {
         if (button != null) { button.setEnabled(value); button.setAlpha(value ? 1f : .4f); }
     }
 
+    private boolean canLaunch() {
+        return nativeReady && BuildConfig.GAME_RUNTIME && hostPageSize == 4096
+                && prepared != null && !preparing && !packageBusy && !driverBusy && !gameLaunched;
+    }
+
+    private boolean directLaunchEnabled() {
+        return getPreferences(MODE_PRIVATE).getBoolean(DIRECT_LAUNCH, false);
+    }
+
+    private void maybeDirectLaunch() {
+        if (directLaunchPending && !system && canLaunch() && hasWindowFocus()
+                && !isFinishing() && !isDestroyed()) startGame();
+    }
+
+    @Override public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        if (focused) maybeDirectLaunch();
+    }
+
     private void startGame() {
-        if (prepared == null || preparing || packageBusy || driverBusy || !BuildConfig.GAME_RUNTIME) return;
+        if (!canLaunch()) return;
         if (preparedSettings == null || !preparedSettings.samePatches(PerformanceSettings.read(this))) {
             prepareLocal(false);
             return;
@@ -466,12 +494,13 @@ public final class PortActivity extends Activity {
                 throw new IOException("As opções da preparação mudaram. Prepare o jogo novamente.");
         } catch (IOException error) {
             prepared = null; preparedSettings = null;
-            notice("Desempenho", error.getMessage());
+            notice(getString(R.string.available_fsr_performance), error.getMessage());
             prepareLocal(false);
             return;
         }
         log.write("Execução", BuildConfig.CPU_AOT ? "Iniciando Driveclub com ARM64 AOT local"
                 : "Iniciando Driveclub com Bionic e FEX no processo do jogo");
+        directLaunchPending = false;
         gameLaunched = true;
         startActivity(new Intent(this, GameActivity.class).putExtra("prepared", prepared.toString())
                 .putExtra("base", library.folder(GameLibrary.BASE).toString())
@@ -486,15 +515,15 @@ public final class PortActivity extends Activity {
         getPreferences(MODE_PRIVATE).edit().putBoolean("first-run-shown", true).apply();
         LinearLayout choices = column();
         inset(choices, 22, 8);
-        choices.addView(text("Escolha uma pasta vazia para instalar o PKG ou selecione o jogo já extraído.",
+        choices.addView(text(getString(R.string.first_run),
                 15, WHITE, false));
-        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Adicionar Driveclub")
-                .setView(choices).setNegativeButton("Depois", null).create();
-        action(choices, "Instalar jogo base por PKG", () -> {
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(getString(R.string.add_driveclub))
+                .setView(choices).setNegativeButton(getString(R.string.later), null).create();
+        action(choices, getString(R.string.install_base_pkg), () -> {
             dialog.dismiss();
             chooseBaseInstallFolder();
         });
-        action(choices, "Escolher pasta do jogo", () -> {
+        action(choices, getString(R.string.choose_game_folder), () -> {
             dialog.dismiss();
             pickGameFolder(BASE);
         });
@@ -519,13 +548,13 @@ public final class PortActivity extends Activity {
     private void queryGraphics() {
         if (!nativeReady) {
             selectedDriverName = DriverManager.label(this, DriverManager.selected(this));
-            gpu = "Biblioteca nativa indisponível. Consulte os logs.";
+            gpu = getString(R.string.native_unavailable);
             if (system) body();
             return;
         }
         final long query = ++graphicsQuery;
         final String choice = DriverManager.selected(this);
-        gpu = "Consultando o driver…";
+        gpu = getString(R.string.checking_driver);
         worker.execute(() -> {
             String result;
             String label = DriverManager.label(this, choice);
@@ -553,15 +582,15 @@ public final class PortActivity extends Activity {
             String[] labels = new String[drivers.size()];
             for (int i = 0; i < drivers.size(); ++i) {
                 DriverManager.Driver driver = drivers.get(i);
-                labels[i] = driver.name
+                labels[i] = translateDriverLabel(driver.name)
                         + (driver.imported && driver.version != null && !driver.version.isEmpty() ? "\n" + driver.version : "")
                         + (driver.id.equals(selected) ? " · selecionado" : "")
                         + (driver.available ? "" : " · indisponível");
             }
-            new AlertDialog.Builder(this).setTitle("Drivers Vulkan")
+            new AlertDialog.Builder(this).setTitle(getString(R.string.driver_list))
                     .setItems(labels, (dialog, index) -> showDriver(drivers.get(index), false))
                     .setPositiveButton("Adicionar (.zip)", (dialog, which) -> addDriver())
-                    .setNegativeButton("Fechar", null).show();
+                    .setNegativeButton(getString(R.string.close), null).show();
         });
     }
 
@@ -572,9 +601,9 @@ public final class PortActivity extends Activity {
             new AlertDialog.Builder(this).setTitle("Turnip · StevenMXZ")
                     .setItems(choices, (dialog, index) -> {
                         TurnipCatalog.Asset asset = releases.get(index);
-                        driverTask("Baixando " + asset.name + "…",
+                        driverTask(getString(R.string.download_status, asset.name),
                                 () -> TurnipCatalog.install(this, asset, log), driver -> showDriver(driver, true));
-                    }).setNegativeButton("Fechar", null).show();
+                    }).setNegativeButton(getString(R.string.close), null).show();
         });
     }
 
@@ -605,9 +634,9 @@ public final class PortActivity extends Activity {
         else description.append(importedNow ? "\n\nDriver adicionado. Selecione Usar driver para ativá-lo."
                 : "\n\nA seleção será usada na próxima abertura do jogo.");
         AlertDialog.Builder dialog = new AlertDialog.Builder(this)
-                .setTitle(importedNow ? "Driver adicionado" : "Driver Vulkan")
-                .setMessage(description.toString()).setNegativeButton("Fechar", null);
-        if (driver.available) dialog.setPositiveButton("Usar driver", (value, which) ->
+                .setTitle(importedNow ? getString(R.string.driver_added) : "Driver Vulkan")
+                .setMessage(description.toString()).setNegativeButton(getString(R.string.close), null);
+        if (driver.available) dialog.setPositiveButton(getString(R.string.use_driver), (value, which) ->
                 driverTask("Validando o driver neste aparelho…", () -> {
                     DriverManager.activate(this, driver.id, log);
                     return driver;
@@ -617,10 +646,10 @@ public final class PortActivity extends Activity {
                     if (system) body();
                     Toast.makeText(this, "Driver selecionado: " + activated.name, Toast.LENGTH_LONG).show();
                 }));
-        if (driver.imported) dialog.setNeutralButton("Remover", (value, which) ->
+        if (driver.imported) dialog.setNeutralButton(getString(R.string.remove), (value, which) ->
                 new AlertDialog.Builder(this).setTitle("Remover driver?")
                         .setMessage("Remover " + driver.name + " do aplicativo? Se estiver selecionado, o driver padrão será restaurado.")
-                        .setNegativeButton("Cancelar", null).setPositiveButton("Remover", (confirm, button) ->
+                        .setNegativeButton(getString(R.string.cancel), null).setPositiveButton(getString(R.string.remove), (confirm, button) ->
                                 driverTask("Removendo o driver…", () -> {
                                     DriverManager.remove(this, driver.id, log);
                                     return driver.name;
@@ -659,6 +688,7 @@ public final class PortActivity extends Activity {
                 if (system) body(); else updateActions();
                 if (message == null) completed.accept(value);
                 else showDriverError(message);
+                maybeDirectLaunch();
             });
         });
     }
@@ -666,10 +696,10 @@ public final class PortActivity extends Activity {
     /** Android truncates long toast messages; keep the complete import/probe failure readable. */
     private void showDriverError(String message) {
         AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("Não foi possível usar o driver")
+                .setTitle(getString(R.string.driver_error))
                 .setMessage(message)
-                .setPositiveButton("Fechar", null)
-                .setNeutralButton("Copiar erro", null)
+                .setPositiveButton(getString(R.string.close), null)
+                .setNeutralButton(getString(R.string.copy_error), null)
                 .create();
         dialog.setOnShowListener(ignored -> {
             TextView details = dialog.findViewById(android.R.id.message);
@@ -700,7 +730,7 @@ public final class PortActivity extends Activity {
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed() || !system || !library.matches(base, update)) return;
                 if (installed == null)
-                    Toast.makeText(this, "Os idiomas serão conferidos na próxima abertura.", Toast.LENGTH_LONG).show();
+                    Toast.makeText(this, getString(R.string.languages_next), Toast.LENGTH_LONG).show();
                 GameLanguage.show(this, installed, this::body);
             });
         });
@@ -710,16 +740,16 @@ public final class PortActivity extends Activity {
         if (preparing || packageBusy) return;
         PerformanceSettings current = PerformanceSettings.read(this);
         PerformanceSettingsDialog.create(this, current, selected -> {
-            if (preparing || packageBusy) { notice("Desempenho", "Aguarde a operação atual terminar."); return; }
+            if (preparing || packageBusy) { notice(getString(R.string.available_fsr_performance), "Aguarde a operação atual terminar."); return; }
             if (current.samePatches(selected)) { body(); return; }
             try {
                 selected.save(this);
-                log.write("Desempenho", "Opções selecionadas: " + selected.summary());
+                log.write(getString(R.string.available_fsr_performance), "Opções selecionadas: " + selected.summary());
                 prepared = null; preparedSettings = null;
-                setPreparation("Aplicando as opções de desempenho na preparação local…");
+                setPreparation(getString(R.string.preparing_performance));
                 body();
                 prepareLocal(false);
-            } catch (IOException error) { notice("Desempenho", error.getMessage()); }
+            } catch (IOException error) { notice(getString(R.string.available_fsr_performance), error.getMessage()); }
         }, patches).show();
     }
 
@@ -728,7 +758,7 @@ public final class PortActivity extends Activity {
         inspectingUpdate = update;
         packageBusy = true;
         packageProgress = 0;
-        packageStatus = "Lendo os metadados do PKG…";
+        packageStatus = getString(R.string.reading_pkg);
         log.write("PKG", "Inspecionando PKG no processo de instalação.");
         pkg.inspect(uri);
         body();
@@ -738,37 +768,44 @@ public final class PortActivity extends Activity {
         boolean update = inspectingUpdate;
         Uri target = update ? library.folder(GameLibrary.BASE) : baseInstallTarget;
         if (plan.isUpdate != update)
-            throw new IOException(update ? "Selecione um PKG de atualização do Driveclub."
-                    : "Selecione o PKG do jogo base. Instale atualizações na seção Atualização.");
+            throw new IOException(update ? getString(R.string.choose_patch_pkg)
+                    : getString(R.string.choose_base_pkg));
         if (target == null)
-            throw new IOException(update ? "Selecione ou instale o jogo base antes de atualizar."
-                    : "Escolha a pasta de instalação do PKG.");
+            throw new IOException(update ? getString(R.string.need_base_first)
+                    : getString(R.string.choose_pkg_folder));
         if (!plan.skippedMetadata.isEmpty()) log.write("PKG", "Metadados opcionais não extraídos: " + plan.skippedMetadata);
         packageBusy = false;
         packageStatus = "";
         body();
-        String destination = update ? "Atualização em " : "Instalação em ";
-        new AlertDialog.Builder(this).setTitle(update ? "Atualizar Driveclub" : "Instalar jogo base")
+        String destination = getString(update ? R.string.update_destination : R.string.install_destination,
+                packageLocation(target));
+        new AlertDialog.Builder(this).setTitle(update ? getString(R.string.update_driveclub) : getString(R.string.install_base))
                 .setMessage(plan.title + " · " + plan.titleId + "\n"
-                        + destination + packageLocation(target) + "\n"
-                        + "Espaço necessário: " + Formatter.formatFileSize(this, plan.extractedBytes))
-                .setNegativeButton("Cancelar", (dialog, which) -> cancelBaseDestination())
+                        + destination + "\n"
+                        + getString(R.string.required_space, Formatter.formatFileSize(this, plan.extractedBytes)))
+                .setNegativeButton(getString(R.string.cancel), (dialog, which) -> cancelBaseDestination())
                 .setOnCancelListener(dialog -> cancelBaseDestination())
-                .setPositiveButton(update ? "Atualizar" : "Instalar", (dialog, which) -> {
+                .setPositiveButton(update ? getString(R.string.update_now) : getString(R.string.install), (dialog, which) -> {
                     if (update) chooseUpdateTarget(source, plan, target);
                     else installPackage(source, plan, target);
                 }).show();
     }
 
     private String packageLocation(Uri target) {
-        if ("file".equals(target.getScheme())) return "pasta privada da instalação antiga";
-        return android.provider.DocumentsContract.getTreeDocumentId(target);
+        if (target == null) return getString(R.string.selected_folder);
+        String name = "file".equals(target.getScheme()) ? target.getLastPathSegment()
+                : android.provider.DocumentsContract.getTreeDocumentId(target);
+        if (name == null || name.isEmpty()) return getString(R.string.selected_folder);
+        int separator = name.lastIndexOf('/');
+        if (separator < 0) separator = name.indexOf(':');
+        String leaf = name.substring(separator + 1);
+        return leaf.isEmpty() ? getString(R.string.selected_folder) : leaf;
     }
 
     private void chooseUpdateTarget(Uri source, PkgInstaller.Plan plan, Uri base) {
         if (packageBusy || preparing) return;
         if (!base.equals(library.folder(GameLibrary.BASE))) {
-            finishPackageError("A pasta do jogo mudou. Selecione o PKG de atualização novamente.");
+            finishPackageError(getString(R.string.update_folder_changed));
             return;
         }
         if (library.hasWriteGrant(base)) {
@@ -779,7 +816,7 @@ public final class PortActivity extends Activity {
         pendingPackagePlan = plan;
         pendingPackageBase = base;
         packageBusy = true;
-        packageStatus = "Autorize a gravação na pasta do jogo.";
+        packageStatus = getString(R.string.write_grant);
         Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                         | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
@@ -796,7 +833,7 @@ public final class PortActivity extends Activity {
     private void installPackage(Uri source, PkgInstaller.Plan plan, Uri target) {
         packageBusy = true;
         packageProgress = 0;
-        packageStatus = "Instalando em " + packageLocation(target) + "…";
+        packageStatus = getString(R.string.installing_in, packageLocation(target));
         log.write("PKG", "Instalando " + plan.titleId + " " + plan.version + (plan.isUpdate ? " (atualização)" : " (base)")
                 + " em " + packageLocation(target) + ". Saída prevista: " + plan.extractedBytes + " bytes.");
         pkg.install(source, plan, target);
@@ -842,7 +879,7 @@ public final class PortActivity extends Activity {
     private void recoverPackage(String error, boolean completed) {
         packageBusy = true;
         if (error != null || completed) {
-            packageStatus = completed ? "Ativando os arquivos instalados…" : "Conferindo a instalação interrompida…";
+            packageStatus = completed ? getString(R.string.activate_install) : getString(R.string.check_interrupted);
             body();
         }
         worker.execute(() -> {
@@ -855,11 +892,11 @@ public final class PortActivity extends Activity {
                     if (activated) {
                         baseInstallTarget = null;
                         packageProgress = 1000;
-                        packageStatus = "Instalação concluída em " + packageLocation(library.folder(GameLibrary.BASE)) + ".";
+                        packageStatus = getString(R.string.install_complete, packageLocation(library.folder(GameLibrary.BASE)));
                         log.write("PKG", packageStatus);
                         prepared = null;
                     } else if (error != null || completed) {
-                        finishPackageError(error != null ? error : "Não foi possível ativar o PKG instalado.");
+                        finishPackageError(error != null ? error : getString(R.string.activate_pkg_failure));
                     }
                     body();
                     prepareLocal(activated);
@@ -874,7 +911,7 @@ public final class PortActivity extends Activity {
     }
 
     private void finishPackageError(String error) {
-        String message = error == null ? "Não foi possível concluir a instalação." : error;
+        String message = error == null ? getString(R.string.install_failure) : error;
         log.write("PKG", message);
         cancelBaseDestination();
         packageBusy = false;
@@ -886,7 +923,7 @@ public final class PortActivity extends Activity {
     private void updatePackageProgress() {
         if (installText != null) installText.setText(packageStatus);
         if (installProgress != null) installProgress.setProgress(packageProgress);
-        if (cancelInstallButton != null && pkg.cancelling()) cancelInstallButton.setText("Cancelando…");
+        if (cancelInstallButton != null && pkg.cancelling()) cancelInstallButton.setText(getString(R.string.cancelling));
         updateActions();
     }
 
@@ -920,7 +957,7 @@ public final class PortActivity extends Activity {
             throw new IOException("Escolha uma pasta no seletor do Android.");
         int grants = Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
         if ((data.getFlags() & grants) != grants)
-            throw new IOException("O Android não autorizou leitura e gravação na pasta selecionada.");
+            throw new IOException(getString(R.string.folder_access_failure));
         getContentResolver().takePersistableUriPermission(target, grants);
         return target;
     }
@@ -934,14 +971,14 @@ public final class PortActivity extends Activity {
             pendingPackagePlan = null;
             packageBusy = false;
             if (code != RESULT_OK || data == null || data.getData() == null || plan == null) {
-                packageStatus = "Seleção da pasta cancelada.";
+                packageStatus = getString(R.string.folder_cancelled);
                 body();
                 return;
             }
             try {
                 Uri target = data.getData();
                 if (!target.equals(base) || !target.equals(library.folder(GameLibrary.BASE)))
-                    throw new IOException("Selecione a pasta ativa do jogo para aplicar a atualização.");
+                    throw new IOException(getString(R.string.choose_active_folder));
                 persistInstallFolder(data);
                 installPackage(source, plan, target);
             } catch (IOException | RuntimeException error) { finishPackageError(error.getMessage()); }
@@ -984,7 +1021,7 @@ public final class PortActivity extends Activity {
             String result = status;
             runOnUiThread(() -> {
                 if (!isFinishing() && !isDestroyed()) new AlertDialog.Builder(this).setTitle("param.sfo")
-                        .setMessage(result).setPositiveButton("Fechar", null).show();
+                        .setMessage(result).setPositiveButton(getString(R.string.close), null).show();
             });
         });
     }
@@ -1000,8 +1037,8 @@ public final class PortActivity extends Activity {
             String visible = message;
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed()) return;
-                new AlertDialog.Builder(this).setTitle("Logs recentes").setMessage(visible)
-                        .setPositiveButton("Fechar", null).show();
+                new AlertDialog.Builder(this).setTitle(getString(R.string.recent_logs)).setMessage(visible)
+                        .setPositiveButton(getString(R.string.close), null).show();
             });
         });
     }
@@ -1080,6 +1117,7 @@ public final class PortActivity extends Activity {
     @Override protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
         state.putBoolean("system", system);
+        state.putBoolean(DIRECT_LAUNCH, directLaunchPending);
         state.putBoolean("inspecting-update", inspectingUpdate);
         if (baseInstallTarget != null) state.putString("base-install-target", baseInstallTarget.toString());
         if (pendingPackagePlan != null) {
@@ -1095,6 +1133,7 @@ public final class PortActivity extends Activity {
             gameLaunched = false;
             worker.execute(() -> log.recordExits(this));
             if (system) body(); // HUD preference is re-read from the runtime process's AtomicFile.
+            else updateActions();
         }
     }
 

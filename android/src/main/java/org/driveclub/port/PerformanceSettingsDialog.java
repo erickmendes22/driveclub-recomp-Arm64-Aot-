@@ -37,10 +37,10 @@ final class PerformanceSettingsDialog {
         LinearLayout form = new LinearLayout(activity);
         form.setOrientation(LinearLayout.VERTICAL);
         if (section != 2) sections.addView(form);
-        label(form, "Limite e cadência", true);
+        label(form, activity.getString(R.string.frame_timing), true);
         RadioGroup modes = new RadioGroup(activity);
-        String[] frames = {"30 FPS · original", "60 FPS · cadência fixa", "Desbloqueado · experimental",
-                "FPS variável · limite ajustável"};
+        String[] frames = {activity.getString(R.string.fps_30), activity.getString(R.string.fps_60), activity.getString(R.string.fps_unlocked),
+                activity.getString(R.string.fps_variable)};
         int[] ids = new int[frames.length];
         for (int i = 0; i < frames.length; ++i) {
             RadioButton choice = new RadioButton(activity);
@@ -51,7 +51,7 @@ final class PerformanceSettingsDialog {
         }
         modes.check(ids[current.frameMode]);
         form.addView(modes);
-        label(form, "Limite do modo variável", true);
+        label(form, activity.getString(R.string.variable_limit), true);
         String[] limits = new String[PerformanceSettings.VARIABLE_FPS_LIMITS.length];
         int selectedLimit = 0;
         for (int i = 0; i < limits.length; ++i) {
@@ -59,7 +59,7 @@ final class PerformanceSettingsDialog {
             limits[i] = fps + " FPS" + (fps >= 90 ? " · experimental" : "");
             if (fps == current.variableFpsLimit) selectedLimit = i;
         }
-        Spinner limit = spinner(form, limits, selectedLimit, "Selecionar limite do modo variável");
+        Spinner limit = spinner(form, limits, selectedLimit, activity.getString(R.string.select_variable_limit));
         limit.setEnabled(current.frameMode == PerformanceSettings.VARIABLE);
         TextView timing = label(form, timingNote(current.frameMode, current.variableFpsLimit), false);
         modes.setOnCheckedChangeListener((group, id) -> {
@@ -77,23 +77,23 @@ final class PerformanceSettingsDialog {
         });
 
         PerformanceSettings.RenderOptions render = PerformanceSettings.readRenderOptions(activity);
-        label(form, "Reconstrução temporal", true);
-        Spinner fsr = spinner(form, PerformanceSettings.RenderOptions.FSR_LABELS, render.fsrMode,
-                "Selecionar modo FSR");
-        label(form, "AA nativo usa a resolução interna selecionada. Qualidade, Equilibrado e Desempenho calculam a resolução interna a partir da saída.", false);
+        label(form, activity.getString(R.string.temporal_reconstruction), true);
+        Spinner fsr = spinner(form, PerformanceSettings.RenderOptions.fsrLabels(activity), render.fsrMode,
+                activity.getString(R.string.select_fsr));
+        label(form, activity.getString(R.string.fsr_hint), false);
 
-        label(form, "Resolução interna", true);
+        label(form, activity.getString(R.string.internal_resolution), true);
         Spinner internal = resolution(form, PerformanceSettings.INTERNAL_HEIGHTS, current.internalHeight,
-                "Selecionar resolução interna");
-        label(form, "Reduzir essa resolução diminui o trabalho de renderização.", false);
-        label(form, "Saída do jogo", true);
+                activity.getString(R.string.select_internal));
+        label(form, activity.getString(R.string.internal_hint), false);
+        label(form, activity.getString(R.string.game_output), true);
         Spinner output = resolution(form, PerformanceSettings.OUTPUT_HEIGHTS, current.outputHeight,
-                "Selecionar resolução de saída do jogo");
-        label(form, "Imagem entregue pelo jogo. A superfície da tela pode ter outro tamanho.", false);
+                activity.getString(R.string.select_output));
+        label(form, activity.getString(R.string.output_hint), false);
 
-        CheckBox vrs = checkbox(form, "VRS 2×2 na geometria da cena (Adreno)",
+        CheckBox vrs = checkbox(form, activity.getString(R.string.vrs_geometry),
                 render.sceneVrs);
-        label(form, "Reduz o sombreamento em superfícies opacas da pista e dos reflexos. Requer suporte do driver.", false);
+        label(form, activity.getString(R.string.vrs_hint), false);
         CheckBox adpf = checkbox(form, "ADPF · dicas de desempenho ao Android", render.adpf);
         adpf.setEnabled(android.os.Build.VERSION.SDK_INT >= 31);
         CheckBox affinity = checkbox(form, "Afinidade dos gravadores (Adreno)", render.recordingAffinity);
@@ -103,9 +103,9 @@ final class PerformanceSettingsDialog {
         form = new LinearLayout(activity);
         form.setOrientation(LinearLayout.VERTICAL);
         if (section != 1) sections.addView(form);
-        label(form, "Efeitos do executável", true);
-        CheckBox blur = checkbox(form, "Desativar desfoque de movimento e de profundidade", current.disableMotionBlur);
-        TextView blurNote = label(form, "Ao aplicar FSR 3.1, o patch de desfoque é desativado para preservar os dados temporais da cena.", false);
+        label(form, activity.getString(R.string.executable_effects), true);
+        CheckBox blur = checkbox(form, activity.getString(R.string.disable_blur), current.disableMotionBlur);
+        TextView blurNote = label(form, activity.getString(R.string.fsr_blur), false);
         internal.setEnabled(!render.fsrScalesScene());
         blur.setEnabled(render.fsrMode == 0);
         blurNote.setVisibility(render.fsrMode == 0 ? View.GONE : View.VISIBLE);
@@ -117,40 +117,40 @@ final class PerformanceSettingsDialog {
             }
             @Override public void onNothingSelected(AdapterView<?> parent) {}
         });
-        CheckBox ssr = checkbox(form, "Desativar reflexos em espaço de tela (SSR)", current.hasPatch(PerformanceSettings.PATCH_NO_SSR));
-        CheckBox heat = checkbox(form, "Desativar a miragem de calor", current.hasPatch(PerformanceSettings.PATCH_NO_HEAT_HAZE));
-        CheckBox fxaa = checkbox(form, "Desativar o passe adicional de FXAA", current.hasPatch(PerformanceSettings.PATCH_NO_FXAA));
-        CheckBox lensDust = checkbox(form, "Desativar poeira na lente", current.hasPatch(PerformanceSettings.PATCH_NO_LENS_DUST));
-        CheckBox aoVolumes = checkbox(form, "Desativar volumes de oclusão ambiente",
+        CheckBox ssr = checkbox(form, activity.getString(R.string.disable_ssr), current.hasPatch(PerformanceSettings.PATCH_NO_SSR));
+        CheckBox heat = checkbox(form, activity.getString(R.string.disable_haze), current.hasPatch(PerformanceSettings.PATCH_NO_HEAT_HAZE));
+        CheckBox fxaa = checkbox(form, activity.getString(R.string.disable_fxaa), current.hasPatch(PerformanceSettings.PATCH_NO_FXAA));
+        CheckBox lensDust = checkbox(form, activity.getString(R.string.disable_dust), current.hasPatch(PerformanceSettings.PATCH_NO_LENS_DUST));
+        CheckBox aoVolumes = checkbox(form, activity.getString(R.string.disable_ao),
                 current.hasPatch(PerformanceSettings.PATCH_NO_AO_VOLUMES));
-        label(form, "Renderização da cena", true);
-        CheckBox objectCulling = checkbox(form, "Seleção original de objetos distantes",
+        label(form, activity.getString(R.string.scene_rendering), true);
+        CheckBox objectCulling = checkbox(form, activity.getString(R.string.original_object_culling),
                 render.originalObjectCulling);
-        label(form, "Reduz o trabalho de desenho. Desative para manter mais detalhes à distância.", false);
-        CheckBox mirrors = checkbox(form, "Alternar atualizações dos objetos menores nos reflexos", render.alternateMirrorDraws);
+        label(form, activity.getString(R.string.culling_hint), false);
+        CheckBox mirrors = checkbox(form, activity.getString(R.string.alternate_mirrors), render.alternateMirrorDraws);
         label(form, "Experimental. Alguns detalhes dos retrovisores e reflexos se atualizam com metade da frequência.", false);
-        CheckBox shadows = checkbox(form, "Reduzir sombras de objetos pequenos e distantes", render.originalShadowCulling);
+        CheckBox shadows = checkbox(form, activity.getString(R.string.reduced_shadows), render.originalShadowCulling);
         label(form, "Usa o limiar original do jogo para selecionar quais objetos projetam sombras.", false);
-        label(form, "Perfil local da corrida", true);
-        CheckBox distantCasters = checkbox(form, "Menos sombras de objetos pequenos distantes",
+        label(form, activity.getString(R.string.local_race_profile), true);
+        CheckBox distantCasters = checkbox(form, activity.getString(R.string.reduced_distant_casters),
                 (render.archivePatches & ArchiveQuality.DISTANT_CASTERS) != 0);
-        CheckBox mirrorLod = checkbox(form, "Cenário mais leve no retrovisor",
+        CheckBox mirrorLod = checkbox(form, activity.getString(R.string.lighter_mirror),
                 (render.archivePatches & ArchiveQuality.MIRROR_LOD) != 0);
-        CheckBox distantFilter = checkbox(form, "Filtro mais leve nas sombras distantes",
+        CheckBox distantFilter = checkbox(form, activity.getString(R.string.lighter_shadow_filter),
                 (render.archivePatches & ArchiveQuality.DISTANT_FILTER) != 0);
-        CheckBox localSpots = checkbox(form, "Limitar sombras de luzes locais",
+        CheckBox localSpots = checkbox(form, activity.getString(R.string.limit_local_shadows),
                 (render.archivePatches & ArchiveQuality.LOCAL_SPOTS) != 0);
         label(form, "O menu em jogo mostra quais patches da corrida foram carregados.", false);
-        label(form, "Modo foto", true);
-        label(form, "As duas opções abaixo afetam somente o modo foto.", false);
+        label(form, activity.getString(R.string.photo_mode), true);
+        label(form, activity.getString(R.string.only_photo), false);
         CheckBox photoProcessing = checkbox(form, "Modo foto: desativar processamento adicional", current.disablePhotomodeProcessing);
         label(form, "Reduz o processamento do modo foto e pode mudar a aparência da captura.", false);
-        CheckBox photoCamera = checkbox(form, "Modo foto: liberar limites da câmera", current.freePhotomodeCamera);
-        label(form, "Remove os limites de distância, altura e colisão da câmera do modo foto.", false);
-        label(form, "As alterações valem na próxima abertura do jogo.", false);
-        return new AlertDialog.Builder(activity).setTitle(section == 2 ? "Patches" : "Gráficos e desempenho").setView(scroll)
-                .setNegativeButton("Cancelar", null)
-                .setPositiveButton("Aplicar", (dialog, which) -> {
+        CheckBox photoCamera = checkbox(form, activity.getString(R.string.free_photo_camera), current.freePhotomodeCamera);
+        label(form, activity.getString(R.string.photo_camera_hint), false);
+        label(form, activity.getString(R.string.next_launch), false);
+        return new AlertDialog.Builder(activity).setTitle(section == 2 ? activity.getString(R.string.patches) : activity.getString(R.string.graphics)).setView(scroll)
+                .setNegativeButton(activity.getString(R.string.cancel), null)
+                .setPositiveButton(activity.getString(R.string.apply), (dialog, which) -> {
                     int fsrMode = fsr.getSelectedItemPosition();
                     int archivePatches = (distantCasters.isChecked() ? ArchiveQuality.DISTANT_CASTERS : 0)
                             | (mirrorLod.isChecked() ? ArchiveQuality.MIRROR_LOD : 0)
@@ -162,7 +162,7 @@ final class PerformanceSettingsDialog {
                                         mirrors.isChecked(), shadows.isChecked(), adpf.isChecked(), affinity.isChecked(),
                                         objectCulling.isChecked(), archivePatches));
                     } catch (java.io.IOException failure) {
-                        android.widget.Toast.makeText(activity, "Não foi possível salvar as opções de renderização",
+                        android.widget.Toast.makeText(activity, activity.getString(R.string.save_render_failure),
                                 android.widget.Toast.LENGTH_LONG).show();
                         return;
                     }

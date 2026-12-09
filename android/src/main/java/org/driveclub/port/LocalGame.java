@@ -18,6 +18,8 @@ import java.util.stream.Stream;
 
 /** Prepare selected folders or installed packages entirely on this device. */
 final class LocalGame {
+    static final int EXECUTABLE_BUILD = 8;
+    static final String SUPPORTED_VERSION = "1.28";
     interface Progress { void update(int stage, String message); }
     private static native String prepareNative(String root, int frameMode, int internalHeight,
                                                 int outputHeight, boolean disableMotionBlur, int variableFpsLimit,
@@ -26,9 +28,15 @@ final class LocalGame {
     static native String sfoTitleNative(String path);
     private static native String ebootBuildNative(String path) throws IOException;
 
-    static String readEbootBuild(RuntimeFiles files) throws IOException {
-        try (ParcelFileDescriptor fd = files.openDescriptor("eboot.bin")) {
-            return ebootBuildNative("/proc/self/fd/" + fd.getFd());
+    static String readInstalledEbootBuild(Context context, RuntimeFiles files) throws IOException {
+        Path temp = Files.createTempFile(context.getCacheDir().toPath(), "installed-eboot-", ".bin");
+        try {
+            try (InputStream input = files.openInput("eboot.bin")) {
+                Files.copy(input, temp, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            }
+            return ebootBuildNative(temp.toString());
+        } finally {
+            Files.deleteIfExists(temp);
         }
     }
 

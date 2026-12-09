@@ -38,7 +38,9 @@ final class GameLanguage {
         return id >= 0 && id < TEXT.length ? id : AUTO;
     }
 
-    static String label(int id) { return id == AUTO ? "Automático · idioma do Android" : LABELS[id]; }
+    static String label(Context context, int id) {
+        return id == AUTO ? context.getString(R.string.auto_game_language) : LABELS[id];
+    }
 
     private static String textPath(int id) { return "gui/lams/" + TEXT[id] + ".csv"; }
 
@@ -77,14 +79,14 @@ final class GameLanguage {
             ids.addAll(installed);
         }
         String[] choices = new String[ids.size()];
-        for (int i = 0; i < choices.length; ++i) choices[i] = label(ids.get(i));
+        for (int i = 0; i < choices.length; ++i) choices[i] = label(activity, ids.get(i));
         int previous = preference(activity);
-        new AlertDialog.Builder(activity).setTitle("Idioma do jogo")
+        new AlertDialog.Builder(activity).setTitle(R.string.game_language)
                 .setSingleChoiceItems(choices, ids.indexOf(previous), (dialog, choice) -> {
                     activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putInt("id", ids.get(choice)).apply();
                     dialog.dismiss();
                     changed.run();
-                }).setNegativeButton("Fechar", null).show();
+                }).setNegativeButton(R.string.close, null).show();
     }
 
     static int forLocale(Locale locale) {
@@ -135,7 +137,7 @@ final class GameLanguage {
 
     static int resolve(int selected, RuntimeFiles files, PortLog log) {
         if (selected < 0 || selected >= TEXT.length) selected = AUTO;
-        LocaleList device = LocaleList.getDefault();
+        LocaleList device = android.content.res.Resources.getSystem().getConfiguration().getLocales();
         Set<Integer> order = new LinkedHashSet<>();
         add(order, selected);
         for (int i = 0; i < device.size(); ++i) add(order, forLocale(device.get(i)));
@@ -172,7 +174,7 @@ final class GameLanguage {
     }
 
     private static int resolved(PortLog log, int selected, int id, String file) {
-        log.write("Idioma", label(selected) + " → " + label(id) + " · " + file);
+        log.write("Idioma", (selected == AUTO ? "Automático" : LABELS[selected]) + " → " + LABELS[id] + " · " + file);
         return id;
     }
 }

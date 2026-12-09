@@ -195,6 +195,19 @@ node 'Mostrar botões de menu' tap
 node 'Mostrar controles de corrida'
 adb exec-out screencap -p > out/launcher-preview/controles-menu.png
 node 'Voltar à garagem' tap
+phase 'Checking launcher language changes'
+scroll_to 'Idioma do aplicativo · Português (Brasil)' tap
+node 'English' tap
+scroll_top
+node 'System'
+scroll_to 'App language · English' tap
+node 'Español' tap
+scroll_top
+node 'Sistema'
+scroll_to 'Idioma de la aplicación · Español' tap
+node 'Português (Brasil)' tap
+scroll_top
+node 'Biblioteca'
 phase 'Checking persistent diagnostics'
 scroll_top
 scroll_to 'Ver logs' tap

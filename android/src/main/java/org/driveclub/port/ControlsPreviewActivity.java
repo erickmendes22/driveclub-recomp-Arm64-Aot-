@@ -20,6 +20,10 @@ public final class ControlsPreviewActivity extends Activity {
     private PerformanceHud.Source performanceSource = () -> null;
     private Button hudToggle;
 
+    @Override protected void attachBaseContext(android.content.Context base) {
+        super.attachBaseContext(AppLanguage.wrap(base));
+    }
+
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         boolean performancePreview = getIntent().getBooleanExtra("performancePreview", false);
@@ -37,7 +41,7 @@ public final class ControlsPreviewActivity extends Activity {
         LinearLayout readout = new LinearLayout(this);
         readout.setOrientation(LinearLayout.VERTICAL);
         readout.setGravity(Gravity.CENTER);
-        TextView heading = text(performancePreview ? "PRÉVIA DO INDICADOR" : "TESTE DE CONTROLES", 17, 0xfff4f6fa);
+        TextView heading = text(performancePreview ? getString(R.string.preview_hud_header) : "TESTE DE CONTROLES", 17, 0xfff4f6fa);
         heading.setTypeface(android.graphics.Typeface.create("sans-serif-medium", 0));
         readout.addView(heading);
         readout.addView(text(performancePreview ? "Sem iniciar o jogo · Os números aparecem ao receber frames reais"
@@ -62,7 +66,7 @@ public final class ControlsPreviewActivity extends Activity {
                 input.lx * 100, input.r2 * 100, input.l2 * 100, pressed(input.buttons))));
         root.addView(controls, new FrameLayout.LayoutParams(-1, -1));
 
-        Button back = new OverlayButton(this, "‹", "Voltar à garagem");
+        Button back = new OverlayButton(this, "‹", getString(R.string.preview_back));
         back.setOnClickListener(v -> finish());
         LinearLayout toolbar = new LinearLayout(this);
         toolbar.setBaselineAligned(false);
@@ -72,7 +76,7 @@ public final class ControlsPreviewActivity extends Activity {
         backParams.setMargins(dp(12), dp(8), 0, 0);
         root.addView(toolbar, backParams);
         if (performancePreview) {
-            hudToggle = new OverlayButton(this, "HUD", "Alterar indicador de desempenho");
+            hudToggle = new OverlayButton(this, "HUD", getString(R.string.change_hud));
             toolbar.addView(hudToggle);
             performanceHud = new PerformanceHud(this, () -> performanceSource.sample(), PerformanceSettings.read(this));
             // A preview always opens visibly; it never rewrites the preference used in a game.
@@ -124,8 +128,8 @@ public final class ControlsPreviewActivity extends Activity {
         view.setText(value); view.setTextSize(size); view.setTextColor(color); view.setGravity(Gravity.CENTER);
         return view;
     }
-    private static String pressed(int buttons) {
-        if (buttons == 0) return "Nenhum botão pressionado";
+    private String pressed(int buttons) {
+        if (buttons == 0) return getString(R.string.preview_idle);
         StringBuilder names = new StringBuilder();
         int[] bits = {0x8,0x10,0x20,0x40,0x80,0x100,0x200,0x400,0x800,0x1000,0x2000,0x4000,0x8000,0x100000};
         String[] labels = {"Options","↑","→","↓","←","L2","R2","L1","R1","△","○","×","□","Touchpad"};

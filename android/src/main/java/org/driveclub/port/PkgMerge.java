@@ -166,7 +166,7 @@ final class PkgMerge {
             if (!ebootWritten) throw new IOException("O PKG de atualização não contém eboot.bin.");
             System.loadLibrary("driveclub_android");
             try (RuntimeFiles files = new RuntimeFiles(context, target, target)) {
-                String build = LocalGame.readEbootBuild(files);
+                String build = LocalGame.readInstalledEbootBuild(context, files);
                 if (!LocalGame.isVersion128(build))
                     throw new IOException("O eboot.bin do PKG não é da atualização 1.28" +
                             (build == null || build.isEmpty() ? "." : " (" + build + ")."));

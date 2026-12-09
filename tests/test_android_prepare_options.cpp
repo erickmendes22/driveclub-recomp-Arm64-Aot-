@@ -330,7 +330,10 @@ void Generations(const std::vector<PatchEntry>& catalogue) {
   for (const auto& src : kModules) if (!src.on_load) WriteFile(update / (std::string(src.folder) + src.name), module);
   const auto xml = SyntheticCatalogue(catalogue);
   WriteFile(patch, Bytes(xml.begin(), xml.end()));
-  const auto progress = [](int, const std::string&) {};
+  std::string reported_build;
+  const auto progress = [&](int stage, const std::string& message) {
+    if (stage == 8) reported_build = message;
+  };
   const PreparePatchOptions original, tuned{3, 540, 720, true, 45, true, true};
   auto run = [&](const fs::path& work, const PreparePatchOptions& options) {
     return PrepareGame(update, base, work, patch, false, progress, &options);
@@ -363,6 +366,7 @@ void Generations(const std::vector<PatchEntry>& catalogue) {
   assert(!run(root / "other-title", original).empty());
   WriteFile(update / "sce_sys/param.sfo", Metadata("CUSA00093", "01.27"));
   assert(run(root / "stale-sfo", original).empty());
+  assert(reported_build == build);
   assert(DriveclubEbootBuild(update / "eboot.bin") == build);
   assert(FolderIsVersion128(update));
   WriteFile(update / "sce_sys/param.sfo", Metadata("CUSA00093", "01.28"));
@@ -371,9 +375,11 @@ void Generations(const std::vector<PatchEntry>& catalogue) {
   WriteFile(update / "eboot.bin", older);
   assert(!FolderIsVersion128(update));
   assert(run(root / "other-version", original).find("PM.01.27.1.2") != std::string::npos);
+  assert(reported_build == "PM.01.27.1.2");
   WriteFile(update / "eboot.bin", elf);
   assert(!FolderIsVersion128(update));
   assert(!run(root / "no-build-marker", original).empty());
+  assert(reported_build.empty());
   WriteFile(update / "eboot.bin", current);
   WriteFile(update / "sce_sys/param.sfo", Metadata("CUSA00003", "01.28"));
   assert(run(root / "supported-eu", original).empty());

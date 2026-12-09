@@ -19,13 +19,7 @@ import java.nio.charset.StandardCharsets;
 
 /** Presentation preferences are shared with the separate game process. */
 final class PlayOverlaySettings {
-    private static final String[] SIZES = {"Pequeno", "Padrão", "Grande"};
-    private static final String[] OPACITIES = {"Discreta", "Padrão", "Alta"};
-    private static final String[] STEERING = {"Precisa", "Padrão", "Direta"};
-    private static final String[] WHEEL_POSITIONS = {"Baixo", "Médio", "Alto"};
-    private static final String[] METHODS = {"Volante", "Setas", "Inclinação"};
     static final int WHEEL = 0, ARROWS = 1, TILT = 2;
-    private static final String[] HUD_MODES = {"Compacto", "Detalhado", "Oculto"};
     private static final float[] SCALE = {.86f, 1f, 1.17f};
     private static final float[] ALPHA = {.44f, .78f, 1f};
     private static final float[] CURVE = {1.6f, 1.25f, 1f};
@@ -78,28 +72,34 @@ final class PlayOverlaySettings {
     }
 
     static void show(Activity activity, Runnable applied) {
+        String[] sizes = {activity.getString(R.string.small), activity.getString(R.string.normal), activity.getString(R.string.large)};
+        String[] opacities = {activity.getString(R.string.subtle), activity.getString(R.string.normal), activity.getString(R.string.high_opacity)};
+        String[] steeringLevels = {activity.getString(R.string.precise), activity.getString(R.string.normal), activity.getString(R.string.direct)};
+        String[] wheelPositions = {activity.getString(R.string.low), activity.getString(R.string.medium), activity.getString(R.string.high)};
+        String[] methods = {activity.getString(R.string.wheel), activity.getString(R.string.arrows), activity.getString(R.string.tilt)};
+        String[] hudModes = {activity.getString(R.string.compact), activity.getString(R.string.detailed), activity.getString(R.string.hidden)};
         PlayOverlaySettings current = read(activity);
         LinearLayout form = new LinearLayout(activity);
         form.setOrientation(LinearLayout.VERTICAL);
         int padding = Math.round(22 * activity.getResources().getDisplayMetrics().density);
         form.setPadding(padding, padding / 2, padding, padding / 2);
         CheckBox visible = new CheckBox(activity);
-        visible.setText("Mostrar controles na tela");
+        visible.setText(activity.getString(R.string.show_touch_controls));
         visible.setChecked(current.visible);
         form.addView(visible);
-        Spinner size = choice(form, "Tamanho dos controles", SIZES, current.size);
-        Spinner opacity = choice(form, "Visibilidade dos botões", OPACITIES, current.opacity);
+        Spinner size = choice(form, activity.getString(R.string.control_size), sizes, current.size);
+        Spinner opacity = choice(form, activity.getString(R.string.button_visibility), opacities, current.opacity);
         boolean tilt = TiltSteering.available(activity);
-        Spinner method = choice(form, "Tipo de direção", tilt ? METHODS : new String[]{"Volante", "Setas"},
+        Spinner method = choice(form, activity.getString(R.string.steering_method), tilt ? methods : new String[]{activity.getString(R.string.wheel), activity.getString(R.string.arrows)},
                 tilt || current.method != TILT ? current.method : WHEEL);
-        Spinner steering = choice(form, "Sensibilidade da direção", STEERING, current.steering);
-        Spinner wheelPosition = choice(form, "Altura do volante", WHEEL_POSITIONS, current.wheelPosition);
-        Spinner hud = choice(form, "Indicador de desempenho", HUD_MODES, PerformanceSettings.readHudMode(activity));
+        Spinner steering = choice(form, activity.getString(R.string.steering_sensitivity), steeringLevels, current.steering);
+        Spinner wheelPosition = choice(form, activity.getString(R.string.wheel_height), wheelPositions, current.wheelPosition);
+        Spinner hud = choice(form, activity.getString(R.string.performance_hud), hudModes, PerformanceSettings.readHudMode(activity));
         ScrollView scroll = new ScrollView(activity);
         scroll.addView(form);
-        new AlertDialog.Builder(activity).setTitle("Controles e HUD").setView(scroll)
-                .setNegativeButton("Cancelar", null)
-                .setPositiveButton("Salvar", (dialog, which) -> {
+        new AlertDialog.Builder(activity).setTitle(activity.getString(R.string.controls_hud)).setView(scroll)
+                .setNegativeButton(activity.getString(R.string.cancel), null)
+                .setPositiveButton(activity.getString(R.string.save), (dialog, which) -> {
                     try {
                         save(activity, (visible.isChecked() ? "1" : "0")
                                 + size.getSelectedItemPosition() + opacity.getSelectedItemPosition()

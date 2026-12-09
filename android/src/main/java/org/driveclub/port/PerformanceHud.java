@@ -182,13 +182,14 @@ final class PerformanceHud extends LinearLayout {
         boolean waiting = !snapshot.valid || snapshot.frames == 0 || snapshot.ageMs < 0 || snapshot.state == 0;
         boolean stalled = !waiting && (snapshot.state == 2 || age >= STALL_MS);
         boolean measured = !waiting && !stalled && snapshot.meanMs > 0 && snapshot.fps > 0;
-        String main = sourceFailure != null ? "FPS indisponível"
+        Context context = getContext();
+        String main = sourceFailure != null ? context.getString(R.string.no_fps)
                 : stalled ? "0,0 FPS" : measured ? String.format(PT, "%.1f FPS", snapshot.fps) : "— FPS";
-        String timing = sourceFailure != null ? "Falha na medição; consulte os logs"
-                : stalled ? String.format(PT, "Sem frames há %.1f s", age / 1000)
-                : measured ? String.format(PT, "%.1f ms entre frames", snapshot.meanMs)
-                : waiting ? "Aguardando frames do jogo" : "Medindo intervalo…";
-        String visible = sourceFailure != null ? "FPS indisponível"
+        String timing = sourceFailure != null ? context.getString(R.string.measurement_failure)
+                : stalled ? context.getString(R.string.no_frames_duration, age / 1000)
+                : measured ? context.getString(R.string.frame_duration, snapshot.meanMs)
+                : waiting ? context.getString(R.string.waiting_frames) : context.getString(R.string.measuring_frames);
+        String visible = sourceFailure != null ? context.getString(R.string.no_fps)
                 : measured ? String.format(PT, "%.0f FPS   %.1f ms", snapshot.fps, snapshot.meanMs)
                 : stalled ? "0 FPS   — ms" : "— FPS   — ms";
         readout.setText(visible);
@@ -205,7 +206,7 @@ final class PerformanceHud extends LinearLayout {
         // Selected settings remain in the accessible summary; the visible readout
         // stays focused on actual game frames, surface size and resident memory.
         details.setText((!measured ? timing + "\n" : "")
-                + "Quadro " + frame + "\nTela " + surface
+                + context.getString(R.string.frame_and_surface, frame, surface)
                 + "\nRAM " + memory + "   ·   " + limit);
         spoken = "Desempenho do jogo. " + main + ". " + timing + ". " + extra
                 + ". RAM medida do processo; intervalo não representa tempo de CPU ou GPU.";

@@ -156,6 +156,13 @@ final class PerformanceSettings {
             : frameMode == FIXED_60 ? "60 FPS · cadência fixa"
             : frameMode == VARIABLE ? variableFpsLimit + " FPS · cadência variável" + (variableFpsLimit >= 90 ? " · experimental" : "")
             : "Desbloqueado · experimental"; }
+    String frameLabel(Context context) {
+        if (frameMode == VARIABLE) return context.getString(R.string.fps_variable_summary, variableFpsLimit)
+                + (variableFpsLimit >= 90 ? " · experimental" : "");
+        return context.getString(frameMode == ORIGINAL_30 ? R.string.fps_30
+                : frameMode == FIXED_60 ? R.string.fps_60 : R.string.fps_unlocked);
+    }
+
     String limitLabel() { return fpsLimit() == 0 ? "Desbloqueado" : fpsLimit() + " FPS"; }
     String internalLabel() { return resolutionLabel(internalHeight); }
     String outputLabel() { return resolutionLabel(outputHeight); }
@@ -225,6 +232,15 @@ final class PerformanceSettings {
         }
 
         String fsrLabel() { return FSR_LABELS[fsrMode]; }
+
+        static String[] fsrLabels(Context context) {
+            return new String[]{context.getString(R.string.available_fsr_off),
+                    context.getString(R.string.fsr_option, context.getString(R.string.available_fsr_native)),
+                    context.getString(R.string.fsr_option, context.getString(R.string.available_fsr_quality)),
+                    context.getString(R.string.fsr_option, context.getString(R.string.available_fsr_balanced)),
+                    context.getString(R.string.fsr_option, context.getString(R.string.available_fsr_performance))};
+        }
+
         boolean fsrScalesScene() { return fsrMode > 1; }
     }
 

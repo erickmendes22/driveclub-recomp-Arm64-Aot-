@@ -55,6 +55,10 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private float lx, ly, rx, ry, leftTrigger, rightTrigger;
     private boolean analogLeftTrigger, analogRightTrigger;
 
+    @Override protected void attachBaseContext(android.content.Context base) {
+        super.attachBaseContext(AppLanguage.wrap(base));
+    }
+
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         log = new PortLog(this);
@@ -81,7 +85,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         LinearLayout top = new LinearLayout(this);
         top.setGravity(Gravity.CENTER_VERTICAL);
         top.setBaselineAligned(false);
-        Button menu = new OverlayButton(this, "☰", "Menu do port");
+        Button menu = new OverlayButton(this, "☰", getString(R.string.port_menu));
         menu.setOnClickListener(v -> showGameMenu());
         top.addView(menu);
         FrameLayout.LayoutParams topParams = new FrameLayout.LayoutParams(-2, dp(48), Gravity.TOP | Gravity.START);
@@ -116,7 +120,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             sendInput();
         } catch (LinkageError e) {
             log.write("Runtime", e.toString());
-            Toast.makeText(this, "Falha ao carregar o runtime. Consulte os logs.", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, getString(R.string.runtime_library_failure), Toast.LENGTH_LONG).show();
             endRuntime("Falha ao carregar o runtime");
         }
     }
@@ -154,17 +158,17 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private void captureGraphics(Button button) {
         if (!loaded || !started || ending) return;
         if ((getWindow().getAttributes().flags & WindowManager.LayoutParams.FLAG_SECURE) != 0) {
-            Toast.makeText(this, "O jogo bloqueou a captura nesta tela.", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, getString(R.string.blocked_capture), Toast.LENGTH_SHORT).show();
             return;
         }
         File destination = new File(getFilesDir(), PortLog.GRAPHICS_CAPTURE_FILE);
         if (graphicsCaptureNative(destination.getAbsolutePath()) != 1) {
-            Toast.makeText(this, "Já existe uma captura em andamento.", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, getString(R.string.capture_already_running), Toast.LENGTH_SHORT).show();
             return;
         }
         button.setEnabled(false);
         log.write("Quadro", "Captura gráfica solicitada durante a execução");
-        Toast.makeText(this, "Capturando quadro. Aguarde antes de voltar à garagem.", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, getString(R.string.capture_before_exit), Toast.LENGTH_SHORT).show();
         waitForGraphicsCapture(button, 0);
     }
 
@@ -178,8 +182,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             }
             button.setEnabled(true);
             String message = result == 2
-                    ? "Quadro pronto. Exporte em Sistema → Diagnóstico."
-                    : result == 1 ? "A captura ainda não terminou." : "Falha ao salvar o quadro.";
+                    ? getString(R.string.capture_ready)
+                    : result == 1 ? getString(R.string.capture_pending) : getString(R.string.capture_failure);
             log.write("Quadro", message);
             Toast.makeText(this, message, Toast.LENGTH_LONG).show();
         }, 250);
@@ -216,19 +220,19 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                 if (render.archivePatches != 0) {
                     try {
                         int appliedPatches = files.configureArchiveQuality(render.archivePatches,
-                                message -> log.write("Patches", message));
+                                message -> log.write(getString(R.string.patches), message));
                         archiveApplied = appliedPatches;
                         files.onGraphicsOverlayOpened(() -> {
                             archiveOpened = true;
-                            log.write("Patches", "O jogo abriu /app0/global.rpk ajustado · máscara="
+                            log.write(getString(R.string.patches), "O jogo abriu /app0/global.rpk ajustado · máscara="
                                     + Integer.toHexString(appliedPatches));
                         });
-                        log.write("Patches", String.format(java.util.Locale.ROOT,
+                        log.write(getString(R.string.patches), String.format(java.util.Locale.ROOT,
                                 "Corrida solicitados=%x aplicados=%x ausentes=%x overlay=%s",
                                 render.archivePatches, appliedPatches, render.archivePatches & ~appliedPatches,
                                 appliedPatches != 0));
                     } catch (java.io.IOException e) {
-                        log.write("Patches", "Perfil da corrida original: " + e.toString() +
+                        log.write(getString(R.string.patches), "Perfil da corrida original: " + e.toString() +
                                 (e.getCause() == null ? "" : " · causa: " + e.getCause().toString()));
                     }
                 }
@@ -245,13 +249,13 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                         render.alternateMirrorDraws, render.originalShadowCulling, render.originalObjectCulling,
                         render.adpf, render.recordingAffinity, applied.fpsLimit(), gameLanguage, profilePath);
                 runOnUiThread(() -> {
-                    Toast.makeText(this, "O jogo encerrou (" + result + "). Consulte os logs.", Toast.LENGTH_LONG).show();
+                    Toast.makeText(this, getString(R.string.runtime_exited, result), Toast.LENGTH_LONG).show();
                     endRuntime("Carregador retornou " + result);
                 });
             } catch (Exception | LinkageError e) {
                 log.write("Runtime", e.toString());
                 runOnUiThread(() -> {
-                    Toast.makeText(this, "Falha ao iniciar. Consulte os logs.", Toast.LENGTH_LONG).show();
+                    Toast.makeText(this, getString(R.string.runtime_failure), Toast.LENGTH_LONG).show();
                     endRuntime("Falha na inicialização");
                 });
             }
@@ -266,8 +270,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private void showGameMenu() {
         if (ending || gameMenu != null) return;
         clearInput();
-        String[] choices = {"Continuar", "Pausa / Options do jogo", "Controles e HUD",
-                "Patches em uso", "Diagnóstico gráfico", "Voltar à Garagem"};
+        String[] choices = {getString(R.string.continue_game), getString(R.string.pause_options), getString(R.string.controls_hud),
+                getString(R.string.patches_in_use), getString(R.string.graphics_diagnostics), getString(R.string.return_to_garage)};
         gameMenu = new AlertDialog.Builder(this).setTitle("Driveclub")
                 .setItems(choices, (dialog, index) -> {
                     switch (index) {
@@ -287,10 +291,10 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                             showGraphicsTools();
                             break;
                         case 5:
-                            new AlertDialog.Builder(this).setTitle("Voltar à Garagem?")
-                                    .setMessage("A sessão atual será encerrada.")
-                                    .setNegativeButton("Continuar no jogo", null)
-                                    .setPositiveButton("Sair", (confirm, which) -> endRuntime("Volta à garagem")).show();
+                            new AlertDialog.Builder(this).setTitle(getString(R.string.return_to_garage_question))
+                                    .setMessage(getString(R.string.end_session))
+                                    .setNegativeButton(getString(R.string.keep_playing), null)
+                                    .setPositiveButton(getString(R.string.exit), (confirm, which) -> endRuntime("Volta à garagem")).show();
                             break;
                         default:
                             break;
@@ -323,31 +327,31 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private void showPatchStatus() {
         int requested = archiveRequested, applied = archiveApplied;
         StringBuilder summary = new StringBuilder();
-        if (requested < 0) summary.append("Verificando o perfil da corrida…");
-        else if (requested == 0) summary.append("Perfil original da corrida.");
+        if (requested < 0) summary.append(getString(R.string.checking_race_patches));
+        else if (requested == 0) summary.append(getString(R.string.original_race_profile));
         else {
-            String[] names = {"Sombras de objetos distantes", "Nível de detalhe do retrovisor",
-                    "Filtragem de sombras distantes", "Sombras de luzes locais"};
+            String[] names = {getString(R.string.distant_object_shadows), getString(R.string.mirror_detail),
+                    getString(R.string.distant_shadow_filter), getString(R.string.local_light_shadows)};
             boolean opened = archiveOpened;
             for (int i = 0; i < names.length; ++i) {
                 int bit = 1 << i;
                 if ((requested & bit) == 0) continue;
                 if (summary.length() > 0) summary.append('\n');
-                summary.append(names[i]).append(" · ").append((applied & bit) == 0 ? "Sem aplicação"
-                        : opened ? "Carregado" : "Pronto para carregar");
+                summary.append(names[i]).append(" · ").append((applied & bit) == 0 ? getString(R.string.not_applied)
+                        : opened ? getString(R.string.loaded) : getString(R.string.ready_to_load));
             }
         }
-        summary.append("\n\nEdite os patches em Garagem → Sistema → Patches.");
-        new AlertDialog.Builder(this).setTitle("Perfil da corrida").setMessage(summary)
-                .setPositiveButton("Fechar", null).show();
+        summary.append("\n\n").append(getString(R.string.edit_patches));
+        new AlertDialog.Builder(this).setTitle(getString(R.string.race_profile)).setMessage(summary)
+                .setPositiveButton(getString(R.string.close), null).show();
     }
 
     private void showGraphicsTools() {
         Button capture = new Button(this);
-        capture.setText("Capturar quadro");
+        capture.setText(getString(R.string.capture_frame));
         capture.setAllCaps(false);
-        AlertDialog tools = new AlertDialog.Builder(this).setTitle("Diagnóstico gráfico")
-                .setView(capture).setPositiveButton("Fechar", null).create();
+        AlertDialog tools = new AlertDialog.Builder(this).setTitle(getString(R.string.graphics_diagnostics))
+                .setView(capture).setPositiveButton(getString(R.string.close), null).create();
         capture.setOnClickListener(view -> captureGraphics(capture));
         capture.setOnLongClickListener(view -> {
             if (loaded && started && !ending) showGraphicsTrials(capture);

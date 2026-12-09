@@ -1309,6 +1309,7 @@ std::string PrepareGame(const fs::path& update, const fs::path& base, const fs::
     if (!IsDriveclubTitle(title)) return "The update folder is not DriveClub (CUSA00093 or CUSA00003).";
     const Module main = LoadModule(update / "eboot.bin");
     const std::string build = EbootBuild(main.self);
+    if (options) progress(8, build);
     if (!IsBuild128(build)) {
       if (options) return build.empty()
           ? "O eboot.bin selecionado não contém a identificação de build do Driveclub 1.28. Confira a pasta ou o PKG da atualização."
