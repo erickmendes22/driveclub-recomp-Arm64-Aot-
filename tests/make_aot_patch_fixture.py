@@ -79,3 +79,24 @@ for a,b in records:
 (p/"hooks.txt").write_text(
     f"# require-entry {second+8:#x}\nhook {entry+5:#x} 3 regs\nhook {entry+14:#x} 3 regs resume={second+8:#x}\n")
 print(f"fixture: entry {entry:#x}, padding {first:#x}, {second:#x}, expected 42")
+
+(p / "memory-order.S").write_text("""
+.text
+.globl transfer
+.type transfer,@function
+transfer:
+.cfi_startproc
+mov (%rdi), %rax
+mov %rax, (%rsi)
+ret
+.cfi_endproc
+.size transfer, .-transfer
+""")
+subprocess.run(["as", "--64", str(p / "memory-order.S"),
+                "-o", str(p / "memory-order-x86.o")], check=True)
+subprocess.run(["ld", "-shared", "-Bsymbolic", "--eh-frame-hdr", "-z", "separate-code",
+                "-z", "max-page-size=0x1000", "-e", "transfer", str(p / "memory-order-x86.o"),
+                "-o", str(p / "memory-order-x86.elf")], check=True)
+with (p / "memory-order-x86.elf").open("rb") as source:
+    memory_entry, = struct.unpack_from("<Q", source.read(32), 24)
+(p / "memory-order-entry.txt").write_text(hex(memory_entry))

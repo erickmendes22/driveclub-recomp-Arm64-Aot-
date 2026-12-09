@@ -3,9 +3,6 @@
 #include "../cpu/aot/guest_state.h"
 #include "../src/guest_cpu.h"
 #include <bit>
-#include <array>
-#include <algorithm>
-#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -25,22 +22,15 @@ constexpr unsigned char guest_return_test[] = {0xc3};
     }
     return h;
 }
-constexpr uintptr_t probe_offset = sizeof(guest_code) + sizeof(guest_return_test);
 }
 
 #ifdef DRIVECLUB_AOT_TEST_UNIT
 extern "C" void bbr_dispatch(GuestState* s, uint64_t address);
-extern "C" void bbr_dirty_entry(GuestState* s, uint64_t address);
-extern "C" uint8_t bbr_dirty[];
 #endif
 
 namespace {
 #ifdef DRIVECLUB_AOT_TEST_UNIT
 void add(GuestState* s) {
-    if (__atomic_load_n(&bbr_dirty[0], __ATOMIC_ACQUIRE)) {
-        bbr_dirty_entry(s, 0);
-        return;
-    }
     s->gregs[bbaot::RAX] = s->gregs[bbaot::RDI] + s->gregs[bbaot::RSI];
     s->rip = *reinterpret_cast<uint64_t*>(s->gregs[bbaot::RSP]);
     s->gregs[bbaot::RSP] += 8;
@@ -59,16 +49,6 @@ void check_returns(GuestState* s) {
         matched = s->gregs[bbaot::RAX] == 22 && s->gregs[bbaot::RDX] == 36;
     }
     s->gregs[bbaot::RAX] = matched;
-}
-void dispatch_probe(GuestState* s) {
-    const auto target = s->gregs[bbaot::RDI];
-    const auto calls = s->gregs[bbaot::RSI];
-    const auto rsp = s->gregs[bbaot::RSP];
-    for (uint64_t i = 0; i < calls; ++i) {
-        s->gregs[bbaot::RSI] = i;
-        s->gregs[bbaot::RSP] = rsp;
-        bbr_dispatch(s, target);
-    }
 }
 struct UnitEntry { uint64_t vaddr; void (*fn)(GuestState*); };
 #else
@@ -102,23 +82,18 @@ uint64_t host_reentry(uint64_t entry) {
 #ifdef DRIVECLUB_AOT_TEST_UNIT
 extern "C" {
 extern const uint32_t bbr_abi_version = 2;
-extern const uint64_t bbr_unit_count = 3;
-extern const UnitEntry bbr_units[] = {{0, add}, {sizeof(guest_code), check_returns},
-                                     {probe_offset, dispatch_probe}};
-extern const uint64_t bbr_unit_hash[] = {hash_code(guest_code), hash_code(guest_return_test),
-                                        hash_code(guest_return_test)};
-extern const uint8_t bbr_unit_extra[] = {0, 0, 0};
-extern const uint64_t bbr_text_end = probe_offset + sizeof(guest_return_test);
+extern const uint64_t bbr_unit_count = 2;
+extern const UnitEntry bbr_units[] = {{0, add}, {sizeof(guest_code), check_returns}};
+extern const uint64_t bbr_unit_hash[] = {hash_code(guest_code), hash_code(guest_return_test)};
+extern const uint8_t bbr_unit_extra[] = {0, 0};
+extern const uint64_t bbr_text_end = sizeof(guest_code) + sizeof(guest_return_test);
 uint64_t bbr_image_base = 0;
 extern const uint64_t bbr_image_hash = 0;
-extern const uint64_t bbr_abi_flags = 2;
-uint8_t bbr_dirty[3] = {};
+extern const uint64_t bbr_abi_flags = 0;
 }
 #else
 int main(int argc, char** argv) {
-    if ((argc != 2 && argc != 3) || setenv("BB_AOT", argv[1], 1) != 0) return 1;
-    const bool benchmark = argc == 3;
-    if (benchmark && setenv("BB_AOT_FIXED_DISPATCH", argv[2], 1) != 0) return 1;
+    if (argc != 2 || setenv("BB_AOT", argv[1], 1) != 0) return 1;
     unsetenv("BB_AOT_ELF");
     const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
     void* image = runtime_low_map(page, PROT_READ | PROT_WRITE);
@@ -126,27 +101,10 @@ int main(int argc, char** argv) {
     std::memcpy(image, guest_code, sizeof(guest_code));
     std::memcpy(static_cast<unsigned char*>(image) + sizeof(guest_code),
                 guest_return_test, sizeof(guest_return_test));
-    std::memcpy(static_cast<unsigned char*>(image) + probe_offset,
-                guest_return_test, sizeof(guest_return_test));
     // No executable guest mapping is necessary: only native units can execute.
     guest_cpu_init(runtime_low_map);
     const uintptr_t base = reinterpret_cast<uintptr_t>(image);
     guest_cpu_code(base, page);
-    if (benchmark) {
-        constexpr uint64_t calls = 8'000'000;
-        const uint64_t params[] = {base, calls};
-        std::array<double, 5> samples{};
-        for (double& sample : samples) {
-            const auto start = std::chrono::steady_clock::now();
-            if (guest_cpu_call(base + probe_offset, 2, params) != base + calls - 1) return 15;
-            sample = std::chrono::duration<double, std::nano>(
-                         std::chrono::steady_clock::now() - start).count() / calls;
-        }
-        std::ranges::sort(samples);
-        std::printf("AOT_DISPATCH_BENCH fixed=%s calls=%llu median_ns=%.3f\n",
-                    argv[2], static_cast<unsigned long long>(calls * samples.size()), samples[2]);
-        return 0;
-    }
     const uint64_t args[] = {17, 25};
     if (guest_cpu_call(base, 2, args) != 42) return 3;
     const auto thunk = guest_cpu_host_function(reinterpret_cast<void*>(host_add));

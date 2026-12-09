@@ -496,10 +496,6 @@ jobs:
           set -o pipefail
           chmod +x aot-test/test-aot
           python3 android/tools/run-bionic-test.py --runtime out/android-bionic aot-test/test-aot "$PWD/aot-test/libtest-units.so" 2>&1 | tee aot-test/validation.txt
-          for fixed in 0 1; do
-            python3 android/tools/run-bionic-test.py --runtime out/android-bionic aot-test/test-aot \
-              "$PWD/aot-test/libtest-units.so" "$fixed" 2>&1 | tee -a aot-test/validation.txt
-          done
       - name: Recompile and execute real patched x86-64 code using the APK compiler and runtime
         run: |
           set -euo pipefail
@@ -513,10 +509,27 @@ jobs:
             --bundle-dir "$PWD/aot-test/bundle" --so "$fixture/libfixture.so" \
             --extra-entries "$fixture/required.txt" --check-entries "$entries" --dump-units "$fixture/unit-map.txt" \
             --stats "$fixture/compile.txt" 2>&1 | tee aot-test/compiler-patch-validation.txt
-          grep -E 'config:.*tso=0([[:space:]]|$)' "$fixture/compile.txt"
           java -cp aot-test org.driveclub.port.TestAotBootCoverage --verify "$fixture"
           python3 android/tools/run-bionic-test.py --runtime out/android-bionic aot-test/test-patch-trampoline \
             "$fixture/libfixture.so" "$fixture/runtime-image.bin" "$(cat "$fixture/entry.txt")" "$(cat "$fixture/branch-target.txt")" 2>&1 | tee aot-test/patch-execution-validation.txt
+      - name: Compare AOT memory ordering with an explicit TSO build
+        run: |
+          set -euo pipefail
+          fixture="$PWD/aot-test/patch-fixture"
+          entry=$(cat "$fixture/memory-order-entry.txt")
+          for mode in default tso; do
+            flags=()
+            if [[ "$mode" = tso ]]; then flags+=(--tso); fi
+            python3 android/tools/run-bionic-test.py --runtime out/android-bionic aot-test/libbbrecomp.so \
+              --elf "$fixture/memory-order-x86.elf" --dump "$entry" \
+              --target aarch64 --host armv8.2 -O2 --no-nice "${flags[@]}" \
+              2>&1 | tee "aot-test/memory-order-$mode.txt"
+          done
+          grep -Eq 'LoadMem[^[:alpha:]]' aot-test/memory-order-default.txt
+          grep -Eq 'StoreMem[^[:alpha:]]' aot-test/memory-order-default.txt
+          ! grep -Eq 'LoadMemTSO|StoreMemTSO' aot-test/memory-order-default.txt
+          grep -q 'LoadMemTSO' aot-test/memory-order-tso.txt
+          grep -q 'StoreMemTSO' aot-test/memory-order-tso.txt
       - name: Check declared public providers against the linked APK library
         run: |
           set -o pipefail
