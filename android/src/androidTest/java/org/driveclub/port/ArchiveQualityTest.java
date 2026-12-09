@@ -1,12 +1,11 @@
 package org.driveclub.port;
 
 import java.nio.charset.StandardCharsets;
-import org.junit.Test;
+import java.util.Arrays;
+import android.test.InstrumentationTestCase;
 
-import static org.junit.Assert.*;
-
-public class ArchiveQualityTest {
-    @Test public void appliesEachOptionToItsOwnScopeAndPreservesPackOffsets() throws Exception {
+public final class ArchiveQualityTest extends InstrumentationTestCase {
+    public void testAppliesEachOptionToItsOwnScopeAndPreservesPackOffsets() throws Exception {
         String original = "start<ViewportQuality>\n" +
                 "<!-- padding available for the 1.28 quality edits -->\n" +
                 "<Configuration name=\"default\">" +
@@ -37,11 +36,11 @@ public class ArchiveQualityTest {
         }
     }
 
-    @Test public void absentPatchTargetLeavesOriginalPackIntact() throws Exception {
+    public void testAbsentPatchTargetLeavesOriginalPackIntact() throws Exception {
         byte[] original = "<ViewportQuality><Configuration name=\"default\" /></ViewportQuality>"
                 .getBytes(StandardCharsets.UTF_8);
         byte[] candidate = original.clone();
         assertEquals(0, ArchiveQuality.apply(candidate, ArchiveQuality.MIRROR_LOD));
-        assertArrayEquals(original, candidate);
+        assertTrue("Absent patch target must preserve all original bytes", Arrays.equals(original, candidate));
     }
 }
