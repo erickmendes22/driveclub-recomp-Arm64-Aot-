@@ -100,7 +100,7 @@ final class PerformanceSettingsDialog {
         internal.setEnabled(!render.fsrScalesScene());
         fsr.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
-                internal.setEnabled(position <= 1);
+                internal.setEnabled(!PerformanceSettings.RenderOptions.fsrScalesScene(position));
             }
             @Override public void onNothingSelected(AdapterView<?> parent) {}
         });

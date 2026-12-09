@@ -643,7 +643,7 @@ void DriveAA::NextFrame() {
     // effects without moving their sampling positions. Keep the original
     // game's sampling grid by default; the debug override remains available.
 #ifdef __ANDROID__
-    const float default_jitter = BbSettings::Get().aa_mode == BbSettings::AaFsr3
+    const float default_jitter = BbSettings::Get().aa_mode == BbSettings::AaGsr2
                                      ? 0.0f : 1.0f / factor;
 #else
     const float default_jitter = 1.0f / factor;
@@ -856,14 +856,15 @@ void DriveAA::CreatePipeline() {
 }
 
 bool DriveAA::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool dlss) {
-    const bool have_temporal =
 #ifdef __ANDROID__
-        bool(gsr2);
+    const bool use_gsr2 = !dlss && BbSettings::Get().aa_mode == BbSettings::AaGsr2;
+    const bool gsr_matches = bool(gsr2) == use_gsr2;
 #else
-        context != nullptr;
+    constexpr bool use_gsr2 = false, gsr_matches = true;
 #endif
+    const bool use_fsr31 = !dlss && !use_gsr2;
     if (ready && w == width && h == height && ow == out_width && oh == out_height &&
-        have_temporal == !dlss) {
+        gsr_matches && (context != nullptr) == use_fsr31) {
         return true;
     }
     scheduler.Finish();
@@ -881,7 +882,7 @@ bool DriveAA::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool dlss) {
     out_height = oh;
 #ifdef __ANDROID__
     gsr2.reset();
-    if (!dlss) {
+    if (use_gsr2) {
         try {
             gsr2 = std::make_unique<DriveGsr2>(instance, w, h, ow, oh);
         } catch (const std::exception& error) {
@@ -889,9 +890,8 @@ bool DriveAA::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool dlss) {
             return false;
         }
     }
-    constexpr const char* temporal_name = "GSR 2";
-#else
-    if (!dlss) {
+#endif
+    if (use_fsr31) {
         FfxVkPortableDeviceInfo device_info{};
         device_info.structSize = sizeof(device_info);
         device_info.instance = instance.GetInstance();
@@ -945,8 +945,7 @@ bool DriveAA::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool dlss) {
             return false;
         }
     }
-    constexpr const char* temporal_name = "FSR 3.1";
-#endif
+    const char* temporal_name = use_gsr2 ? "GSR 2" : "FSR 3.1";
     const auto device = instance.GetDevice();
     const auto allocator = instance.GetAllocator();
     const auto make = [&](VideoCore::UniqueImage& image, vk::UniqueImageView& view,
@@ -998,7 +997,7 @@ bool DriveAA::OnTaa(VideoCore::ImageId color_id, VideoCore::ImageId depth_id,
                    const DcInputs* dc_inputs, bool copy_only) {
     static int reported = 0;
 #ifdef __ANDROID__
-    const bool preserve_guest_temporal = BbSettings::Get().aa_mode == BbSettings::AaFsr3;
+    const bool preserve_guest_temporal = BbSettings::Get().aa_mode == BbSettings::AaGsr2;
 #else
     constexpr bool preserve_guest_temporal = false;
 #endif
@@ -1138,7 +1137,7 @@ bool DriveAA::WantsComposite(const VideoCore::Image& image, [[maybe_unused]] u64
 #ifdef __ANDROID__
     // The port's capture identifies the actual scene-to-display composite.
     // Other display draws can sample an HDR image of the same size.
-    if (BbSettings::Get().aa_mode == BbSettings::AaFsr3 && shader_hash != 0xcf007151) return false;
+    if (BbSettings::Get().aa_mode == BbSettings::AaGsr2 && shader_hash != 0xcf007151) return false;
 #endif
     return late_pending && image.info.size.width == late_width &&
            image.info.size.height == late_height &&
@@ -1599,8 +1598,8 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
             return;
         }
         dispatched = true;
-    } else {
 #ifdef __ANDROID__
+    } else if (gsr2) {
         using CaptureStage = AndroidGraphicsCapture::Stage;
         if (fsr_capture && fsr_capture->Reserve(CaptureStage::FsrInput)) {
             if (can_read_color) {
@@ -1641,7 +1640,9 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
                         upscale ? "scene-composite" : "native-aa",
                         reference_view != color_view ? "guest-taa" : "same-scene");
         }
-#else
+        dispatched = true;
+#endif
+    } else {
         FfxVkPortableUpscaleDispatchInfo info{};
         info.structSize = sizeof(info);
         info.commandBuffer = cmdbuf;
@@ -1694,12 +1695,47 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
             BbSettings::Get().aa_failed = true;
             return;
         }
+#ifdef __ANDROID__
+        using CaptureStage = AndroidGraphicsCapture::Stage;
+        if (fsr_capture && fsr_capture->Reserve(CaptureStage::FsrInput)) {
+            if (can_read_color) {
+                fsr_capture->Read(CaptureStage::FsrInput, instance, scheduler, cmdbuf, color.GetImage(),
+                                  vk::ImageLayout::eGeneral, color_format, {w, h},
+                                  "FSR 3.1 color before reconstruction");
+                barrier(color.GetImage(), vk::ImageLayout::eGeneral,
+                        vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead,
+                        vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
+            } else {
+                fsr_capture->Skip(CaptureStage::FsrInput, "scene image cannot be copied to a buffer");
+            }
+        }
+        const auto timing = scheduler.BeginTemporalTiming(Scheduler::SampledWork::Fsr31Dispatch);
+#endif
         const auto recorded = ffxVkPortableUpscaleContextRecordDispatch(context, &info);
+#ifdef __ANDROID__
+        if (timing) scheduler.EndTemporalTiming(*timing);
+#endif
         if (recorded != FFX_VK_PORTABLE_OK) {
-            std::printf("FSR 3.1 dispatch failed: %s (%d)\n", PortableResultName(recorded), int(recorded));
+            std::printf("GPU_FSR31 dispatch failed: %s (%d)\n", PortableResultName(recorded), int(recorded));
             failed = true;
             BbSettings::Get().aa_failed = true;
             return;
+        }
+#ifdef __ANDROID__
+        if (fsr_capture && fsr_capture->Reserve(CaptureStage::FsrOutput)) {
+            const vk::Image result{result_image};
+            barrier(result, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
+                    vk::AccessFlagBits2::eShaderWrite, vk::PipelineStageFlagBits2::eTransfer,
+                    vk::AccessFlagBits2::eTransferRead);
+            fsr_capture->Read(CaptureStage::FsrOutput, instance, scheduler, cmdbuf, result,
+                              vk::ImageLayout::eGeneral, vk::Format::eR16G16B16A16Sfloat, {ow, oh},
+                              "FSR 3.1 reconstructed color before HUD");
+            barrier(result, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eTransfer,
+                    vk::AccessFlagBits2::eTransferRead, all, rw);
+        }
+        if (upscale_frame_id == 0) {
+            std::printf("GPU_FSR31 recorded render=%ux%u output=%ux%u motion=%s stage=%s\n", w, h, ow, oh,
+                        has_dc_inputs ? "game-temporal" : "camera", upscale ? "before-hud" : "native-aa");
         }
 #endif
         dispatched = true;

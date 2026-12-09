@@ -2899,8 +2899,8 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     // Only the two observed variants whose sole effect is a write to the
     // color image can be replaced by the upscale path's full-color copy.
     const bool replaceable_temporal = upscaler_temporal && main_temporal &&
-        // Android's AaFsr3 mode selects GSR2. It must retain the game's TAA.
-        BbSettings::Get().aa_mode != BbSettings::AaFsr3 &&
+        // GSR 2 uses the game's TAA as its reference during composition.
+        BbSettings::Get().aa_mode != BbSettings::AaGsr2 &&
         BbSettings::Get().upscaler.load(std::memory_order_relaxed) == BbSettings::UpscalerFsr3 &&
         !trace_temporal && !temporal_test && !FrameCapture::Active() &&
         cs_program.dim_x != 0 && cs_program.dim_y != 0 && cs_program.dim_z == 1 &&

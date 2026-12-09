@@ -21,7 +21,7 @@
     <string name="download_turnip">Download Turnip</string>
     <string name="import_driver">Add driver (.zip)</string>
     <string name="graphics">Graphics and performance</string>
-    <string name="performance_options">FPS, resolution and GSR 2</string>
+    <string name="performance_options">FPS, resolution and upscaling</string>
     <string name="configure_graphics">Configure graphics and performance</string>
     <string name="patches">Patches</string>
     <string name="configure_patches">Configure patches</string>
@@ -176,7 +176,7 @@
     <string name="photo_mode">Photo mode</string>
     <string name="next_launch">Changes take effect the next time you start the game.</string>
     <string name="save_render_failure">Could not save the rendering options</string>
-    <string name="select_fsr">Select GSR 2 mode</string>
+    <string name="select_fsr">Choose temporal reconstruction</string>
     <string name="game_output">Game output</string>
     <string name="output_hint">Image produced by the game. The screen surface may have a different size.</string>
     <string name="vrs_hint">Reduces shading on opaque track and reflection surfaces. Requires driver support.</string>
@@ -222,9 +222,9 @@
     <string name="available_fsr_performance">Performance</string>
     <string name="fps_variable_summary">%1$d FPS · variable pacing</string>
     <string name="frame_sizes">Internal %1$s · output %2$s</string>
-    <string name="fsr_frame_sizes">Internal set by GSR 2 preset · output %1$s</string>
+    <string name="fsr_frame_sizes">Preset render size · output %1$s</string>
     <string name="graphics_patches_info">Adjust game effects and the race profile.</string>
-    <string name="fsr_option">GSR 2 · %1$s</string>
+    <string name="fsr_option">%1$s · %2$s</string>
     <string name="vrs_geometry">VRS 2×2 on scene geometry (Adreno)</string>
     <string name="no_fps">FPS unavailable</string>
     <string name="measurement_failure">Measurement failed. Check the logs</string>
@@ -249,7 +249,7 @@
     <string name="group_geometry">Distant geometry</string>
     <string name="group_geometry_hint">Uses the original distant object culling to reduce rendering work.</string>
     <string name="group_photo_hint">Reduces photo mode processing and removes camera limits.</string>
-    <string name="group_fsr_hint">Changes apply the next time you start the game. GSR 2 keeps the blur data needed for reconstruction.</string>
+    <string name="group_fsr_hint">GSR 2 and FSR 3.1 keep the motion blur and depth of field passes.</string>
     <string name="screen_framing">Display framing</string>
     <string name="keep_aspect">Keep aspect ratio</string>
     <string name="keep_aspect_hint">Preserves the original image proportions.</string>
@@ -290,4 +290,9 @@
     <string name="open_license">Project license</string>
     <string name="open_third_party">Third-party notices</string>
     <string name="open_link">Open link</string>
+    <string name="hud_processor_load">CPU %1$s   ·   GPU %2$s</string>
+    <string name="hud_memory_usage">RAM %1$s</string>
+    <string name="hud_resources_accessibility">Game CPU %1$s. GPU %2$s. Game RAM %3$s.</string>
+    <string name="hud_gpu_estimate">GPU estimated from the game’s Vulkan queue.</string>
+    <string name="hud_game_performance">Game performance</string>
 </resources>

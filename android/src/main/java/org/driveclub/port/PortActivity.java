@@ -157,7 +157,7 @@ public final class PortActivity extends Activity {
         logo.setScaleType(ImageView.ScaleType.FIT_START);
         inset(logo, 20, 14);
         page.addView(logo, -1, dp(51));
-        TextView brand = text("DAEDALUS  /  EMULATOR", 12, WHITE, true);
+        TextView brand = text("DAEDALUS", 12, WHITE, true);
         brand.setLetterSpacing(.12f);
         brand.setPadding(dp(20), 0, dp(20), dp(9));
         page.addView(brand, -1, -2);
@@ -594,7 +594,6 @@ public final class PortActivity extends Activity {
         startActivity(new Intent(this, GameActivity.class).putExtra("prepared", prepared.toString())
                 .putExtra("base", library.folder(GameLibrary.BASE).toString())
                 .putExtra("update", library.effectiveUpdate().toString())
-                .putExtra("performance", preparedSettings.preparationKey())
                 .putExtra(GameLanguage.INTENT_KEY, GameLanguage.preference(this)));
     }
 

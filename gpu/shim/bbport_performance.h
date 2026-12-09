@@ -29,6 +29,9 @@ private:
 };
 
 void Reset();
+#ifdef __ANDROID__
+void SetDrawQueueLoad(double fraction);
+#endif
 void GameFramePresented(int width, int height, int output_width, int output_height);
 
 } // namespace BbPerformance

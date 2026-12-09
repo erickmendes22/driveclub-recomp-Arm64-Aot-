@@ -183,7 +183,8 @@ grep -Fq 'Aguardando frames do jogo' /tmp/launcher-window.xml
 adb exec-out screencap -p >out/launcher-preview/hud-compacto.png
 node 'Indicador Compacto; toque para detalhado' tap
 node 'Indicador Detalhado; toque para oculto'
-grep -Fq 'Limite configurado' /tmp/launcher-window.xml
+grep -Fq 'CPU do jogo' /tmp/launcher-window.xml
+grep -Fq 'RAM do jogo' /tmp/launcher-window.xml
 adb exec-out screencap -p >out/launcher-preview/hud-detalhado.png
 node 'Indicador Detalhado; toque para oculto' tap
 node 'Indicador Oculto; toque para compacto'

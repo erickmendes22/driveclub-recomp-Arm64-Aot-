@@ -32,8 +32,7 @@ public final class PerformanceHudTest extends InstrumentationTestCase {
         AtomicLong clock = new AtomicLong(1000);
         ui.onUi(() -> {
             android.content.Context localized = AppLanguage.wrap(getInstrumentation().getTargetContext());
-            PerformanceHud hud = new PerformanceHud(localized, input::get,
-                    new PerformanceSettings(PerformanceSettings.FIXED_60, 540, 720, true), clock::get);
+            PerformanceHud hud = new PerformanceHud(localized, input::get, clock::get);
             hud.refresh();
             assertTrue(hud.summary().contains("— FPS"));
             assertTrue(hud.summary().contains("Aguardando frames"));
@@ -44,13 +43,9 @@ public final class PerformanceHudTest extends InstrumentationTestCase {
             assertTrue(hud.summary().contains("33,6 ms entre frames"));
             assertEquals("Compact HUD keeps FPS and interval on one line, as in the other ports",
                     "30 FPS   33,6 ms", visibleText(hud));
-            assertTrue("The observed frame must not be replaced by the patch selection",
-                    hud.summary().contains("Quadro 1920 × 1080"));
-            assertTrue(hud.summary().contains("tela 2340 × 1080"));
-            assertTrue(hud.summary().contains("Interna selecionada 960 × 540"));
-            assertTrue(hud.summary().contains("Saída selecionada 1280 × 720"));
-            assertTrue(hud.summary().contains("RAM (RSS) 512 MiB"));
-            assertTrue(hud.summary().contains("Limite configurado 60 FPS"));
+            assertFalse(hud.summary().contains("1920 × 1080"));
+            assertFalse(hud.summary().contains("Limite configurado"));
+            assertFalse(hud.summary().contains("RAM"));
             clock.addAndGet(1200); hud.refresh();
             assertTrue("A frozen source must not keep displaying its previous FPS", hud.summary().contains("0,0 FPS"));
             assertTrue(hud.summary().contains("Sem frames há 1,2 s"));
@@ -59,10 +54,16 @@ public final class PerformanceHudTest extends InstrumentationTestCase {
             assertEquals("A stopped renderer must clear both visible measurements", "0 FPS   — ms", visibleText(hud));
             input.set(sample(32, 12.5, 80, 2, 1)); hud.refresh();
             assertTrue(hud.summary().contains("12,5 FPS"));
-            input.get()[7] = -1; input.get()[11] = 1000; hud.refresh();
-            assertTrue(hud.summary().contains("RAM (RSS) indisponível"));
-            assertTrue(hud.summary().contains("Limite configurado Livre"));
-            input.get()[0] = 2; hud.refresh();
+            hud.setMode(PerformanceSettings.HUD_DETAILED);
+            hud.refresh();
+            assertTrue(visibleText(hud).contains("CPU 36%   ·   GPU ~72%\nRAM 512 MiB"));
+            assertTrue(hud.summary().contains("GPU estimada pela fila Vulkan"));
+            assertFalse(hud.summary().contains("1920 × 1080"));
+            input.get()[8] = -1; input.get()[9] = Double.NaN; input.get()[11] = 0;
+            hud.refresh();
+            assertTrue(visibleText(hud).contains("CPU —   ·   GPU 72%\nRAM —"));
+            assertFalse(hud.summary().contains("GPU estimada"));
+            input.get()[0] = 3; hud.refresh();
             assertTrue("Unknown schemas must be distinguished from game startup", hud.summary().contains("FPS indisponível"));
             input.set(new double[]{1, 2, 60}); hud.refresh();
             assertTrue(hud.summary().contains("FPS indisponível"));
@@ -74,7 +75,7 @@ public final class PerformanceHudTest extends InstrumentationTestCase {
             PerformanceHud recovering = new PerformanceHud(localized, () -> {
                 if (unavailable.get()) throw new UnsatisfiedLinkError("instrumentation only");
                 return sample(80, 40, 25, 1, 1);
-            }, null, clock::get);
+            }, clock::get);
             recovering.setDiagnosticListener(diagnostics::add);
             recovering.refresh(); recovering.refresh();
             assertEquals("Native lookup errors must be visible, not an endless startup state",
@@ -220,7 +221,7 @@ public final class PerformanceHudTest extends InstrumentationTestCase {
     }
 
     private static double[] sample(long count, double fps, double meanMs, double age, int state) {
-        return new double[]{1, count, fps, meanMs, age, 1920, 1080, 512d * 1024 * 1024, state, 2340, 1080, 60};
+        return new double[]{2, count, fps, meanMs, age, 1920, 1080, state, 512d * 1024 * 1024, 36, 72, 1};
     }
     private static void waitUiDelay(long delayMs) throws Exception {
         CountDownLatch done = new CountDownLatch(1);

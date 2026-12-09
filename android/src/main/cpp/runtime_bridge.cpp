@@ -10,7 +10,10 @@ extern "C" void bbgpu_write_pgo();
 #include <jni.h>
 #include "vulkan_driver.h"
 #include "performance_options.h"
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <ctime>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -40,17 +43,15 @@ jobject files;
 jmethodID open_file, stat_file, list_files, resolve_file;
 jclass missing_file, denied_file;
 std::atomic<bool> started{false};
-std::atomic<int> configured_frame_cap{30};
 thread_local unsigned java_callback_depth;
 std::mutex screenshot_mutex;
 jobject screenshot_activity;
 jmethodID apply_screenshot_policy;
 
 int configure_performance(const std::string& prepared, jint fsr_mode) {
-    static constexpr const char* fsr_scales[] = {
-        "native", "native", "quality", "balanced", "performance"
-    };
-    if (fsr_mode < 0 || fsr_mode >= int(sizeof(fsr_scales) / sizeof(*fsr_scales))) return EINVAL;
+    static constexpr jint fsr_native_aa = 5;
+    static constexpr const char* scales[] = {"native", "native", "quality", "balanced", "performance"};
+    if (fsr_mode < 0 || fsr_mode > 8) return EINVAL;
     const std::string path = prepared + "/work/prep/android-options.txt";
     FILE* file = std::fopen(path.c_str(), "rb");
     if (!file) return errno;
@@ -62,13 +63,15 @@ int configure_performance(const std::string& prepared, jint fsr_mode) {
     if (failed) return EIO;
     if (!AndroidPerformance::Parse(std::string_view(data, size), options)) return EINVAL;
     if (fsr_mode != 0 && options.disable_motion_blur) {
-        std::puts("GPU_GSR2 disabled: the prepared executable disables motion blur and depth of field");
+        std::puts("GPU_TEMPORAL disabled: prepared profile removes motion blur and depth of field");
         fsr_mode = 0;
     }
-    if (setenv("BB_AA", fsr_mode ? "gsr2" : "off", 1) ||
-        setenv("BB_AA_SCALE", fsr_scales[fsr_mode], 1) ||
+    const char* temporal = fsr_mode == 0 ? "off" : fsr_mode >= fsr_native_aa ? "fsr3" : "gsr2";
+    const int scale = fsr_mode >= fsr_native_aa ? fsr_mode - fsr_native_aa + 1 : fsr_mode;
+    if (setenv("BB_AA", temporal, 1) ||
+        setenv("BB_AA_SCALE", scales[scale], 1) ||
         setenv("BB_UPSCALER", "none", 1) || setenv("BB_FRAME_GEN", "off", 1)) return errno;
-    std::printf("GPU_GSR2 mode=%s\n", fsr_mode ? fsr_scales[fsr_mode] : "off");
+    std::printf("GPU_TEMPORAL backend=%s mode=%s\n", temporal, fsr_mode ? scales[scale] : "off");
 #ifdef DRIVECLUB_ANDROID_AOT
     const auto effects = std::to_string(options.graphics_patches);
     const int flags = (options.disable_motion_blur ? 1 : 0) |
@@ -93,12 +96,11 @@ int configure_performance(const std::string& prepared, jint fsr_mode) {
         if (setenv("BB_RENDER_RES", options.RenderResolution().c_str(), 1) ||
             setenv("BB_OUTPUT_RES", options.OutputResolution().c_str(), 1)) return errno;
     } else if (unsetenv("BB_RENDER_RES") || unsetenv("BB_OUTPUT_RES")) return errno;
-    configured_frame_cap.store(options.FrameLimit(), std::memory_order_relaxed);
     std::printf("Android: applied performance profile: %s; cap=%d FPS; render=%s; output=%s; "
                 "motion blur/DOF=%s; photomode processing=%s; photomode camera=%s; requested present=%s\n",
                 options.frame_mode == 0 ? "original 30" : options.frame_mode == 1 ? "fixed 60" :
                 options.frame_mode == 3 ? "capped deltatime" : "unlocked deltatime (experimental)",
-                options.FrameLimit(), fsr_mode > 1 ? "GSR 2 preset" : options.RenderResolution().c_str(),
+                options.FrameLimit(), scale > 1 ? "temporal preset" : options.RenderResolution().c_str(),
                 options.OutputResolution().c_str(),
                 options.disable_motion_blur ? "off" : "original", options.disable_photomode_processing ? "off" : "original",
                 options.free_photomode_camera ? "unrestricted" : "original", options.PresentMode());
@@ -111,6 +113,39 @@ int configure_performance(const std::string& prepared, jint fsr_mode) {
     if (options.frame_mode == 2 || (options.frame_mode == 3 && options.variable_fps_limit >= 90))
         std::puts("Android: experimental high-FPS timing; camera and replay behavior requires device validation");
     return 0;
+}
+
+double game_cpu_percent() {
+    using Clock = std::chrono::steady_clock;
+    static const long cores = sysconf(_SC_NPROCESSORS_ONLN);
+    static thread_local Clock::time_point previous_wall{};
+    static thread_local double previous_cpu = -1;
+    timespec time{};
+    if (cores <= 0 || clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &time) != 0) return -1;
+    const auto now = Clock::now();
+    const double cpu = double(time.tv_sec) + double(time.tv_nsec) * 1e-9;
+    const double elapsed = std::chrono::duration<double>(now - previous_wall).count();
+    const double load = previous_cpu >= 0 && elapsed > 0 && elapsed <= 2.0
+                            ? std::clamp(100.0 * (cpu - previous_cpu) / (elapsed * cores), 0.0, 100.0)
+                            : -1.0;
+    previous_wall = now;
+    previous_cpu = cpu;
+    return load;
+}
+
+double kgsl_gpu_percent() {
+    // A denied sysfs node is common for unprivileged apps. Probe it only once.
+    static thread_local bool readable = true;
+    if (!readable) return -1;
+    FILE* file = std::fopen("/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage", "r");
+    if (!file) {
+        readable = false;
+        return -1;
+    }
+    unsigned percent{};
+    const bool valid = std::fscanf(file, "%u", &percent) == 1 && percent <= 100;
+    std::fclose(file);
+    return valid ? double(percent) : -1;
 }
 
 double resident_bytes() {
@@ -560,16 +595,20 @@ extern "C" JNIEXPORT void JNICALL Java_org_driveclub_port_GameActivity_inputNati
 }
 
 extern "C" JNIEXPORT jdoubleArray JNICALL Java_org_driveclub_port_GameActivity_performanceNative(
-        JNIEnv* env, jclass) {
+        JNIEnv* env, jclass, jboolean detailed) {
     BbGpuPerformance metrics{};
     bbgpu_performance_read(&metrics);
+    const double hardware_gpu = detailed ? kgsl_gpu_percent() : -1;
+    const double draw_load = detailed && hardware_gpu < 0 && metrics.state == 1
+                                 ? bbgpu_draw_queue_load() : -1;
     const jdouble values[] = {
-        1, static_cast<jdouble>(metrics.frame_count), metrics.fps, metrics.mean_frame_ms,
+        2, static_cast<jdouble>(metrics.frame_count), metrics.fps, metrics.mean_frame_ms,
         metrics.frame_age_ms, static_cast<jdouble>(metrics.frame_width),
-        static_cast<jdouble>(metrics.frame_height), resident_bytes(),
-        static_cast<jdouble>(metrics.state), static_cast<jdouble>(metrics.output_width),
-        static_cast<jdouble>(metrics.output_height),
-        static_cast<jdouble>(configured_frame_cap.load(std::memory_order_relaxed))
+        static_cast<jdouble>(metrics.frame_height), static_cast<jdouble>(metrics.state),
+        detailed ? resident_bytes() : -1,
+        detailed ? game_cpu_percent() : -1,
+        hardware_gpu >= 0 ? hardware_gpu : draw_load >= 0 ? draw_load * 100.0 : -1,
+        draw_load >= 0 ? 1.0 : 0.0
     };
     const auto result = env->NewDoubleArray(12);
     if (result) env->SetDoubleArrayRegion(result, 0, 12, values);

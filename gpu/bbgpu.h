@@ -68,6 +68,10 @@ typedef struct {
     int32_t state; /* 0 awaiting samples, 1 active, 2 no new frame for >= 1 s */
 } BbGpuPerformance;
 void bbgpu_performance_read(BbGpuPerformance *out);
+#ifdef __ANDROID__
+/* Fraction of wall time covered by completed draws, or -1 without Vulkan timing. */
+double bbgpu_draw_queue_load(void);
+#endif
 /* The last draws and dispatches recorded (shader hashes), for crash and freeze reports. */
 void bbgpu_print_recent_passes(void);
 /* BB_SHARED_LOG / BB_SHARED_PAD (gpu/shim/bbport_shared_log.cpp): wrapper for the call sites of the game's SystemShared

@@ -21,7 +21,7 @@
     <string name="download_turnip">Descargar Turnip</string>
     <string name="import_driver">Añadir controlador (.zip)</string>
     <string name="graphics">Gráficos y rendimiento</string>
-    <string name="performance_options">FPS, resolución y GSR 2</string>
+    <string name="performance_options">FPS, resolución y reescalado</string>
     <string name="configure_graphics">Configurar gráficos y rendimiento</string>
     <string name="patches">Parches</string>
     <string name="configure_patches">Configurar parches</string>
@@ -176,7 +176,7 @@
     <string name="photo_mode">Modo foto</string>
     <string name="next_launch">Los cambios se aplican al volver a iniciar el juego.</string>
     <string name="save_render_failure">No se pudieron guardar las opciones de renderizado</string>
-    <string name="select_fsr">Seleccionar modo GSR 2</string>
+    <string name="select_fsr">Elegir reconstrucción temporal</string>
     <string name="game_output">Salida del juego</string>
     <string name="output_hint">Imagen que produce el juego. La superficie de pantalla puede tener otro tamaño.</string>
     <string name="vrs_hint">Reduce el sombreado en las superficies opacas de la pista y los reflejos. Requiere un controlador compatible.</string>
@@ -222,9 +222,9 @@
     <string name="available_fsr_performance">Rendimiento</string>
     <string name="fps_variable_summary">%1$d FPS · ritmo variable</string>
     <string name="frame_sizes">Interna %1$s · salida %2$s</string>
-    <string name="fsr_frame_sizes">Interna según el preajuste de GSR 2 · salida %1$s</string>
+    <string name="fsr_frame_sizes">Interna según el ajuste · salida %1$s</string>
     <string name="graphics_patches_info">Ajusta los efectos del juego y el perfil de carrera.</string>
-    <string name="fsr_option">GSR 2 · %1$s</string>
+    <string name="fsr_option">%1$s · %2$s</string>
     <string name="vrs_geometry">VRS 2×2 en la geometría de la escena (Adreno)</string>
     <string name="no_fps">FPS no disponibles</string>
     <string name="measurement_failure">Falló la medición. Consulta los registros</string>
@@ -249,7 +249,7 @@
     <string name="group_geometry">Geometría lejana</string>
     <string name="group_geometry_hint">Usa la selección original de objetos lejanos para reducir el trabajo de renderizado.</string>
     <string name="group_photo_hint">Reduce el procesamiento del modo foto y quita los límites de la cámara.</string>
-    <string name="group_fsr_hint">Los cambios se aplican al volver a iniciar. GSR 2 conserva los datos de desenfoque necesarios para la reconstrucción.</string>
+    <string name="group_fsr_hint">GSR 2 y FSR 3.1 conservan los pases de desenfoque y profundidad de campo.</string>
     <string name="screen_framing">Pantalla y encuadre</string>
     <string name="keep_aspect">Conservar proporción</string>
     <string name="keep_aspect_hint">Conserva la proporción original de la imagen.</string>
@@ -290,4 +290,9 @@
     <string name="open_license">Licencia del proyecto</string>
     <string name="open_third_party">Avisos de terceros</string>
     <string name="open_link">Abrir enlace</string>
+    <string name="hud_processor_load">CPU %1$s   ·   GPU %2$s</string>
+    <string name="hud_memory_usage">RAM %1$s</string>
+    <string name="hud_resources_accessibility">CPU del juego %1$s. GPU %2$s. RAM del juego %3$s.</string>
+    <string name="hud_gpu_estimate">GPU estimada a partir de la cola Vulkan del juego.</string>
+    <string name="hud_game_performance">Rendimiento del juego</string>
 </resources>

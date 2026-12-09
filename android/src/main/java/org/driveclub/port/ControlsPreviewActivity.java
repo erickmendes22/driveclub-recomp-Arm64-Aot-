@@ -78,7 +78,7 @@ public final class ControlsPreviewActivity extends Activity {
         if (performancePreview) {
             hudToggle = new OverlayButton(this, "HUD", getString(R.string.change_hud));
             toolbar.addView(hudToggle);
-            performanceHud = new PerformanceHud(this, () -> performanceSource.sample(), PerformanceSettings.read(this));
+            performanceHud = new PerformanceHud(this, () -> performanceSource.sample());
             // A preview always opens visibly; it never rewrites the preference used in a game.
             performanceHud.setMode(PerformanceSettings.HUD_COMPACT);
             root.addView(performanceHud, new FrameLayout.LayoutParams(dp(152), -2, Gravity.TOP | Gravity.START));

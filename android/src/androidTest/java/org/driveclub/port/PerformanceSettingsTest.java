@@ -102,6 +102,14 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
         assertFalse(comparison.recordingAffinity);
         assertEquals(4, comparison.fsrMode);
         assertEquals(ArchiveQuality.MIRROR_LOD | ArchiveQuality.LOCAL_SPOTS, comparison.archivePatches);
+        PerformanceSettings.saveRenderOptions(context, new PerformanceSettings.RenderOptions(true, 5, true, true));
+        assertEquals(5, PerformanceSettings.readRenderOptions(context).fsrMode);
+        assertFalse(PerformanceSettings.readRenderOptions(context).fsrScalesScene());
+        assertFalse("FSR must retain motion blur/DOF even with an older saved preference",
+                PerformanceSettings.read(context).disableMotionBlur);
+        PerformanceSettings.saveRenderOptions(context, new PerformanceSettings.RenderOptions(true, 8, true, true));
+        assertEquals(8, PerformanceSettings.readRenderOptions(context).fsrMode);
+        assertTrue(PerformanceSettings.readRenderOptions(context).fsrScalesScene());
         assertEquals("An earlier preparation snapshot stays immutable", 1080, original.internalHeight);
         Path generation = generation();
         Files.write(generation.resolve("work/prep/android-options.txt"), selected.preparationKey().getBytes(StandardCharsets.US_ASCII));
@@ -244,14 +252,18 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
             assertEquals(4, internal.getCount()); assertEquals(2, output.getCount());
             internal.setSelection(1); output.setSelection(0);
             Spinner gsr = findDescription(root, activity.getString(R.string.select_fsr));
-            assertNotNull("The GSR 2 reconstruction selector must be present", gsr);
-            assertEquals("Selecionar modo GSR 2", gsr.getContentDescription().toString());
-            assertEquals(5, gsr.getCount());
+            assertNotNull("The temporal reconstruction selector must be present", gsr);
+            assertEquals("Selecionar reconstrução temporal", gsr.getContentDescription().toString());
+            assertEquals(9, gsr.getCount());
             assertEquals("Desativado", gsr.getItemAtPosition(0).toString());
             assertEquals("GSR 2 · AA nativo", gsr.getItemAtPosition(1).toString());
             assertEquals("GSR 2 · Qualidade", gsr.getItemAtPosition(2).toString());
             assertEquals("GSR 2 · Equilibrado", gsr.getItemAtPosition(3).toString());
             assertEquals("GSR 2 · Desempenho", gsr.getItemAtPosition(4).toString());
+            assertEquals("FSR 3.1 · AA nativo", gsr.getItemAtPosition(5).toString());
+            assertEquals("FSR 3.1 · Qualidade", gsr.getItemAtPosition(6).toString());
+            assertEquals("FSR 3.1 · Equilibrado", gsr.getItemAtPosition(7).toString());
+            assertEquals("FSR 3.1 · Desempenho", gsr.getItemAtPosition(8).toString());
             gsr.setSelection(0);
             formScroll.set(scrollAncestor(gsr));
             assertNotNull(formScroll.get());

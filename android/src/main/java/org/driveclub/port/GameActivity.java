@@ -34,7 +34,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private static native void adpfForegroundNative(boolean active);
     private static native void savePgoNative();
     private static native void inputNative(int buttons, float lx, float ly, float rx, float ry, float l2, float r2);
-    private static native double[] performanceNative();
+    private static native double[] performanceNative(boolean detailed);
     private static native void fillScreenNative(boolean enabled);
     private static native int graphicsCaptureNative(String archive);
     private static native void graphicsTrialNative(int mode);
@@ -93,10 +93,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         topParams.topMargin = dp(8); topParams.leftMargin = dp(12);
         root.addView(top, topParams);
 
-        PerformanceSettings selected = null;
-        try { selected = PerformanceSettings.parse(getIntent().getStringExtra("performance")); }
-        catch (java.io.IOException invalid) { /* The prepared generation is verified in the game worker. */ }
-        performanceHud = new PerformanceHud(this, () -> loaded && !ending ? performanceNative() : null, selected);
+        performanceHud = new PerformanceHud(this, () -> loaded && !ending
+                ? performanceNative(performanceHud.getMode() == PerformanceSettings.HUD_DETAILED) : null);
         performanceHud.setDiagnosticListener(message -> log.write("HUD", message));
         performanceHud.setMode(PerformanceSettings.readHudMode(this));
         root.addView(performanceHud, new FrameLayout.LayoutParams(dp(152), -2, Gravity.TOP | Gravity.START));
@@ -202,7 +200,6 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                 if (!prepared.startsWith(root) || !Files.isRegularFile(prepared.resolve("work/prep/boot-linked.bin")))
                     throw new java.io.IOException("Preparação local inválida");
                 PerformanceSettings applied = PerformanceSettings.readPrepared(prepared);
-                runOnUiThread(() -> performanceHud.setSettings(applied));
                 Path current = getFilesDir().toPath().resolve("driveclub-runtime.log");
                 if (Files.exists(current)) Files.move(current, getFilesDir().toPath().resolve("driveclub-runtime.previous.log"),
                         StandardCopyOption.REPLACE_EXISTING);

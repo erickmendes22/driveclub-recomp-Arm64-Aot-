@@ -22,7 +22,7 @@ enum DebugView : int { DebugNone = 0, DebugReactive = 1, DebugMotion = 2, DebugV
 /// Frame generation (vk_frame_generation.h): frames generated between two of the game's.
 enum FrameGen : int { FrameGenOff = 0, FrameGenFsr3 = 1, FrameGenDlss = 2, FrameGenCount };
 /// Anti-aliasing at the render resolution: the game's own, FSR 3.1, or DLSS (DLAA).
-enum Aa : int { AaOff = 0, AaFsr3 = 1, AaDlss = 2, AaCount };
+enum Aa : int { AaOff = 0, AaFsr3 = 1, AaDlss = 2, AaGsr2 = 3, AaCount };
 /// NVIDIA Reflex (vk_reflex.h): off, on, or on with Boost.
 enum Reflex : int { ReflexOff = 0, ReflexOn = 1, ReflexBoost = 2, ReflexCount };
 /// Upscaling with the anti-aliasing: render size to output size (Native, Quality 1.5x, Balanced 1.7x,

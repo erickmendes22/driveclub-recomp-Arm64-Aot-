@@ -506,6 +506,7 @@ void ReportDrawBudget(Scheduler& scheduler, u32 batch_limit,
     const double cpu_ms = CpuClockMs();
     const double thread_delta = cpu_ms >= 0 && previous_cpu_ms >= 0 ? cpu_ms - previous_cpu_ms : -1;
     const double gpu_ms = timing.available ? timing.gpu_span_ms - previous.gpu_span_ms : -1;
+    BbPerformance::SetDrawQueueLoad(gpu_ms > 0 ? gpu_ms / (seconds * 1000.0) : -1.0);
     std::printf("PERF_DRAW frames=%u interval=%.2f s source=%ux%u composed=%ux%u "
                 "pm4_cpu_ms/frame=%.2f pm4_submit_idle_ms/frame=%.2f "
                 "prepare_ms/frame=%.2f frame_lease_ms/frame=%.2f frames_ahead_ms/frame=%.2f "
@@ -612,9 +613,13 @@ void ReportDrawBudget(Scheduler& scheduler, u32 batch_limit,
     previous_vrs_draws = vrs_draws;
     previous_vrs_scaled_draws = vrs_scaled_draws;
     previous_vrs_scaled_candidates = vrs_scaled_candidates;
-    if (const u64 fsr_samples = samples(Work::Gsr2Dispatch)) {
+    if (const u64 gsr_samples = samples(Work::Gsr2Dispatch)) {
         std::printf("PERF_GSR2 frames=%u samples=%llu gpu_ms_per_sample=%.3f\n", frames,
-                    static_cast<unsigned long long>(fsr_samples), sample_ms(Work::Gsr2Dispatch));
+                    static_cast<unsigned long long>(gsr_samples), sample_ms(Work::Gsr2Dispatch));
+    }
+    if (const u64 fsr_samples = samples(Work::Fsr31Dispatch)) {
+        std::printf("PERF_FSR31 frames=%u samples=%llu gpu_ms_per_sample=%.3f\n", frames,
+                    static_cast<unsigned long long>(fsr_samples), sample_ms(Work::Fsr31Dispatch));
     }
     const u64 guest_temporal_samples = samples(Work::GuestTemporalDispatch);
     const u64 motion_prep_samples = samples(Work::FsrMotionPreparation);

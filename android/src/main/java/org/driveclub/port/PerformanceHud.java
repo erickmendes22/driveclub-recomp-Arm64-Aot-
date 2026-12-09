@@ -25,7 +25,6 @@ final class PerformanceHud extends LinearLayout {
     private final Source source;
     private final LongSupplier clock;
     private final TextView readout, details;
-    private PerformanceSettings settings;
     private int mode = PerformanceSettings.HUD_COMPACT;
     private boolean sampling;
     private Consumer<String> diagnostic = message -> {};
@@ -41,15 +40,14 @@ final class PerformanceHud extends LinearLayout {
         }
     };
 
-    PerformanceHud(Context context, Source source, PerformanceSettings settings) {
-        this(context, source, settings, SystemClock::uptimeMillis);
+    PerformanceHud(Context context, Source source) {
+        this(context, source, SystemClock::uptimeMillis);
     }
 
     /** The clock/source are injected only by instrumentation; production uses the JNI snapshot. */
-    PerformanceHud(Context context, Source source, PerformanceSettings settings, LongSupplier clock) {
+    PerformanceHud(Context context, Source source, LongSupplier clock) {
         super(context);
         this.source = source;
-        this.settings = settings;
         this.clock = clock;
         setOrientation(VERTICAL);
         setPadding(dp(8), dp(5), dp(8), dp(5));
@@ -83,10 +81,6 @@ final class PerformanceHud extends LinearLayout {
         return text;
     }
 
-    void setSettings(PerformanceSettings applied) {
-        settings = applied;
-    }
-
     void setDiagnosticListener(Consumer<String> listener) {
         diagnostic = listener == null ? message -> {} : listener;
     }
@@ -98,7 +92,10 @@ final class PerformanceHud extends LinearLayout {
         setVisibility(value == PerformanceSettings.HUD_HIDDEN ? GONE : VISIBLE);
         details.setVisibility(value == PerformanceSettings.HUD_DETAILED ? VISIBLE : GONE);
         handler.removeCallbacks(poll);
-        if (value != PerformanceSettings.HUD_HIDDEN && sampling && isAttachedToWindow()) handler.post(poll);
+        if (value != PerformanceSettings.HUD_HIDDEN && isAttachedToWindow()) {
+            if (sampling) handler.post(poll);
+            else refresh();
+        }
         requestLayout();
     }
 
@@ -194,32 +191,32 @@ final class PerformanceHud extends LinearLayout {
                 : stalled ? "0 FPS   — ms" : "— FPS   — ms";
         readout.setText(visible);
         readout.setTextColor(stalled || sourceFailure != null ? RED : WHITE);
-        String frame = size(snapshot.frameWidth, snapshot.frameHeight);
-        String surface = size(snapshot.outputWidth, snapshot.outputHeight);
-        String limit = snapshot.cap == 30 || snapshot.cap == 60 ? snapshot.cap + " FPS"
-                : snapshot.cap == 1000 ? "Livre" : settings == null ? "—" : settings.limitLabel() + " (selecionado)";
-        String memory = snapshot.residentBytes >= 0 ? memory(snapshot.residentBytes) : "indisponível";
-        String extra = "Quadro " + frame + " · tela " + surface
-                + "\nInterna selecionada " + (settings == null ? "—" : settings.internalLabel())
-                + "\nSaída selecionada " + (settings == null ? "—" : settings.outputLabel())
-                + "\nLimite configurado " + limit + "\nRAM (RSS) " + memory;
-        // Selected settings remain in the accessible summary; the visible readout
-        // stays focused on actual game frames, surface size and resident memory.
-        details.setText((!measured ? timing + "\n" : "")
-                + context.getString(R.string.frame_and_surface, frame, surface)
-                + "\nRAM " + memory + "   ·   " + limit);
-        spoken = "Desempenho do jogo. " + main + ". " + timing + ". " + extra
-                + ". RAM medida do processo; intervalo não representa tempo de CPU ou GPU.";
+        spoken = context.getString(R.string.hud_game_performance) + ". " + main + ". " + timing;
+        if (mode == PerformanceSettings.HUD_DETAILED) {
+            String cpu = percent(snapshot.cpuPercent);
+            boolean estimatedGpu = snapshot.gpuEstimated && measured && snapshot.gpuPercent >= 0;
+            String gpu = snapshot.gpuEstimated && !estimatedGpu ? "—"
+                    : (estimatedGpu ? "~" : "") + percent(snapshot.gpuPercent);
+            String memory = snapshot.residentBytes >= 0 ? memory(snapshot.residentBytes) : "—";
+            details.setText(context.getString(R.string.hud_processor_load, cpu, gpu) + "\n"
+                    + context.getString(R.string.hud_memory_usage, memory));
+            spoken += ". " + context.getString(R.string.hud_resources_accessibility, cpu, gpu, memory);
+            if (estimatedGpu) spoken += " " + context.getString(R.string.hud_gpu_estimate);
+        }
         setContentDescription(spoken);
         if (measured && !reportedFrames) {
             reportedFrames = true;
             diagnostic.accept(String.format(PT, "Recebendo frames reais: contador %d, %.1f FPS, %.1f ms, quadro %s",
-                    snapshot.frames, snapshot.fps, snapshot.meanMs, frame));
+                    snapshot.frames, snapshot.fps, snapshot.meanMs, size(snapshot.frameWidth, snapshot.frameHeight)));
         }
     }
 
     private static String size(int width, int height) {
         return width > 0 && height > 0 ? width + " × " + height : "—";
+    }
+
+    private static String percent(double value) {
+        return value >= 0 ? String.format(PT, "%.0f%%", value) : "—";
     }
 
     private static String memory(double bytes) {
@@ -235,24 +232,30 @@ final class PerformanceHud extends LinearLayout {
         boolean valid;
         long frames;
         double fps, meanMs = -1, ageMs = -1, residentBytes = -1;
-        int frameWidth, frameHeight, outputWidth, outputHeight, cap, state;
+        double cpuPercent = -1, gpuPercent = -1;
+        boolean gpuEstimated;
+        int frameWidth, frameHeight, state;
         static Snapshot unavailable() { return new Snapshot(); }
         static Snapshot read(double[] values) {
             Snapshot s = new Snapshot();
-            if (values == null || values.length < 12 || values[0] != 1
+            if (values == null || values.length < 12 || values[0] != 2
                     || !Double.isFinite(values[1]) || values[1] < 0
                     || !Double.isFinite(values[2]) || values[2] < 0
                     || !Double.isFinite(values[3]) || values[3] < -1
                     || !Double.isFinite(values[4]) || values[4] < -1
-                    || values[8] < 0 || values[8] > 2 || !Double.isFinite(values[8])) return s;
+                    || values[7] < 0 || values[7] > 2 || !Double.isFinite(values[7])) return s;
             s.valid = true;
             s.frames = (long) values[1]; s.fps = values[2]; s.meanMs = values[3]; s.ageMs = values[4];
             s.frameWidth = dimension(values[5]); s.frameHeight = dimension(values[6]);
-            s.residentBytes = Double.isFinite(values[7]) && values[7] >= 0 ? values[7] : -1;
-            s.state = (int) values[8];
-            s.outputWidth = dimension(values[9]); s.outputHeight = dimension(values[10]);
-            s.cap = (int) values[11];
+            s.state = (int) values[7];
+            s.residentBytes = Double.isFinite(values[8]) && values[8] >= 0 ? values[8] : -1;
+            s.cpuPercent = validPercent(values[9]);
+            s.gpuPercent = validPercent(values[10]);
+            s.gpuEstimated = values[11] == 1;
             return s;
+        }
+        private static double validPercent(double value) {
+            return value >= 0 && value <= 100 ? value : -1;
         }
         private static int dimension(double value) {
             return Double.isFinite(value) && value > 0 && value <= 32768 ? (int) value : 0;

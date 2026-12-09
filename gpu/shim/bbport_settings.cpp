@@ -69,13 +69,11 @@ void Set(Values& v, const std::string& key, const std::string& value) {
             }
         }
     } else if (key == "aa") {
-#ifdef __ANDROID__
-        const std::string_view mode = value == "fsr3" ? std::string_view("gsr2") : std::string_view(value);
-#else
-        const std::string_view mode = value;
-#endif
         for (int a = 0; a < AaCount; ++a) {
-            if (mode == AaName(a)) {
+#ifndef __ANDROID__
+            if (a == AaGsr2) continue;
+#endif
+            if (value == AaName(a)) {
                 v.aa_mode = a;
             }
         }
@@ -362,11 +360,7 @@ const char* FrameGenName(int frame_gen) {
 }
 
 const char* AaName(int aa) {
-#ifdef __ANDROID__
-    static constexpr const char* names[AaCount] = {"off", "gsr2", "dlss"};
-#else
-    static constexpr const char* names[AaCount] = {"off", "fsr3", "dlss"};
-#endif
+    static constexpr const char* names[AaCount] = {"off", "fsr3", "dlss", "gsr2"};
     return names[std::clamp(aa, 0, AaCount - 1)];
 }
 

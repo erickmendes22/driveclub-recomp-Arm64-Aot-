@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "bbport_performance.h"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 
 namespace BbPerformance {
 namespace {
 Tracker tracker;
+#ifdef __ANDROID__
+std::atomic<int> draw_load_permille{-1};
+#endif
 std::int64_t NowNs() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -81,7 +85,18 @@ BbGpuPerformance Tracker::Read(std::int64_t now_ns) const {
     return value;
 }
 
-void Reset() { tracker.Reset(); }
+void Reset() {
+    tracker.Reset();
+#ifdef __ANDROID__
+    SetDrawQueueLoad(-1);
+#endif
+}
+#ifdef __ANDROID__
+void SetDrawQueueLoad(double fraction) {
+    const int permille = fraction >= 0 ? int(std::min(fraction, 1.0) * 1000.0) : -1;
+    draw_load_permille.store(permille, std::memory_order_relaxed);
+}
+#endif
 void GameFramePresented(int width, int height, int output_width, int output_height) {
     tracker.Present(NowNs(), width, height, output_width, output_height);
 }
@@ -90,3 +105,10 @@ void GameFramePresented(int width, int height, int output_width, int output_heig
 extern "C" void bbgpu_performance_read(BbGpuPerformance* out) {
     if (out) *out = BbPerformance::tracker.Read(BbPerformance::NowNs());
 }
+
+#ifdef __ANDROID__
+extern "C" double bbgpu_draw_queue_load() {
+    const auto permille = BbPerformance::draw_load_permille.load(std::memory_order_relaxed);
+    return permille < 0 ? -1.0 : permille / 1000.0;
+}
+#endif
