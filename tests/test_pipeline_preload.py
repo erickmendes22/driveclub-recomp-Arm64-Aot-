@@ -112,6 +112,10 @@ namespace fmt { template <typename... T> std::string format(T&&...) { return {};
 u64 XXH3_64bits(const void*, size_t) { return 123; }
 unsigned compilations{};
 vk::ShaderModule CompileSPV(const std::vector<u32>&, unsigned) { return ++compilations; }
+vk::ShaderModule CompileGuestSPV(const std::vector<u32>& code, const auto& instance,
+                               const Shader::Info&, const Shader::RuntimeInfo&) {
+    return CompileSPV(code, instance.GetDevice());
+}
 bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
     std::optional<Shader::Gcn::FetchShaderData>&, Shader::StageSpecialization& spec, u64& hash) {
     info = ar.info;
