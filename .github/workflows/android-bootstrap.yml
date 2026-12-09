@@ -84,6 +84,7 @@ permissions:
   contents: read
 jobs:
   apk:
+    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '[launcher-only]')
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -388,6 +389,7 @@ jobs:
           path: out/build-logs/
 
   rendering-sync:
+    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '[launcher-only]')
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -434,6 +436,19 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - name: Verify launcher-only changes preserve the previously built APK
+        if: github.event_name == 'push' && contains(github.event.head_commit.message, '[launcher-only]')
+        env:
+          PREVIOUS_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "$PREVIOUS_SHA"
+          git diff --name-only "$PREVIOUS_SHA" HEAD > /tmp/launcher-only-changes.txt
+          cat /tmp/launcher-only-changes.txt
+          if grep -Ev '^(android/src/androidTest/|android/smoke-launcher\.sh$|\.github/workflows/android-bootstrap\.yml$)' /tmp/launcher-only-changes.txt; then
+            echo 'A production change requires the full Android build.' >&2
+            exit 1
+          fi
       - uses: actions/setup-java@v4
         with:
           distribution: temurin

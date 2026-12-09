@@ -32,9 +32,13 @@ adb install -r android/build/outputs/apk/debug/*.apk
 adb install -r android/build/outputs/apk/androidTest/debug/*.apk
 adb shell wm size 1080x2160
 adb shell wm density 420
+# The OS first-use immersive tutorial is not part of the launcher UI and
+# can obscure the focus-sensitive landscape instrumentation. Acknowledge
+# it on the disposable CI emulator before starting any tests.
+adb shell settings put secure immersive_mode_confirmations confirmed
 "$adb_binary" logcat -v threadtime DriveclubControlsTest:I '*:S' >out/launcher-preview/control-test-phases.txt 2>&1 &
 controls_log_pid=$!
-phase 'Running twenty-five Android integration tests (180-second deadline)'
+phase 'Running Android integration tests (180-second deadline)'
 timeout --foreground 180s "$adb_binary" shell am instrument -w -r org.driveclub.port.test/android.test.InstrumentationTestRunner \
     | tee out/launcher-preview/instrumentation.txt
 grep -Eq '^OK \([1-9][0-9]* tests?\)[[:space:]]*$' out/launcher-preview/instrumentation.txt

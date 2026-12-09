@@ -93,8 +93,36 @@ public final class RacingControlsTest extends InstrumentationTestCase {
             readinessObserver.addOnWindowFocusChangeListener(focusListener);
             view.postInvalidateOnAnimation();
         });
-        assertTrue("The real controls must have a focused landscape frame within 20 seconds",
-                   laidOut.await(LANDSCAPE_TIMEOUT_MS, TimeUnit.MILLISECONDS));
+        // A window can lose and regain focus during rotation without another
+        // traversal being scheduled. Keep requesting real frames, and rebind if
+        // the view's observer changes when the surface is reattached.
+        long deadline = SystemClock.uptimeMillis() + LANDSCAPE_TIMEOUT_MS;
+        boolean ready = false;
+        while (SystemClock.uptimeMillis() < deadline) {
+            if (laidOut.await(100, TimeUnit.MILLISECONDS)) { ready = true; break; }
+            onUi(() -> {
+                ViewTreeObserver live = controls.getViewTreeObserver();
+                if (live != readinessObserver && live.isAlive()) {
+                    if (readinessObserver != null && readinessObserver.isAlive()) {
+                        readinessObserver.removeOnPreDrawListener(readinessListener);
+                        readinessObserver.removeOnWindowFocusChangeListener(focusListener);
+                    }
+                    readinessObserver = live;
+                    live.addOnPreDrawListener(readinessListener);
+                    live.addOnWindowFocusChangeListener(focusListener);
+                }
+                controls.postInvalidateOnAnimation();
+            });
+        }
+        if (!ready) {
+            onUi(() -> phase("readiness timeout: focus=" + controls.hasWindowFocus()
+                    + " attached=" + controls.isAttachedToWindow()
+                    + " laidOut=" + controls.isLaidOut()
+                    + " pendingLayout=" + controls.isLayoutRequested()
+                    + " size=" + controls.getWidth() + "x" + controls.getHeight()
+                    + " finishing=" + activity.isFinishing()));
+        }
+        assertTrue("The real controls must have a focused landscape frame within 20 seconds", ready);
         onUi(() -> {
             removeReadinessListeners(controls);
             assertTrue("The real controls must be laid out", controls.getWidth() > controls.getHeight() && controls.getHeight() > 0);
