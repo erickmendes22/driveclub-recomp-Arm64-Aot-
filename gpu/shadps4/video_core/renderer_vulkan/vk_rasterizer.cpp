@@ -2404,13 +2404,19 @@ void Rasterizer::FlushLongBatch() {
     }();
     const bool can_extend = extend_batch && batch_at_render_boundary &&
                             interval == draw_batch_limit && interval == 256;
-    const bool open_pass = scheduler.HasOpenRendering();
-    // Check the previous submission only at the soft threshold. If the GPU
-    // has already drained its work, submit promptly rather than starve it.
-    const bool previous_busy = can_extend && open_pass && batch_draws == interval &&
+    const auto* pass = scheduler.OpenRenderState();
+    const bool open_pass = pass != nullptr;
+    const bool heavy_mrt = pass && GraphicsCompat::HeavyMrtBatch(
+        pass->width, pass->height, pass->num_color_attachments) &&
+        std::ranges::all_of(std::span{pass->color_attachments}.first(3),
+                           [](const auto& color) { return bool(color.image_view); });
+    // Recheck GPU progress at both thresholds. Only the measured MRT passes
+    // may continue beyond 384, and ordinary passes retain the old hard cap.
+    const bool check_busy = batch_draws == interval || (heavy_mrt && batch_draws == 384);
+    const bool previous_busy = can_extend && open_pass && check_busy &&
                                tick > 1 && !scheduler.IsFree(tick - 1);
     if (GraphicsCompat::ExtendDrawBatch(interval, batch_draws, can_extend, open_pass,
-                                        previous_busy)) {
+                                        previous_busy, heavy_mrt)) {
         if (batch_draws == interval) {
             BbAndroidPerf::draw_batch_extensions.fetch_add(1, std::memory_order_relaxed);
         }
@@ -2737,6 +2743,15 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
             return false;
         }
         const auto& size = texture_cache.GetImage(bound_images[0]).info.size;
+        if (upscaler_temporal) {
+            // Match the actual color, depth and output accepted by OnTaa.
+            // The overlay extent can belong to a different pass during racing.
+            const auto& depth = texture_cache.GetImage(fg_depth).info.size;
+            const auto& output = texture_cache.GetImage(bound_images[aa_out]);
+            return size.width == depth.width && size.height == depth.height &&
+                   size.width == output.info.size.width && size.height == output.info.size.height &&
+                   bool(output.usage_flags & vk::ImageUsageFlagBits::eStorage);
+        }
         return size.width == BbFrame::scene_w.load(std::memory_order_relaxed) &&
                size.height == BbFrame::scene_h.load(std::memory_order_relaxed);
     }();

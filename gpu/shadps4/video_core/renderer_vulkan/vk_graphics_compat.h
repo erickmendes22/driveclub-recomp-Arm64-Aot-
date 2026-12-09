@@ -33,11 +33,25 @@ constexpr std::uint32_t DefaultDrawBatch(std::string_view model, bool android = 
     return android && model == "Adreno (TM) 840" ? 256 : ReferenceDrawBatch;
 }
 // Extend only the measured Adreno default, never the reference or an explicit override.
-// The first decision requires outstanding GPU work; once extended, the hard cap is fixed.
+// The first decision requires outstanding GPU work. For the two expensive
+// three-target G-buffers, recheck at 384 before allowing a second extension.
+constexpr bool HeavyMrtBatch(unsigned width, unsigned height, unsigned colors) {
+    return colors == 3 && ((width == 768 && height == 512) ||
+                           (width == 640 && height == 360));
+}
 constexpr bool ExtendDrawBatch(std::uint32_t soft, std::uint32_t draws, bool enabled,
-                               bool open_pass, bool previous_submit_busy) {
-    return enabled && open_pass && soft == 256 && draws >= soft &&
-           draws < soft + soft / 2 && (draws > soft || previous_submit_busy);
+                               bool open_pass, bool previous_submit_busy,
+                               bool heavy_mrt = false) {
+    if (!enabled || !open_pass || soft != 256 || draws < soft) {
+        return false;
+    }
+    if (draws == soft) {
+        return previous_submit_busy;
+    }
+    if (draws < 384) {
+        return true;
+    }
+    return heavy_mrt && draws < 512 && (draws > 384 || previous_submit_busy);
 }
 struct CompositionViewport {
     std::uint32_t width, height;

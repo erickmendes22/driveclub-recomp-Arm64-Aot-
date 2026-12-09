@@ -37,6 +37,10 @@ void FlushBatch();
 /// has finished.
 void WaitAsync();
 
+/// Helps one already-issued asynchronous copy without draining the whole pool.
+/// Returns false when no queued copy is available.
+bool TryRunOne();
+
 /// Starts the calling thread's batch and runs `callback` once every task passed to Async() so
 /// far has finished (at once when none is pending), on whichever thread finishes last.
 /// Callbacks run in the order they were registered.

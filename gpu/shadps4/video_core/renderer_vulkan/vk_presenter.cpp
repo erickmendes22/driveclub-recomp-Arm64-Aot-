@@ -563,7 +563,7 @@ void ReportDrawBudget(Scheduler& scheduler, u32 batch_limit,
     };
     std::printf("PERF_GPU_BATCH frames=%u extended_batches=%llu soft_limit=%u maximum_extension_limit=%u\n",
                 frames, take(BbAndroidPerf::draw_batch_extensions), batch_limit,
-                batch_limit == 256 ? 384u : batch_limit);
+                batch_limit == 256 ? 512u : batch_limit);
     std::printf("PERF_DEPTH_ATLAS frames=%u candidates=%llu partial_passes=%llu "
                 "full_area_reopens=%llu pixels_excluded=%llu fragment_binds_elided=%llu\n", frames,
                 take(BbAndroidPerf::depth_atlas_area_candidates),

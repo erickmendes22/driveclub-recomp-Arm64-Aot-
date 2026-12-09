@@ -25,6 +25,17 @@ static_assert(!ExtendDrawBatch(256, 256, true, true, false)); // GPU starved
 static_assert(ExtendDrawBatch(256, 256, true, true, true));
 static_assert(ExtendDrawBatch(256, 383, true, true, false));
 static_assert(!ExtendDrawBatch(256, 384, true, true, true));
+static_assert(HeavyMrtBatch(768, 512, 3));
+static_assert(HeavyMrtBatch(640, 360, 3));
+static_assert(!HeavyMrtBatch(768, 512, 2));
+static_assert(!HeavyMrtBatch(1280, 720, 3));
+static_assert(!ExtendDrawBatch(256, 256, true, true, false, true));
+static_assert(!ExtendDrawBatch(256, 384, true, true, false, true));
+static_assert(ExtendDrawBatch(256, 384, true, true, true, true));
+static_assert(ExtendDrawBatch(256, 511, true, true, false, true));
+static_assert(!ExtendDrawBatch(256, 512, true, true, true, true));
+static_assert(!ExtendDrawBatch(256, 400, true, false, true, true));
+static_assert(!ExtendDrawBatch(256, 400, false, true, true, true));
 static_assert(!ExtendDrawBatch(256, 256, true, false, true));
 static_assert(!ExtendDrawBatch(256, 256, false, true, true));
 static_assert(!ExtendDrawBatch(96, 96, true, true, true));

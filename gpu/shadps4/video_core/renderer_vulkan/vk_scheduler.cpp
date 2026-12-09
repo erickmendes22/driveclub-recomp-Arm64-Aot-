@@ -680,7 +680,12 @@ void Scheduler::WaitHostCopies() {
         if constexpr (BB_DIAGNOSTICS) BbStats::host_copy_waits.fetch_add(1, std::memory_order_relaxed);
         KickRecording(true);
         while (host_copies_done.load(std::memory_order_acquire) < host_copies_issued) {
-            std::this_thread::yield();
+            // The recorder is completing its ordered copies. Help the copy pool
+            // concurrently instead of leaving stage B idle until the recorder
+            // catches up. Do not change the guest-visible publication barrier.
+            if (!BbCopy::TryRunOne()) {
+                std::this_thread::yield();
+            }
         }
     }
     BbStats::WaitTimer timer{BbStats::copy_threads_wait_ns};

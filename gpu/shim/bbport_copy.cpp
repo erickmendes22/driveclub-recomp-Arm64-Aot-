@@ -56,6 +56,7 @@ public:
             const u64 epoch = epoch_base + epochs.size() - 1;
             ++epochs.back().pending;
             ++pending;
+            idle.store(false, std::memory_order_release);
             async_tasks.push_back({std::move(task), epoch});
         }
         cv.notify_one();
@@ -66,6 +67,7 @@ public:
             std::unique_lock lk{mutex};
             if (epochs.size() > 1 || epochs.back().pending != 0 || draining) {
                 // Runs once every copy issued so far is done, in order with earlier ones.
+                idle.store(false, std::memory_order_release);
                 epochs.back().callbacks.push_back(std::move(callback));
                 epochs.emplace_back();
                 return;
@@ -74,7 +76,29 @@ public:
         callback();
     }
 
+    bool TryRunOne() {
+        if (idle.load(std::memory_order_acquire)) {
+            return false;
+        }
+        Task task;
+        {
+            std::scoped_lock lk{mutex};
+            if (async_tasks.empty()) {
+                return false;
+            }
+            task = std::move(async_tasks.front());
+            async_tasks.pop_front();
+        }
+        RunAsync(task);
+        return true;
+    }
+
     void WaitAll() {
+        // The common empty-pool case needs no mutex. Complete publishes idle
+        // only after all preceding copies and their callbacks have finished.
+        if (idle.load(std::memory_order_acquire)) {
+            return;
+        }
         // The waiting thread helps instead of only spinning.
         while (true) {
             Task task;
@@ -172,6 +196,7 @@ private:
             lk.lock();
         }
         draining = false;
+        idle.store(pending == 0 && epochs.size() == 1, std::memory_order_release);
     }
 
     static void Work(Job& job) {
@@ -222,6 +247,7 @@ private:
     u64 epoch_base = 0;       ///< epoch number of epochs.front()
     std::size_t pending = 0;
     bool draining = false;
+    std::atomic<bool> idle{true};
 };
 
 Pool& GetPool() {
@@ -280,6 +306,10 @@ void QueueCopy(const Item& item) {
 void AfterCopies(std::function<void()> callback) {
     FlushBatch();
     GetPool().AfterCopies(std::move(callback));
+}
+
+bool TryRunOne() {
+    return GetPool().TryRunOne();
 }
 
 void WaitAsync() {
