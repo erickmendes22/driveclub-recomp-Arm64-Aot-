@@ -205,7 +205,8 @@ public final class PortActivity extends Activity {
         inset(box, 16, 12);
         GradientDrawable panel = new GradientDrawable();
         panel.setColor(PANEL);
-        panel.setCornerRadius(dp(12));
+        panel.setCornerRadius(dp(16));
+        panel.setStroke(dp(1), 0xff30313d);
         box.setBackground(panel);
         LinearLayout.LayoutParams spacing = new LinearLayout.LayoutParams(-1, -2);
         spacing.bottomMargin = dp(10);
@@ -218,12 +219,31 @@ public final class PortActivity extends Activity {
         Button button = new Button(this, null, android.R.attr.borderlessButtonStyle);
         button.setAllCaps(false);
         button.setText(label);
-        button.setTextColor(RED);
+        button.setTextColor(WHITE);
         button.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        button.setPadding(0, 0, 0, 0);
+        button.setPadding(dp(14), dp(8), dp(14), dp(8));
         button.setMinHeight(dp(48));
+        button.setStateListAnimator(null);
+        button.setBackground(actionBackground(0xff292b37));
         button.setOnClickListener(v -> callback.run());
-        box.addView(button);
+        LinearLayout.LayoutParams row = new LinearLayout.LayoutParams(-1, -2);
+        row.topMargin = dp(7);
+        box.addView(button, row);
+        return button;
+    }
+
+    private android.graphics.drawable.Drawable actionBackground(int color) {
+        GradientDrawable surface = new GradientDrawable();
+        surface.setColor(color);
+        surface.setCornerRadius(dp(10));
+        return new android.graphics.drawable.RippleDrawable(
+                android.content.res.ColorStateList.valueOf(0x38ffffff), surface, null);
+    }
+
+    private Button primaryAction(LinearLayout box, String label, Runnable callback) {
+        Button button = action(box, label, callback);
+        button.setTypeface(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD);
+        button.setBackground(actionBackground(0xffb82440));
         return button;
     }
 
@@ -319,7 +339,7 @@ public final class PortActivity extends Activity {
                 LinearLayout launch = card(getString(R.string.play));
                 if (executableVersion != null && !executableVersion.isEmpty())
                     launch.addView(text(getString(R.string.verified_eboot, executableVersion), 14, MUTED, false));
-                play = action(launch, getString(R.string.start_game), this::startGame);
+                play = primaryAction(launch, getString(R.string.start_game), this::startGame);
                 Switch direct = new Switch(this);
                 direct.setText(R.string.direct_launch);
                 direct.setMinHeight(dp(48));
@@ -336,7 +356,7 @@ public final class PortActivity extends Activity {
             if (base != null) game.addView(text(packageLocation(base), 14, MUTED, false));
             sourceActions.add(action(game, base == null ? getString(R.string.choose_game_folder) : getString(R.string.change_game_folder),
                     () -> pickGameFolder(BASE)));
-            installButton = action(game, getString(R.string.install_base_pkg), this::chooseBaseInstallFolder);
+            installButton = primaryAction(game, getString(R.string.install_base_pkg), this::chooseBaseInstallFolder);
 
             boolean needsUpdate = base != null && !preparing && prepared == null;
             if (needsUpdate || library.folder(GameLibrary.UPDATE) != null) {
@@ -345,7 +365,7 @@ public final class PortActivity extends Activity {
                     if (executableVersion != null && !executableVersion.isEmpty()
                             && !LocalGame.SUPPORTED_VERSION.equals(executableVersion))
                         updates.addView(text(getString(R.string.update_required), 14, MUTED, false));
-                    updateButton = action(updates, getString(R.string.update_game_pkg), () -> pickPackage(UPDATE_PKG));
+                    updateButton = primaryAction(updates, getString(R.string.update_game_pkg), () -> pickPackage(UPDATE_PKG));
                     sourceActions.add(action(updates, getString(R.string.existing_update_folder), () -> pickGameFolder(UPDATE)));
                 }
                 if (library.folder(GameLibrary.UPDATE) != null)
@@ -739,7 +759,7 @@ public final class PortActivity extends Activity {
     private void choosePerformance(boolean patches) {
         if (preparing || packageBusy) return;
         PerformanceSettings current = PerformanceSettings.read(this);
-        PerformanceSettingsDialog.create(this, current, selected -> {
+        PerformanceSettingsDialog.Apply apply = selected -> {
             if (preparing || packageBusy) { notice(getString(R.string.available_fsr_performance), "Aguarde a operação atual terminar."); return; }
             if (current.samePatches(selected)) { body(); return; }
             try {
@@ -750,7 +770,9 @@ public final class PortActivity extends Activity {
                 body();
                 prepareLocal(false);
             } catch (IOException error) { notice(getString(R.string.available_fsr_performance), error.getMessage()); }
-        }, patches).show();
+        };
+        (patches ? PatchSettingsDialog.create(this, current, apply)
+                : PerformanceSettingsDialog.create(this, current, apply)).show();
     }
 
     private void inspectPackage(Uri uri, boolean update) {

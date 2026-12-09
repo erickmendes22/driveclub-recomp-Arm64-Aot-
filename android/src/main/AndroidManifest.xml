@@ -2,7 +2,7 @@
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
-    <application android:label="${driveclubLabel}" android:icon="@drawable/driveclub_icon" android:theme="@android:style/Theme.Material.NoActionBar" android:allowBackup="false">
+    <application android:label="${driveclubLabel}" android:icon="@drawable/driveclub_icon" android:theme="@style/Theme.Driveclub" android:allowBackup="false">
         <activity android:name=".PortActivity" android:exported="true" android:launchMode="singleTask"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|density|uiMode">
             <intent-filter>

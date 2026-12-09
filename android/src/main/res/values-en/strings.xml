@@ -240,4 +240,14 @@
     <string name="preview_control_header">CONTROL TEST</string>
     <string name="preview_idle">No buttons pressed</string>
     <string name="change_hud">Change performance HUD</string>
+    <string name="group_shadows">Shadows</string>
+    <string name="group_shadows_hint">Reduces small shadows and uses lighter filtering and fewer shadow-casting lights where the race profile supports them.</string>
+    <string name="group_reflections">Reflections</string>
+    <string name="group_reflections_hint">Disables SSR, alternates updates for small objects and reduces mirror detail.</string>
+    <string name="group_effects">Post-processing</string>
+    <string name="group_effects_hint">Reduces blur, heat haze, extra FXAA, lens dust and ambient occlusion volumes.</string>
+    <string name="group_geometry">Distant geometry</string>
+    <string name="group_geometry_hint">Uses the original distant object culling to reduce rendering work.</string>
+    <string name="group_photo_hint">Reduces photo mode processing and removes camera limits.</string>
+    <string name="group_fsr_hint">Changes apply the next time you start the game. FSR keeps the blur data needed for reconstruction.</string>
 </resources>

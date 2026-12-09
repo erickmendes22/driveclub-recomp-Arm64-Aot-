@@ -194,10 +194,11 @@ final class ArchiveQualityEditor {
         return false;
     }
 
-    private static String editOne(String original, int patch) throws IOException {
+    private static String editOne(String original, int patch, java.util.function.Consumer<String> diagnostic) throws IOException {
         Document doc = parse(original);
         if (doc.root.child("Configuration", "default") == null) throw invalid("configuração padrão ausente ou ambígua");
         List<Edit> edits = new ArrayList<>();
+        boolean foundTarget = false;
         for (Tag config : doc.root.children) {
             if (!config.name.equals("Configuration")) continue;
             // A nested Configuration is ambiguous in a damaged document:
@@ -209,16 +210,34 @@ final class ArchiveQualityEditor {
             if (patch == 1 && race) tune(doc, config, true, edits);
             else if (patch == 2 && mirror) tune(doc, config, false, edits);
             else if (patch == 4 && race) {
-                for (Tag t : config.children) if (t.name.equals("ShadowSplit") && t.value("split").matches("[123]") && t.value("numLookups").matches("8|16|32")) set(t, "numLookups", "4", edits);
+                for (Tag split : config.children) {
+                    if (!split.name.equals("ShadowSplit") || !split.value("split").matches("[123]")) continue;
+                    if (config.children.stream().filter(t -> t.name.equals("ShadowSplit")
+                            && t.value("split").equals(split.value("split"))).count() != 1) continue;
+                    foundTarget = true;
+                    // The PC implementation adds this attribute when the game uses its
+                    // default filter on an existing far split. Keep the near split intact.
+                    if (!split.attrs.containsKey("numLookups")
+                            || split.value("numLookups").matches("(8|16|32)(\\.0+)?")) {
+                        set(split, "numLookups", "4", edits);
+                    }
+                }
             } else if (patch == 8 && race) {
                 Tag lighting = config.child("Lighting", null);
-                if (lighting != null) try {
+                if (lighting != null && lighting.attrs.containsKey("maxShadowCastingSpots")) try {
+                    foundTarget = true;
                     int n = Integer.parseInt(lighting.value("maxShadowCastingSpots"));
                     if (n >= 5 && n <= 128) set(lighting, "maxShadowCastingSpots", Integer.toString(Math.max(4, n - n / 4)), edits);
                 } catch (NumberFormatException ignored) {}
             }
         }
-        if (edits.isEmpty()) return original;
+        if (edits.isEmpty()) {
+            if (patch == 4 || patch == 8)
+                diagnostic.accept("Patch " + patch + ": "
+                        + (foundTarget ? "valor original fora do ajuste previsto" : "campo ausente nos perfis de corrida"));
+            else diagnostic.accept("Patch " + patch + ": nenhum alvo confirmado");
+            return original;
+        }
         int growth = 0;
         for (Edit e : edits) growth += e.value.length() - (e.to - e.from);
         for (Edit gap : doc.padding) {
@@ -227,7 +246,10 @@ final class ArchiveQualityEditor {
             for (Edit e : edits) if (e.from >= gap.from && e.from < gap.to || e.to > gap.from && e.to <= gap.to) { overlaps = true; break; }
             if (!overlaps) { edits.add(gap); growth -= gap.to - gap.from; }
         }
-        if (growth > 0) return original; // independent patches; never move resource offsets
+        if (growth > 0) {
+            diagnostic.accept("Patch " + patch + ": espaço insuficiente no recurso");
+            return original;
+        }
         edits.sort(Comparator.comparingInt((Edit e) -> e.from).thenComparingInt(e -> e.to));
         StringBuilder out = new StringBuilder(original.length());
         int at = 0;
@@ -360,11 +382,11 @@ final class ArchiveQualityEditor {
         for (int patch = 1; patch <= 8; patch <<= 1) {
             if ((requested & patch) == 0) continue;
             try {
-                String changed = editOne(document, patch);
+                String changed = editOne(document, patch, diagnostic);
                 if (!changed.equals(document)) {
                     applied |= patch;
                     document = changed;
-                } else diagnostic.accept("Patch " + patch + ": alvo ausente, ambíguo ou sem espaço");
+                }
             } catch (IOException e) {
                 diagnostic.accept("Patch " + patch + ": " + e.getMessage());
             }

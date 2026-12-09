@@ -4,12 +4,11 @@ import android.app.AlertDialog;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.SharedPreferences;
-import android.graphics.Rect;
 import android.test.InstrumentationTestCase;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewParent;
-import android.widget.CheckBox;
+import android.widget.Switch;
 import android.widget.RadioButton;
 import android.widget.Spinner;
 import android.widget.ScrollView;
@@ -217,7 +216,6 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
         CountDownLatch applyDelivered = new CountDownLatch(1);
         CountDownLatch applyDismissed = new CountDownLatch(1);
         AtomicReference<ScrollView> formScroll = new AtomicReference<>();
-        AtomicReference<CheckBox> cameraControl = new AtomicReference<>();
         ui.onUi(() -> {
             dialog = PerformanceSettingsDialog.create(activity, PerformanceSettings.defaults(), selected -> {
                 applied.set(selected);
@@ -245,35 +243,18 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
             assertNotNull(internal); assertNotNull(output);
             assertEquals(4, internal.getCount()); assertEquals(2, output.getCount());
             internal.setSelection(1); output.setSelection(0);
-            CheckBox blur = find(root, CheckBox.class, "Desativar desfoque de movimento e de profundidade");
-            assertNotNull(blur); blur.setChecked(true);
-            assertEquals(5, findDescription(root, "Selecionar modo FSR").getCount());
-            CheckBox reflections = find(root, CheckBox.class, "Desativar reflexos em espaço de tela (SSR)");
-            CheckBox extraFxaa = find(root, CheckBox.class, "Desativar o passe adicional de FXAA");
-            assertFalse(reflections.isChecked()); assertFalse(extraFxaa.isChecked());
-            reflections.setChecked(true); extraFxaa.setChecked(true);
-            CheckBox lensDust = find(root, CheckBox.class, "Desativar poeira na lente");
-            CheckBox aoVolumes = find(root, CheckBox.class, "Desativar volumes de oclusão ambiente");
-            assertFalse(lensDust.isChecked()); assertFalse(aoVolumes.isChecked());
-            lensDust.setChecked(true); aoVolumes.setChecked(true);
-            CheckBox processing = find(root, CheckBox.class, "Modo foto: desativar processamento adicional");
-            CheckBox camera = find(root, CheckBox.class, "Modo foto: liberar limites da câmera");
-            assertNotNull(processing); assertNotNull(camera);
-            assertFalse("The new processing patch is opt-in", processing.isChecked());
-            assertFalse("The new camera patch is opt-in", camera.isChecked());
-            processing.setChecked(true); camera.setChecked(true);
-            cameraControl.set(camera);
-            // AlertDialog also contains a hidden ScrollView for its standard
-            // message. Follow the real option's parents to select our form.
-            formScroll.set(scrollAncestor(camera));
+            Spinner fsr = findDescription(root, "Selecionar modo FSR");
+            assertNotNull(fsr);
+            assertEquals(5, fsr.getCount());
+            fsr.setSelection(0);
+            formScroll.set(scrollAncestor(fsr));
             assertNotNull(formScroll.get());
             assertNull("Changing controls alone must not save patches", applied.get());
         });
         ui.awaitLayout(formScroll.get());
         ui.onUi(() -> {
             formScroll.get().setSmoothScrollingEnabled(false);
-            assertTrue("The editor scrolls to its additional options", formScroll.get().fullScroll(View.FOCUS_DOWN));
-            assertTrue("The photomode control is visible after scrolling", cameraControl.get().getGlobalVisibleRect(new Rect()));
+            formScroll.get().fullScroll(View.FOCUS_DOWN);
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
         });
         // AlertDialog posts its listener/dismiss messages. Returning from the UI
@@ -281,9 +262,7 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
         assertTrue("Apply must deliver its selected settings within 10 seconds", applyDelivered.await(10, TimeUnit.SECONDS));
         assertTrue("The applied editor must close within 10 seconds", applyDismissed.await(10, TimeUnit.SECONDS));
         assertNotNull("The Apply callback must contain a settings snapshot", applied.get());
-        PerformanceSettings expected = new PerformanceSettings(PerformanceSettings.VARIABLE, 720, 720, true, 120, true, true,
-                PerformanceSettings.PATCH_NO_SSR | PerformanceSettings.PATCH_NO_FXAA
-                        | PerformanceSettings.PATCH_NO_LENS_DUST | PerformanceSettings.PATCH_NO_AO_VOLUMES);
+        PerformanceSettings expected = new PerformanceSettings(PerformanceSettings.VARIABLE, 720, 720, false, 120, false, false);
         assertTrue(expected.samePatches(applied.get()));
         applied.get().save(context);
         assertTrue(expected.samePatches(PerformanceSettings.read(context)));
@@ -296,8 +275,6 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
             dialog.show();
             View root = dialog.getWindow().getDecorView();
             assertEquals(4, findDescription(root, "Selecionar limite do modo variável").getSelectedItemPosition());
-            assertTrue(find(root, CheckBox.class, "Modo foto: desativar processamento adicional").isChecked());
-            assertTrue(find(root, CheckBox.class, "Modo foto: liberar limites da câmera").isChecked());
             RadioButton unlocked = find(dialog.getWindow().getDecorView(), RadioButton.class, "Desbloqueado · experimental");
             assertNotNull(unlocked); unlocked.performClick();
             assertNotNull("Experimental timing consequences must remain visible in the editor", find(dialog.getWindow().getDecorView(),
@@ -307,6 +284,59 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
         assertTrue("Cancel must finish dismissing the editor within 10 seconds", cancelDismissed.await(10, TimeUnit.SECONDS));
         assertNull("Cancel must not deliver an Apply callback", cancelledApply.get());
         assertTrue(expected.samePatches(PerformanceSettings.read(context)));
+    }
+
+    public void testFivePatchGroupsSetTheirMasksAndPreserveUntouchedSettings() throws Exception {
+        ControlsPreviewActivity activity = ui.launch(false);
+        PerformanceSettings.RenderOptions original = PerformanceSettings.readRenderOptions(activity);
+        PerformanceSettings current = new PerformanceSettings(PerformanceSettings.VARIABLE, 720, 1080, false,
+                60, false, false, 0);
+        AtomicReference<PerformanceSettings> result = new AtomicReference<>();
+        CountDownLatch applied = new CountDownLatch(1);
+        try {
+            PerformanceSettings.saveRenderOptions(activity,
+                    new PerformanceSettings.RenderOptions(false, 0, false, false, false, true, false, 0));
+            ui.onUi(() -> {
+                dialog = PatchSettingsDialog.create(activity, current, settings -> {
+                    result.set(settings);
+                    applied.countDown();
+                });
+                dialog.show();
+                View root = dialog.getWindow().getDecorView();
+                assertEquals(5, countSwitches(root));
+                for (int id : new int[]{R.string.group_shadows, R.string.group_reflections, R.string.group_effects,
+                        R.string.group_geometry, R.string.photo_mode}) {
+                    Switch option = find(root, Switch.class, activity.getString(id));
+                    assertNotNull(option);
+                    option.setChecked(true);
+                }
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+            });
+            assertTrue(applied.await(10, TimeUnit.SECONDS));
+            assertEquals(31, result.get().graphicsPatches);
+            assertEquals(720, result.get().internalHeight);
+            assertEquals(1080, result.get().outputHeight);
+            assertTrue(result.get().disableMotionBlur);
+            assertTrue(result.get().disablePhotomodeProcessing);
+            assertTrue(result.get().freePhotomodeCamera);
+            PerformanceSettings.RenderOptions saved = PerformanceSettings.readRenderOptions(activity);
+            assertEquals(15, saved.archivePatches);
+            assertTrue(saved.alternateMirrorDraws);
+            assertTrue(saved.originalObjectCulling);
+            assertTrue(saved.originalShadowCulling);
+            assertTrue(saved.recordingAffinity);
+        } finally {
+            PerformanceSettings.saveRenderOptions(activity, original);
+        }
+    }
+
+    private static int countSwitches(View view) {
+        if (view instanceof Switch) return 1;
+        if (!(view instanceof ViewGroup)) return 0;
+        int total = 0;
+        ViewGroup group = (ViewGroup) view;
+        for (int i = 0; i < group.getChildCount(); ++i) total += countSwitches(group.getChildAt(i));
+        return total;
     }
 
     private Path generation() throws IOException {

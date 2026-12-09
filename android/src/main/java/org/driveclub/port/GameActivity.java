@@ -272,34 +272,34 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         clearInput();
         String[] choices = {getString(R.string.continue_game), getString(R.string.pause_options), getString(R.string.controls_hud),
                 getString(R.string.patches_in_use), getString(R.string.graphics_diagnostics), getString(R.string.return_to_garage)};
-        gameMenu = new AlertDialog.Builder(this).setTitle("Driveclub")
-                .setItems(choices, (dialog, index) -> {
-                    switch (index) {
-                        case 1:
-                            pendingOptions = true;
-                            break;
-                        case 2:
-                            PlayOverlaySettings.show(this, () -> {
-                                applyControls();
-                                performanceHud.setMode(PerformanceSettings.readHudMode(this));
-                            });
-                            break;
-                        case 3:
-                            showPatchStatus();
-                            break;
-                        case 4:
-                            showGraphicsTools();
-                            break;
-                        case 5:
-                            new AlertDialog.Builder(this).setTitle(getString(R.string.return_to_garage_question))
-                                    .setMessage(getString(R.string.end_session))
-                                    .setNegativeButton(getString(R.string.keep_playing), null)
-                                    .setPositiveButton(getString(R.string.exit), (confirm, which) -> endRuntime("Volta à garagem")).show();
-                            break;
-                        default:
-                            break;
-                    }
-                }).create();
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(dp(16), 0, dp(16), dp(12));
+        for (int i = 0; i < choices.length; ++i) {
+            int choice = i;
+            Button row = new Button(this, null, android.R.attr.borderlessButtonStyle);
+            row.setText(choices[i]);
+            row.setTextColor(i == choices.length - 1 ? 0xffff8999 : 0xfffafafa);
+            row.setAllCaps(false);
+            row.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(13), 0, dp(13), 0);
+            row.setStateListAnimator(null);
+            android.graphics.drawable.GradientDrawable background = new android.graphics.drawable.GradientDrawable();
+            background.setCornerRadius(dp(9));
+            background.setColor(i == 0 ? 0xffb82440 : 0xff292b36);
+            row.setBackground(new android.graphics.drawable.RippleDrawable(
+                    android.content.res.ColorStateList.valueOf(0x38ffffff), background, null));
+            LinearLayout.LayoutParams divider = new LinearLayout.LayoutParams(-1, dp(44));
+            divider.topMargin = dp(5);
+            panel.addView(row, divider);
+            row.setOnClickListener(view -> {
+                gameMenu.dismiss();
+                openMenuChoice(choice);
+            });
+        }
+        android.widget.ScrollView scroll = new android.widget.ScrollView(this);
+        scroll.addView(panel);
+        gameMenu = new AlertDialog.Builder(this).setTitle("Driveclub").setView(scroll).create();
         gameMenu.setOnDismissListener(dialog -> {
             gameMenu = null;
             getWindow().getDecorView().post(this::sendPendingOptions);
@@ -310,6 +310,34 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             window.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
             int width = Math.min(dp(390), getWindow().getDecorView().getWidth() - dp(24));
             if (width > 0) window.setLayout(width, WindowManager.LayoutParams.WRAP_CONTENT);
+        }
+    }
+
+    private void openMenuChoice(int choice) {
+        switch (choice) {
+            case 1:
+                pendingOptions = true;
+                getWindow().getDecorView().post(this::sendPendingOptions);
+                break;
+            case 2:
+                PlayOverlaySettings.show(this, () -> {
+                    applyControls();
+                    performanceHud.setMode(PerformanceSettings.readHudMode(this));
+                });
+                break;
+            case 3:
+                showPatchStatus();
+                break;
+            case 4:
+                showGraphicsTools();
+                break;
+            case 5:
+                new AlertDialog.Builder(this).setTitle(R.string.return_to_garage_question)
+                        .setMessage(R.string.end_session).setNegativeButton(R.string.keep_playing, null)
+                        .setPositiveButton(R.string.exit, (confirm, which) -> endRuntime("Volta à garagem")).show();
+                break;
+            default:
+                break;
         }
     }
 

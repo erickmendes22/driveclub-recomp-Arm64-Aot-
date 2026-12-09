@@ -19,14 +19,6 @@ final class PerformanceSettingsDialog {
     interface Apply { void apply(PerformanceSettings settings); }
 
     static AlertDialog create(Activity activity, PerformanceSettings current, Apply apply) {
-        return create(activity, current, apply, 0);
-    }
-
-    static AlertDialog create(Activity activity, PerformanceSettings current, Apply apply, boolean patches) {
-        return create(activity, current, apply, patches ? 2 : 1);
-    }
-
-    private static AlertDialog create(Activity activity, PerformanceSettings current, Apply apply, int section) {
         float density = activity.getResources().getDisplayMetrics().density;
         LinearLayout sections = new LinearLayout(activity);
         sections.setOrientation(LinearLayout.VERTICAL);
@@ -36,7 +28,7 @@ final class PerformanceSettingsDialog {
         scroll.addView(sections);
         LinearLayout form = new LinearLayout(activity);
         form.setOrientation(LinearLayout.VERTICAL);
-        if (section != 2) sections.addView(form);
+        sections.addView(form);
         label(form, activity.getString(R.string.frame_timing), true);
         RadioGroup modes = new RadioGroup(activity);
         String[] frames = {activity.getString(R.string.fps_30), activity.getString(R.string.fps_60), activity.getString(R.string.fps_unlocked),
@@ -100,85 +92,36 @@ final class PerformanceSettingsDialog {
         adpf.setOnCheckedChangeListener((button, checked) -> affinity.setEnabled(!checked));
         affinity.setEnabled(!adpf.isChecked());
         label(form, "O ADPF assume o escalonamento dos gravadores quando o aparelho oferece suporte.", false);
-        form = new LinearLayout(activity);
-        form.setOrientation(LinearLayout.VERTICAL);
-        if (section != 1) sections.addView(form);
-        label(form, activity.getString(R.string.executable_effects), true);
-        CheckBox blur = checkbox(form, activity.getString(R.string.disable_blur), current.disableMotionBlur);
-        TextView blurNote = label(form, activity.getString(R.string.fsr_blur), false);
         internal.setEnabled(!render.fsrScalesScene());
-        blur.setEnabled(render.fsrMode == 0);
-        blurNote.setVisibility(render.fsrMode == 0 ? View.GONE : View.VISIBLE);
         fsr.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
                 internal.setEnabled(position <= 1);
-                blur.setEnabled(position == 0);
-                blurNote.setVisibility(position == 0 ? View.GONE : View.VISIBLE);
             }
             @Override public void onNothingSelected(AdapterView<?> parent) {}
         });
-        CheckBox ssr = checkbox(form, activity.getString(R.string.disable_ssr), current.hasPatch(PerformanceSettings.PATCH_NO_SSR));
-        CheckBox heat = checkbox(form, activity.getString(R.string.disable_haze), current.hasPatch(PerformanceSettings.PATCH_NO_HEAT_HAZE));
-        CheckBox fxaa = checkbox(form, activity.getString(R.string.disable_fxaa), current.hasPatch(PerformanceSettings.PATCH_NO_FXAA));
-        CheckBox lensDust = checkbox(form, activity.getString(R.string.disable_dust), current.hasPatch(PerformanceSettings.PATCH_NO_LENS_DUST));
-        CheckBox aoVolumes = checkbox(form, activity.getString(R.string.disable_ao),
-                current.hasPatch(PerformanceSettings.PATCH_NO_AO_VOLUMES));
-        label(form, activity.getString(R.string.scene_rendering), true);
-        CheckBox objectCulling = checkbox(form, activity.getString(R.string.original_object_culling),
-                render.originalObjectCulling);
-        label(form, activity.getString(R.string.culling_hint), false);
-        CheckBox mirrors = checkbox(form, activity.getString(R.string.alternate_mirrors), render.alternateMirrorDraws);
-        label(form, "Experimental. Alguns detalhes dos retrovisores e reflexos se atualizam com metade da frequência.", false);
-        CheckBox shadows = checkbox(form, activity.getString(R.string.reduced_shadows), render.originalShadowCulling);
-        label(form, "Usa o limiar original do jogo para selecionar quais objetos projetam sombras.", false);
-        label(form, activity.getString(R.string.local_race_profile), true);
-        CheckBox distantCasters = checkbox(form, activity.getString(R.string.reduced_distant_casters),
-                (render.archivePatches & ArchiveQuality.DISTANT_CASTERS) != 0);
-        CheckBox mirrorLod = checkbox(form, activity.getString(R.string.lighter_mirror),
-                (render.archivePatches & ArchiveQuality.MIRROR_LOD) != 0);
-        CheckBox distantFilter = checkbox(form, activity.getString(R.string.lighter_shadow_filter),
-                (render.archivePatches & ArchiveQuality.DISTANT_FILTER) != 0);
-        CheckBox localSpots = checkbox(form, activity.getString(R.string.limit_local_shadows),
-                (render.archivePatches & ArchiveQuality.LOCAL_SPOTS) != 0);
-        label(form, "O menu em jogo mostra quais patches da corrida foram carregados.", false);
-        label(form, activity.getString(R.string.photo_mode), true);
-        label(form, activity.getString(R.string.only_photo), false);
-        CheckBox photoProcessing = checkbox(form, "Modo foto: desativar processamento adicional", current.disablePhotomodeProcessing);
-        label(form, "Reduz o processamento do modo foto e pode mudar a aparência da captura.", false);
-        CheckBox photoCamera = checkbox(form, activity.getString(R.string.free_photo_camera), current.freePhotomodeCamera);
-        label(form, activity.getString(R.string.photo_camera_hint), false);
-        label(form, activity.getString(R.string.next_launch), false);
-        return new AlertDialog.Builder(activity).setTitle(section == 2 ? activity.getString(R.string.patches) : activity.getString(R.string.graphics)).setView(scroll)
-                .setNegativeButton(activity.getString(R.string.cancel), null)
-                .setPositiveButton(activity.getString(R.string.apply), (dialog, which) -> {
+        return new AlertDialog.Builder(activity).setTitle(R.string.graphics).setView(scroll)
+                .setNegativeButton(R.string.cancel, null)
+                .setPositiveButton(R.string.apply, (dialog, which) -> {
                     int fsrMode = fsr.getSelectedItemPosition();
-                    int archivePatches = (distantCasters.isChecked() ? ArchiveQuality.DISTANT_CASTERS : 0)
-                            | (mirrorLod.isChecked() ? ArchiveQuality.MIRROR_LOD : 0)
-                            | (distantFilter.isChecked() ? ArchiveQuality.DISTANT_FILTER : 0)
-                            | (localSpots.isChecked() ? ArchiveQuality.LOCAL_SPOTS : 0);
                     try {
                         PerformanceSettings.saveRenderOptions(activity,
                                 new PerformanceSettings.RenderOptions(vrs.isChecked(), fsrMode,
-                                        mirrors.isChecked(), shadows.isChecked(), adpf.isChecked(), affinity.isChecked(),
-                                        objectCulling.isChecked(), archivePatches));
+                                        render.alternateMirrorDraws, render.originalShadowCulling,
+                                        adpf.isChecked(), affinity.isChecked(), render.originalObjectCulling,
+                                        render.archivePatches));
                     } catch (java.io.IOException failure) {
-                        android.widget.Toast.makeText(activity, activity.getString(R.string.save_render_failure),
+                        android.widget.Toast.makeText(activity, R.string.save_render_failure,
                                 android.widget.Toast.LENGTH_LONG).show();
                         return;
                     }
                     int mode = current.frameMode;
                     for (int i = 0; i < ids.length; ++i) if (modes.getCheckedRadioButtonId() == ids[i]) mode = i;
-                    int patches = (ssr.isChecked() ? PerformanceSettings.PATCH_NO_SSR : 0)
-                            | (heat.isChecked() ? PerformanceSettings.PATCH_NO_HEAT_HAZE : 0)
-                            | (fxaa.isChecked() ? PerformanceSettings.PATCH_NO_FXAA : 0)
-                            | (lensDust.isChecked() ? PerformanceSettings.PATCH_NO_LENS_DUST : 0)
-                            | (aoVolumes.isChecked() ? PerformanceSettings.PATCH_NO_AO_VOLUMES : 0);
                     apply.apply(new PerformanceSettings(mode,
                             PerformanceSettings.INTERNAL_HEIGHTS[internal.getSelectedItemPosition()],
                             PerformanceSettings.OUTPUT_HEIGHTS[output.getSelectedItemPosition()],
-                            fsrMode == 0 && blur.isChecked(),
+                            fsrMode == 0 && current.disableMotionBlur,
                             PerformanceSettings.VARIABLE_FPS_LIMITS[limit.getSelectedItemPosition()],
-                            photoProcessing.isChecked(), photoCamera.isChecked(), patches));
+                            current.disablePhotomodeProcessing, current.freePhotomodeCamera, current.graphicsPatches));
                 }).create();
     }
 

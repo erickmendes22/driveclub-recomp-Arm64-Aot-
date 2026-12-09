@@ -36,6 +36,20 @@ public final class ArchiveQualityTest extends InstrumentationTestCase {
         }
     }
 
+    public void testDistantFilterCanOverrideImplicitDefaultOnExistingSplit() throws Exception {
+        String source = "<ViewportQuality><!-- reserved room for an attribute -->"
+                + "<Configuration name='default'><ShadowSplit split='0' numLookups='32'/>"
+                + "<ShadowSplit split='1'/><ShadowSplit split='2' numLookups='8.0'/></Configuration>"
+                + "</ViewportQuality>";
+        byte[] pack = source.getBytes(StandardCharsets.UTF_8);
+        assertEquals(ArchiveQuality.DISTANT_FILTER, ArchiveQuality.apply(pack, ArchiveQuality.DISTANT_FILTER));
+        String edited = new String(pack, StandardCharsets.UTF_8);
+        assertTrue(edited.contains("split='0' numLookups='32'"));
+        assertTrue(edited.contains("split='1' numLookups=\"4\""));
+        assertTrue(edited.contains("split='2' numLookups='4'"));
+        assertEquals(source.length(), edited.length());
+    }
+
     public void testDatxCompressedNameAndHashMustAgree() throws Exception {
         byte[] compressed = new byte[]{(byte)128, (byte)129, 'a', 'l', '.', 'r', 'p', 'k', 0};
         java.nio.ByteBuffer ndx = java.nio.ByteBuffer.allocate(0x45 + 256 + compressed.length + 32).order(java.nio.ByteOrder.LITTLE_ENDIAN);

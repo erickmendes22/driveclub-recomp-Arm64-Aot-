@@ -240,4 +240,14 @@
     <string name="preview_control_header">PRUEBA DE CONTROLES</string>
     <string name="preview_idle">Ningún botón pulsado</string>
     <string name="change_hud">Cambiar indicador de rendimiento</string>
+    <string name="group_shadows">Sombras</string>
+    <string name="group_shadows_hint">Reduce sombras pequeñas y aligera el filtrado y las luces locales cuando el perfil de carrera admite esos ajustes.</string>
+    <string name="group_reflections">Reflejos</string>
+    <string name="group_reflections_hint">Desactiva SSR, alterna las actualizaciones de objetos pequeños y reduce el detalle del retrovisor.</string>
+    <string name="group_effects">Posprocesado</string>
+    <string name="group_effects_hint">Reduce el desenfoque, la distorsión por calor, el FXAA adicional, el polvo en la lente y la oclusión ambiental.</string>
+    <string name="group_geometry">Geometría lejana</string>
+    <string name="group_geometry_hint">Usa la selección original de objetos lejanos para reducir el trabajo de renderizado.</string>
+    <string name="group_photo_hint">Reduce el procesamiento del modo foto y quita los límites de la cámara.</string>
+    <string name="group_fsr_hint">Los cambios se aplican al volver a iniciar. FSR conserva los datos de desenfoque necesarios para la reconstrucción.</string>
 </resources>

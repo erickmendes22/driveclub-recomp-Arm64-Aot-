@@ -1,0 +1,16 @@
+<resources>
+    <style name="Theme.Driveclub" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:colorAccent">#FF6075</item>
+        <item name="android:colorBackground">#101116</item>
+        <item name="android:windowBackground">#101116</item>
+        <item name="android:statusBarColor">#101116</item>
+        <item name="android:navigationBarColor">#101116</item>
+        <item name="android:alertDialogTheme">@style/Theme.Driveclub.Dialog</item>
+    </style>
+    <style name="Theme.Driveclub.Dialog" parent="android:style/Theme.Material.Dialog.Alert">
+        <item name="android:colorAccent">#FF6075</item>
+        <item name="android:colorBackground">#1B1D25</item>
+        <item name="android:windowBackground">@drawable/driveclub_dialog</item>
+        <item name="android:backgroundDimAmount">0.55</item>
+    </style>
+</resources>
