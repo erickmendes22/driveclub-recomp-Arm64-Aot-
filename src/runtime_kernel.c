@@ -350,6 +350,17 @@ static ABI int32_t posix_key_create(uint32_t *k,KeyDestructor d) { int32_t r=key
 static ABI int32_t posix_key_delete(uint32_t k) { int32_t r=key_delete(k); return r ? r&0xffff : 0; }
 static ABI int32_t posix_key_set(uint32_t k,void *v) { int32_t r=key_set(k,v); return r ? r&0xffff : 0; }
 
+#if defined(DRIVECLUB_ANDROID_AOT)
+int runtime_kernel_word_call(uintptr_t fn) {
+    return fn == (uintptr_t)process_time || fn == (uintptr_t)process_time_counter ||
+           fn == (uintptr_t)process_time_frequency || fn == (uintptr_t)read_tsc ||
+           fn == (uintptr_t)tsc_frequency || fn == (uintptr_t)kernel_clock_gettime ||
+           fn == (uintptr_t)posix_clock_gettime || fn == (uintptr_t)posix_clock_getres ||
+           fn == (uintptr_t)key_get || fn == (uintptr_t)key_set ||
+           fn == (uintptr_t)posix_key_set;
+}
+#endif
+
 /* App PRXs (libtbb, logiWheel) are linked into the image offline and started with the game; the game only
  * needs a handle. A module that starts on load (oskGNMm.prx) gets its module_start with the arguments here. */
 static ABI int32_t kernel_load_start_module(const char *path,uint64_t args,const void *argp,uint32_t flags,const void *opt,int32_t *result) {

@@ -38,7 +38,7 @@ inline std::vector<std::uint32_t> Compile(std::span<const std::uint32_t> program
     std::vector<U32> out{0xd503245fu, 0xd10003ffu | (Frame << 10), 0xaa0003e2u};
     std::size_t pc = 1;
     U32 depth = 0, count = 0;
-    bool valid = true;
+    bool valid = true, uses_stack = false;
     const auto emit = [&](U32 code) { out.push_back(code); };
     const auto next = [&]() -> U32 {
         if (pc >= program.size()) { valid = false; return 0; }
@@ -52,6 +52,7 @@ inline std::vector<std::uint32_t> Compile(std::span<const std::uint32_t> program
         emit(0xb94003e0u | (((MaxDepth * 8 + slot * 4) / 4) << 10) | reg);
     };
     const auto store = [&](U32 reg, U32 slot) {
+        uses_stack = true;
         emit(0xb90003e0u | (((MaxDepth * 8 + slot * 4) / 4) << 10) | reg);
     };
     while (valid && pc < program.size()) {
@@ -59,7 +60,12 @@ inline std::vector<std::uint32_t> Compile(std::span<const std::uint32_t> program
         const bool zero = (word & OpZeroed) != 0;
         if (op == OpEnd) {
             if (depth || count || pc != program.size()) return {};
-            emit(0x910003ffu | (Frame << 10)); emit(0xd65f03c0u);
+            if (uses_stack) {
+                emit(0x910003ffu | (Frame << 10));
+            } else {
+                out.erase(out.begin() + 1); // the reserved SUB SP
+            }
+            emit(0xd65f03c0u);
             return out;
         }
         if (op == OpPushImm || op == OpPushDyn || op == OpCopyImm || op == OpCopyDyn) {
@@ -85,7 +91,11 @@ inline std::vector<std::uint32_t> Compile(std::span<const std::uint32_t> program
             }
             if (push) {
                 if (depth == MaxDepth) return {};
-                emit(0xf90003e2u | (depth++ << 10));
+                if (depth != 0) {
+                    uses_stack = true;
+                    emit(0xf90003e2u | (depth << 10));
+                }
+                ++depth;
                 if (zero) {
                     emit(0xd2800002u); // mov x2,#0
                 } else {
@@ -116,7 +126,11 @@ inline std::vector<std::uint32_t> Compile(std::span<const std::uint32_t> program
             }
         } else if (op == OpPop) {
             if (!depth) return {};
-            emit(0xf94003e2u | (--depth << 10));
+            if (--depth == 0) {
+                emit(0xaa0003e2u); // root pointer is still in x0
+            } else {
+                emit(0xf94003e2u | (depth << 10));
+            }
         } else if (op == OpImm || op == OpFlat || op == OpUserData) {
             if (count == MaxValues) return {};
             const U32 value = next();

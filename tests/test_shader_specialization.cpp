@@ -14,12 +14,15 @@ void Write(std::string_view, Level, const char*, int, const char*, std::string&&
 }
 void assert_fail_impl() { std::abort(); }
 [[noreturn]] void unreachable_impl() { std::abort(); }
+static unsigned fetch_views = 0;
+
 namespace Shader::Gcn {
 std::optional<FetchShaderData> ParseFetchShader(const Shader::Info& info) {
     assert(!info.has_fetch_shader);
     return std::nullopt;
 }
 const FetchShaderData* ViewFetchShader(const Shader::Info& info) {
+    ++fetch_views;
     assert(!info.has_fetch_shader);
     return nullptr;
 }
@@ -97,8 +100,14 @@ int main() {
     Check(saved.Matches(rebound, runtime, {}), "streamed memo ignores rebinding address and nonzero count");
     Check(!saved.Matches(lane, runtime, {}) && !saved.Matches(coherent, runtime, {}),
           "streamed memo rejects descriptor differences required by shader code");
-    Check(!saved.Matches(ordinary, runtime, {.unified = 1}),
-          "streamed memo rejects different input binding offsets");
+    Shader::StageSpecializationKey::FetchView fetch;
+    const unsigned before_fetch = fetch_views;
+    Check(!saved.Matches(ordinary, runtime, {.unified = 1}, &fetch) &&
+              !fetch.has_value() && fetch_views == before_fetch,
+          "a mismatched binding is rejected before accessing the fetch shader");
+    Check(!saved.Matches(lane, runtime, {}, &fetch) &&
+              saved.Matches(ordinary, runtime, {}, &fetch) && fetch_views == before_fetch + 1,
+          "alternate keys share one fetch lookup, including a missing fetch shader");
     auto changed_runtime = runtime;
     changed_runtime.hw.cs.workgroup_size[0] = 16;
     Check(!saved.Matches(ordinary, changed_runtime, {}),

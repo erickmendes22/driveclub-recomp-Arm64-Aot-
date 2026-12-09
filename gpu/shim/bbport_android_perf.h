@@ -67,6 +67,7 @@ inline std::atomic<std::uint64_t> range_order_scopes{};
 inline std::atomic<std::uint64_t> draw_batch_extensions{};
 inline std::atomic<std::uint64_t> graphics_descriptor_writes_elided{}, guest_temporal_replaced{};
 inline std::atomic<std::uint64_t> draw_constant_bytes_reused{};
+inline std::atomic<std::uint64_t> vrs_primed_scene{}, vrs_primed_reflection{};
 inline std::atomic<std::uint64_t> compute_fence_waits_avoided{};
 inline std::atomic<std::uint64_t> stream_spill_bytes{};
 inline std::atomic<std::uint64_t> stream_spills{};

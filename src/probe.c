@@ -188,6 +188,15 @@ static unsigned char *allocate_code(size_t size) {
 }
 /* A host function the game's code calls or jumps to from a patch thunk (SysV arguments). */
 static uintptr_t host_entry(uintptr_t fn) { return fn ? guest_cpu_host_function((void *)fn) : 0; }
+
+static uintptr_t host_import_entry(uintptr_t fn) {
+#if defined(DRIVECLUB_ANDROID_AOT)
+    // Match the resolved implementation. Aliases and overrides can have different ABIs.
+    if (runtime_mutex_word_call(fn) || runtime_kernel_word_call(fn))
+        return guest_cpu_host_function_words((void *)fn);
+#endif
+    return host_entry(fn);
+}
 /* SSE4a (EXTRQ, INSERTQ) exists on the PS4's Jaguar and on AMD CPUs; Intel CPUs raise #UD on it.
  * Register forms only (memory operands do not exist): 66|F2 [REX] 0F 78|79 ModRM(mod 11) [ib ib]. */
 typedef struct { int length, insert, immediate, dst, src; unsigned len, idx; } Sse4a;
@@ -1871,7 +1880,7 @@ int main(int argc, char **argv) {
                         : (uintptr_t)image + relocs[i].value;
         if (relocs[i].kind) {
             uintptr_t resolved = imports[relocs[i].value].host[relocs[i].kind-1];
-            if (resolved && relocs[i].kind == 1) value = host_entry(resolved);
+            if (resolved && relocs[i].kind == 1) value = host_import_entry(resolved);
             else if (resolved) value = resolved + relocs[i].addend;
             else if (native_libc && bindings[relocs[i].value]) {
                 uint64_t address=bindings[relocs[i].value];

@@ -27,9 +27,10 @@ constexpr size_t StubSize = 16;
 constexpr size_t StubBytes = 1 << 20;
 unsigned char* stubs;
 void* stub_functions[StubBytes / StubSize];
+unsigned char stub_word_calls[StubBytes / StubSize];
 std::atomic<size_t> stub_count;
 std::mutex stub_lock;
-std::unordered_map<void*, uintptr_t> stub_of;
+std::unordered_map<void*, uintptr_t> stub_of, word_stub_of;
 
 [[noreturn]] void Fatal(const char* message) {
     std::fprintf(stderr, "STOP: native guest CPU: %s\n", message);
@@ -118,17 +119,22 @@ void InitStubs(void* (*map)(size_t size, int prot)) {
     Init();
     std::printf("Guest CPU: ahead-of-time units only, TSC x%u\n", 1u << tsc_shift);
 }
-uintptr_t HostFunction(void* fn) {
+static uintptr_t RegisterHostFunction(void* fn, bool words_only) {
     std::lock_guard<std::mutex> g(stub_lock);
-    if (auto it = stub_of.find(fn); it != stub_of.end()) return it->second;
+    auto& slots = words_only ? word_stub_of : stub_of;
+    if (auto it = slots.find(fn); it != slots.end()) return it->second;
     const size_t index = stub_count.load(std::memory_order_relaxed);
     if (index >= StubBytes / StubSize) Fatal("too many host functions");
+    stub_word_calls[index] = words_only;
     stub_functions[index] = fn;
     stub_count.store(index + 1, std::memory_order_release);
     const uintptr_t address = reinterpret_cast<uintptr_t>(stubs) + index * StubSize;
-    stub_of.emplace(fn, address);
+    slots.emplace(fn, address);
     return address;
 }
+uintptr_t HostFunction(void* fn) { return RegisterHostFunction(fn, false); }
+uintptr_t HostFunctionWords(void* fn) { return RegisterHostFunction(fn, true); }
+const unsigned char* WordStubs() { return stub_word_calls; }
 void* const* Stubs(uintptr_t* base, size_t* bytes) {
     *base = reinterpret_cast<uintptr_t>(stubs);
     *bytes = StubBytes;

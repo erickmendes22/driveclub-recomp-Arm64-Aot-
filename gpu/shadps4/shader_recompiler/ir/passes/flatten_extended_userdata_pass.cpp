@@ -167,11 +167,28 @@ auto StaticGuestRanges(std::span<const u32> words)
     u32 root_offset = 0;
     for (size_t pc = 1; pc < words.size();) {
         switch (words[pc++]) {
-        case OpEnd:
-            if (!in_root) {
-                return ranges;
+        case OpEnd: {
+            if (in_root || pc != words.size()) {
+                return std::nullopt;
             }
-            return std::nullopt;
+            std::ranges::sort(ranges, [](const auto& a, const auto& b) {
+                return a.root_offset != b.root_offset ? a.root_offset < b.root_offset
+                                                       : a.first < b.first;
+            });
+            // Merge adjacent DWORDs, but keep holes. A write to an unused
+            // part of an SRT must not stall pipeline selection.
+            size_t count = 0;
+            for (const auto& range : ranges) {
+                if (count && ranges[count - 1].root_offset == range.root_offset &&
+                    range.first <= ranges[count - 1].end) {
+                    ranges[count - 1].end = std::max(ranges[count - 1].end, range.end);
+                } else {
+                    ranges[count++] = range;
+                }
+            }
+            ranges.resize(count);
+            return ranges;
+        }
         case OpPushImm:
             if (in_root || pc == words.size() || words[pc] >= 15) {
                 return std::nullopt;
@@ -192,14 +209,7 @@ auto StaticGuestRanges(std::span<const u32> words)
             const u32 offset = words[pc] * sizeof(u32);
             pc += 2;
             if (in_root) {
-                const auto it = std::ranges::find(
-                    ranges, root_offset, &SrtProgramData::GuestRange::root_offset);
-                if (it == ranges.end()) {
-                    ranges.push_back({root_offset, offset, offset + u32(sizeof(u32))});
-                } else {
-                    it->first = std::min(it->first, offset);
-                    it->end = std::max(it->end, offset + u32(sizeof(u32)));
-                }
+                ranges.push_back({root_offset, offset, offset + u32(sizeof(u32))});
             }
             break;
         }
@@ -385,12 +395,16 @@ void RunSrtWalker(const SrtProgramData* program, const u32* user_data, u32* flat
                 RunSrtProgram(program->words.data(), user_data, flat);
                 return;
             }
+            u32 root_offset = ~u32{0};
+            VAddr base = 0;
             for (const auto& range : *program->guest_ranges) {
-                u64 address;
-                std::memcpy(&address,
-                            reinterpret_cast<const u8*>(user_data) + range.root_offset,
-                            sizeof(address));
-                const VAddr base = address & 0xFFFFFFFFFFFFULL;
+                if (range.root_offset != root_offset) {
+                    root_offset = range.root_offset;
+                    u64 address;
+                    std::memcpy(&address, reinterpret_cast<const u8*>(user_data) + root_offset,
+                                sizeof(address));
+                    base = address & 0xFFFFFFFFFFFFULL;
+                }
                 Common::OrderedGuestReads::Before(
                     reinterpret_cast<const void*>(base + range.first), range.end - range.first);
             }

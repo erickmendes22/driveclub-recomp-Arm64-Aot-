@@ -289,11 +289,24 @@ struct StageSpecializationKey {
     RuntimeInfo runtime_info{};
     Backend::Bindings start{};
 
-    bool Matches(const Info& info, const RuntimeInfo& current, Backend::Bindings bindings) const {
+    using FetchView = std::optional<const Gcn::FetchShaderData*>;
+
+    bool Matches(const Info& info, const RuntimeInfo& current, Backend::Bindings bindings,
+                 FetchView* lookup_fetch = nullptr) const {
         if (start != bindings || runtime_info != current) {
             return false;
         }
-        const auto* fetch = Gcn::ViewFetchShader(info);
+        const Gcn::FetchShaderData* fetch;
+        if (!lookup_fetch) {
+            fetch = Gcn::ViewFetchShader(info);
+        } else {
+            // Both candidate keys refer to the same immutable draw snapshot.
+            // Resolve and check the guest fetch program once per lookup.
+            if (!lookup_fetch->has_value()) {
+                lookup_fetch->emplace(Gcn::ViewFetchShader(info));
+            }
+            fetch = **lookup_fetch;
+        }
         const size_t size = Size(info, fetch);
         if (bytes.size() != size) {
             return false;

@@ -223,6 +223,19 @@ static ABI int32_t posix_cond_wait(GuestCond **c, GuestMutex **m) { return posix
 static ABI int32_t posix_cond_timedwait(GuestCond **c, GuestMutex **m, const GuestTimespec *t) { return posix_result(cond_abs_timedwait(c, m, t)); }
 static ABI int32_t posix_cond_signal(GuestCond **c) { return posix_result(cond_signal(c)); }
 static ABI int32_t posix_cond_broadcast(GuestCond **c) { return posix_result(cond_broadcast(c)); }
+
+#if defined(DRIVECLUB_ANDROID_AOT)
+int runtime_mutex_word_call(uintptr_t fn) {
+    return fn == (uintptr_t)mutex_lock || fn == (uintptr_t)mutex_trylock ||
+           fn == (uintptr_t)mutex_unlock || fn == (uintptr_t)mutex_timedlock ||
+           fn == (uintptr_t)posix_mutex_lock || fn == (uintptr_t)posix_mutex_trylock ||
+           fn == (uintptr_t)posix_mutex_unlock || fn == (uintptr_t)cond_wait ||
+           fn == (uintptr_t)cond_timedwait || fn == (uintptr_t)cond_abs_timedwait ||
+           fn == (uintptr_t)cond_signal || fn == (uintptr_t)cond_broadcast ||
+           fn == (uintptr_t)posix_cond_wait || fn == (uintptr_t)posix_cond_timedwait ||
+           fn == (uintptr_t)posix_cond_signal || fn == (uintptr_t)posix_cond_broadcast;
+}
+#endif
 /* pthread_once / scePthreadOnce: control word 0 = new, 1 = running, 2 = done. */
 static ABI int32_t once_run(volatile int32_t *control, void (ABI *routine)(void)) {
     if (!control || !routine) return 22;

@@ -1031,10 +1031,12 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
                         static_cast<unsigned long long>(memo_checked),
                         static_cast<unsigned long long>(memo_mismatches));
         }
+        Shader::StageSpecializationKey::FetchView lookup_fetch;
         for (const u32 slot : {program->memo_recent, program->memo_recent ^ 1u}) {
             const auto& memo = program->memo[slot];
             const size_t idx = memo.permutation;
-            if (idx >= program->modules.size() || !memo.key.Matches(info, runtime_info, memo_start)) {
+            if (idx >= program->modules.size() ||
+                !memo.key.Matches(info, runtime_info, memo_start, &lookup_fetch)) {
                 continue;
             }
             const auto probe = program->memo_validation.Probe(spec_memo, [&] {

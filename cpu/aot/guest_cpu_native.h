@@ -19,6 +19,8 @@ bool HandleUnalignedAtomic(void* ucontext);           // SIGBUS BUS_ADRALN at an
 void InitStubs(void* (*map)(size_t size, int prot));
 uintptr_t HostFunction(void* fn);                     // the slot address of a host function (made on first use)
 void* const* Stubs(uintptr_t* base, size_t* bytes);   // the host function of the slot at base + 16 * i is table[i] (NULL: none)
+uintptr_t HostFunctionWords(void* fn);
+const unsigned char* WordStubs();
 uint64_t Sentinel();                                  // the guest address a bottom guest call returns to
 
 // The host program counter and stack pointer at a signal.

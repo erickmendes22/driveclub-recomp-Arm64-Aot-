@@ -83,6 +83,11 @@ typedef struct { const char *name; void *function; } RuntimeExport;
 const char *runtime_symbol(const char *nid);
 uintptr_t runtime_lookup(const RuntimeExport *table, size_t count, const char *nid);
 uintptr_t runtime_kernel_resolve(const char *name);
+#if defined(DRIVECLUB_ANDROID_AOT)
+/* Imports with a fixed scalar ABI that can skip generic AOT argument marshalling. */
+int runtime_kernel_word_call(uintptr_t fn);
+int runtime_mutex_word_call(uintptr_t fn);
+#endif
 uintptr_t runtime_file_resolve(const char *name);
 uintptr_t runtime_services_resolve(const char *name);
 uintptr_t runtime_font_resolve(const char *name);

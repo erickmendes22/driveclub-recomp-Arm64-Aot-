@@ -82,6 +82,16 @@ constexpr bool IsReplaceableTemporalShader(std::uint64_t hash, std::uint32_t out
             (hash == 0x403f86d4 && output_slot == 4));
 }
 
+// A color pass following a depth prepass only shades the fragments whose
+// depth matches the existing surface. Keep unusual depth/stencil operations
+// out of this extension to the opaque G-buffer's existing coarse shading.
+constexpr bool PrimedGbuffer(bool android, bool depth_enabled, bool depth_writes, bool equal_depth,
+                             bool stencil_enabled, bool depth_bounds, bool unusual_color_writes,
+                             unsigned active_colors) {
+    return android && depth_enabled && !depth_writes && equal_depth &&
+           !stencil_enabled && !depth_bounds && !unusual_color_writes && active_colors == 3;
+}
+
 constexpr bool MirrorSceneExtent(std::uint32_t width, std::uint32_t height) {
     return width == 768 && height == 512;
 }

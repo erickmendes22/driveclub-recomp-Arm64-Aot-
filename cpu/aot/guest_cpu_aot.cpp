@@ -96,9 +96,9 @@ struct Thread {
     unsigned trace_n = 0;
     // Statistics (only with BB_AOT_STATS).
     std::atomic<uint64_t> unit_dispatch{}, host_calls{}, host_ticks{}, host_timing_samples{};
-    std::atomic<uint64_t> vector_hooks{}, other_hooks{};
+    std::atomic<uint64_t> vector_hooks{}, other_hooks{}, word_host_calls{};
     uint64_t prev_host = 0, prev_units = 0;  // accessed only by the reporter
-    struct DispatchEntry { uint32_t key{}, index{}; };
+    struct DispatchEntry { uint32_t key{}; const UnitFn* slot{}; };
     static constexpr size_t DispatchCacheSize = 128;
     DispatchEntry dispatch_cache[DispatchCacheSize]{};
     unsigned host_depth = 0;
@@ -141,6 +141,7 @@ struct Engine {
     uintptr_t stub_base = 0;
     size_t stub_bytes = 0;
     void* const* stub_fns = nullptr;
+    const unsigned char* stub_word_calls = nullptr;
     // Code the guest may run besides the image (guest_cpu_code ranges).
     std::vector<std::pair<uintptr_t, size_t>> ranges;
     bool stats = false;
@@ -203,10 +204,11 @@ void AddThreadStat(std::atomic<uint64_t>& counter, uint64_t value = 1) {
 void Report(const char* why) {
     static std::mutex report_mutex;
     const std::lock_guard lock{report_mutex};
-    uint64_t unit = 0, host = 0, vector = 0, hooks = 0, timing_samples = 0;
+    uint64_t unit = 0, host = 0, vector = 0, hooks = 0, timing_samples = 0, words = 0;
     for (Thread* t = E.threads.load(); t; t = t->next_registered) {
         unit += t->unit_dispatch.load(std::memory_order_relaxed);
         host += t->host_calls.load(std::memory_order_relaxed);
+        words += t->word_host_calls.load(std::memory_order_relaxed);
         timing_samples += t->host_timing_samples.load(std::memory_order_relaxed);
         vector += t->vector_hooks.load(std::memory_order_relaxed);
         hooks += t->other_hooks.load(std::memory_order_relaxed);
@@ -218,17 +220,18 @@ void Report(const char* why) {
                  (unsigned long long)unit, (unsigned long long)host, (unsigned long long)plt_hops.load(),
                  (unsigned long long)unaligned_atomics.load(), (unsigned long long)unwound_runs.load());
     static uint64_t last = 0;
-    static uint64_t last_unit = 0, last_host = 0, last_vector = 0, last_hooks = 0, last_timing_samples = 0;
+    static uint64_t last_unit = 0, last_host = 0, last_vector = 0, last_hooks = 0, last_timing_samples = 0, last_words = 0;
     const uint64_t now = Ticks();
     const double window = last ? double(now - last) : 0;
     last = now;
     if (window > 0) {
         std::fprintf(stderr, "PERF_AOT interval=%.2f s indirect=%llu host_calls=%llu vector_hooks=%llu other_hooks=%llu "
-                             "host_timing_samples=%llu host_sample_stride=%u\n",
+                             "host_timing_samples=%llu host_sample_stride=%u word_host_calls=%llu\n",
                      window / TicksPerSecond(), (unsigned long long)(unit - last_unit),
                      (unsigned long long)(host - last_host), (unsigned long long)(vector - last_vector),
                      (unsigned long long)(hooks - last_hooks),
-                     (unsigned long long)(timing_samples - last_timing_samples), HostTimingStride);
+                     (unsigned long long)(timing_samples - last_timing_samples), HostTimingStride,
+                     (unsigned long long)(words - last_words));
         std::fprintf(stderr, "  per thread over %.1f s (host = sampled estimate of wall time in host functions):\n",
                      window / TicksPerSecond());
         for (Thread* t = E.threads.load(); t; t = t->next_registered) {
@@ -249,6 +252,7 @@ void Report(const char* why) {
     }
     last_unit = unit;
     last_host = host;
+    last_words = words;
     last_vector = vector;
     last_hooks = hooks;
     last_timing_samples = timing_samples;
@@ -275,16 +279,18 @@ inline UnitFn Lookup(uint64_t offset, Thread* thread = nullptr) {
     if (thread && E.dirty_flags) {
         cached = &thread->dispatch_cache[hash >> 25];
         if (cached->key == key) {
-            return __atomic_load_n(&E.fns[cached->index], __ATOMIC_ACQUIRE);
+            return __atomic_load_n(cached->slot, __ATOMIC_ACQUIRE);
         }
     }
     uint32_t h = hash >> E.shift;
     for (;;) {
         const uint32_t k = E.table[h].key.load(std::memory_order_relaxed);
         if (k == key) {
-            const uint32_t index = E.table[h].index;
-            if (cached) *cached = {key, index};
-            return __atomic_load_n(&E.fns[index], __ATOMIC_ACQUIRE);
+            // BuildTable allocates these slots once. Load their current contents even
+            // on a cache hit, since a patch can replace the entry point.
+            const UnitFn* slot = &E.fns[E.table[h].index];
+            if (cached) *cached = {key, slot};
+            return __atomic_load_n(slot, __ATOMIC_ACQUIRE);
         }
         if (k == 0) return nullptr;
         h = (h + 1) & E.mask;
@@ -326,6 +332,7 @@ bool BuildTable() {
 // the host stack (host_call_arm64.S). The x86-64 unit tests do not call host functions.
 #if defined(__aarch64__)
 extern "C" void bbcpu_aot_host_call(GuestState* s, void* fn);
+extern "C" void bbcpu_aot_host_call_words(GuestState* s, void* fn);
 #else
 [[noreturn]] void bbcpu_aot_host_call(GuestState*, void*) {
     Fatal("host function calls need an AArch64 host (this x86-64 build is for the unit tests)");
@@ -414,7 +421,7 @@ void RestoreLibunwindContext(GuestState& state) {
     state.gregs[RSP] = rsp;
 }
 
-[[gnu::noinline]] void HostCall(GuestState* s, void* fn, Thread* t) {
+[[gnu::noinline]] void HostCall(GuestState* s, void* fn, Thread* t, uint64_t target) {
     if (fn == reinterpret_cast<void*>(guest_cpu_libunwind_setcontext)) {
         RestoreLibunwindContext(*s);
         return;
@@ -422,8 +429,17 @@ void RestoreLibunwindContext(GuestState& state) {
     const uint64_t sp = s->gregs[RSP];
     const uint64_t ret = *reinterpret_cast<const uint64_t*>(sp);
     Trace(t, EvHost, reinterpret_cast<uint64_t>(fn), sp, ret);
+#if defined(__aarch64__)
+    const bool words_only = E.stub_word_calls[(target - E.stub_base) / 16] != 0;
+    const auto bridge = words_only ? bbcpu_aot_host_call_words : bbcpu_aot_host_call;
+#else
+    (void)target;
+    constexpr bool words_only = false;
+    const auto bridge = bbcpu_aot_host_call;
+#endif
     if (E.stats) {
         AddThreadStat(t->host_calls);
+        if (words_only) AddThreadStat(t->word_host_calls);
         bool sample = false;
         if (t->host_depth++ == 0) {
             const uint32_t call = t->host_outer_calls++;
@@ -432,14 +448,14 @@ void RestoreLibunwindContext(GuestState& state) {
             sample = ((call ^ ((call / HostTimingStride) * 41u)) & mask) == 0;
         }
         const uint64_t start = sample ? Ticks() : 0;
-        bbcpu_aot_host_call(s, fn);
+        bridge(s, fn);
         if (sample) {
             AddThreadStat(t->host_ticks, (Ticks() - start) * HostTimingStride);
             AddThreadStat(t->host_timing_samples);
         }
         --t->host_depth;
     } else {
-        bbcpu_aot_host_call(s, fn);
+        bridge(s, fn);
     }
     s->gregs[RSP] = sp + 8;
     s->rip = ret;
@@ -640,7 +656,7 @@ bool IsUnitEntry(uint64_t offset) {
     Thread* t = static_cast<OwnedGuestState*>(s)->owner;
     for (unsigned hops = 0;; ++hops) {
         if (void* fn = StubFunction(target)) {
-            HostCall(s, fn, t);
+            HostCall(s, fn, t, target);
             return;
         }
         const uint64_t offset = target - E.base;
@@ -875,7 +891,7 @@ inline void Dispatch(GuestState* s, uint64_t target, bool tail) {
             return;
         }
     } else if (void* fn = StubFunction(target)) {
-        HostCall(s, fn, t);
+        HostCall(s, fn, t, target);
         return;
     }
     Slow(s, target, tail);
@@ -1040,6 +1056,9 @@ void guest_cpu_init(void* (*map)(size_t size, int prot)) {
         std::printf("AOT xgetbv(0): %#llx\n", (unsigned long long)bbnative::Xgetbv(0));
     }
     E.stub_fns = bbnative::Stubs(&E.stub_base, &E.stub_bytes);
+#if defined(__aarch64__)
+    E.stub_word_calls = bbnative::WordStubs();
+#endif
     if (E.stats) {
         std::atexit([] { Report("exit"); });
         std::thread(StatsThread).detach();
@@ -1059,6 +1078,9 @@ int guest_cpu_libunwind_setcontext(const void*) {
 }
 
 uintptr_t guest_cpu_host_function(void* fn) { return bbnative::HostFunction(fn); }
+#if defined(__aarch64__)
+uintptr_t guest_cpu_host_function_words(void* fn) { return bbnative::HostFunctionWords(fn); }
+#endif
 
 uint64_t guest_cpu_call(uintptr_t fn, unsigned count, const uint64_t* args) {
     return guest_cpu_call_xmm(fn, count, args, 0, nullptr);
@@ -1113,7 +1135,7 @@ uint64_t guest_cpu_call_xmm(uintptr_t fn, unsigned count, const uint64_t* args,
             if (E.stats) AddThreadStat(t->unit_dispatch);
             unit(&s);
         }
-        else if (void* host = StubFunction(rip)) HostCall(&s, host, t);
+        else if (void* host = StubFunction(rip)) HostCall(&s, host, t, rip);
         else if (GranularEntry(&s, rip, t)) {}
         else NoteMiss(&s, rip, t, MissKind::Unwind);
     }

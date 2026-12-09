@@ -108,10 +108,24 @@ int main() {
     assert(loaded.program && loaded.program->native);
     assert(std::memcmp(SrtProgramCode(loaded.program), walker.words.data(), bytes) == 0);
     const std::vector<u32> static_words{
-        SrtMagic, OpPushImm, 0, OpCopyImm, 2, 16, OpCopyImm, 4, 17, OpPop, OpEnd};
+        SrtMagic, OpPushImm, 0, OpCopyImm, 4, 17, OpCopyImm, 2, 16, OpCopyImm, 5, 18,
+        OpPop, OpEnd};
     const auto ranges = StaticGuestRanges(static_words);
-    assert(ranges && ranges->size() == 1 && (*ranges)[0].root_offset == 0u &&
-           (*ranges)[0].first == 8u && (*ranges)[0].end == 20u);
+    assert(ranges && ranges->size() == 2 && (*ranges)[0].root_offset == 0u &&
+           (*ranges)[0].first == 8u && (*ranges)[0].end == 12u &&
+           (*ranges)[1].first == 16u && (*ranges)[1].end == 24u);
+    const auto leaf = Shader::Arm64Srt::Compile(static_words, 19);
+    assert(!leaf.empty());
+    assert(std::ranges::none_of(leaf, [](u32 op) {
+        return (op & 0xffc003ffu) == 0xd10003ffu; // SUB SP,SP,#imm
+    }));
+    const std::vector<u32> stacked_words{
+        SrtMagic, OpPushImm, 0, OpPushImm, 0, OpCopyImm, 0, 16, OpPop, OpPop, OpEnd};
+    const auto stacked = Shader::Arm64Srt::Compile(stacked_words, 17);
+    assert(!stacked.empty());
+    assert(std::ranges::any_of(stacked, [](u32 op) {
+        return (op & 0xffc003ffu) == 0xd10003ffu;
+    }));
 
     // Simulate the decoder retiring queued descriptor writers during a
     // nested walk. Both the pointer load and its resolved destination must

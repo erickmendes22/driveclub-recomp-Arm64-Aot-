@@ -3323,9 +3323,14 @@ void Rasterizer::ApplySceneVrs(const GraphicsPipeline& pipeline, const RenderSta
     const bool scaled_scene = GraphicsCompat::IsScaledVrsScene(
         state.width, state.height, VideoCore::PlannedRenderHeight(), drive_aa->Upscaling(),
         fg_depth && db_desc.first == fg_depth);
-    const bool opaque_gbuffer = depth.depth_enable && depth.depth_write_enable &&
-                                state.depth_stencil_attachment.has_depth &&
-                                std::popcount(key.mrt_mask & 0x7f) >= 3;
+    const unsigned color_targets = std::popcount(key.mrt_mask & 0x7f);
+    const bool primed = GraphicsCompat::PrimedGbuffer(
+        GraphicsCompat::AndroidBuild, depth.depth_enable, depth.depth_write_enable,
+        depth.depth_func == AmdGpu::CompareFunc::Equal, depth.stencil_enable,
+        depth.depth_bounds_enable, depth.enable_color_writes_on_depth_fail ||
+        depth.disable_color_writes_on_depth_pass, color_targets);
+    const bool opaque_gbuffer = depth.depth_enable && state.depth_stencil_attachment.has_depth &&
+                                color_targets >= 3 && (depth.depth_write_enable || primed);
     if (scaled_scene && opaque_gbuffer) {
         GraphicsForensics::Note(GraphicsForensics::Event::SceneVrsScaledCandidate);
     }
@@ -3341,7 +3346,7 @@ void Rasterizer::ApplySceneVrs(const GraphicsPipeline& pipeline, const RenderSta
         std::ranges::all_of(std::span{state.color_attachments}.first(3),
                            [](const auto& color) { return bool(color.image_view); });
     const bool eligible = pipeline.AllowsCoarseShading() && !attachment_feedback_loop &&
-        opaque_gbuffer &&
+        opaque_gbuffer && (depth.depth_write_enable || scaled_scene || reflection) &&
         (scaled_scene || reflection || (state.width >= 960 && state.height >= 540)) &&
         key.num_samples == 1 && key.depth_samples == 1 &&
         key.logic_op == AmdGpu::ColorControl::LogicOp::Copy &&
@@ -3351,6 +3356,11 @@ void Rasterizer::ApplySceneVrs(const GraphicsPipeline& pipeline, const RenderSta
 
     const u32 rate = eligible ? 2 : 1;
     if (eligible) {
+        if (primed) {
+            auto& hits = reflection ? BbAndroidPerf::vrs_primed_reflection :
+                                      BbAndroidPerf::vrs_primed_scene;
+            hits.fetch_add(1, std::memory_order_relaxed);
+        }
         GraphicsForensics::Note(GraphicsForensics::Event::SceneVrsDraw);
         if (scaled_scene) {
             GraphicsForensics::Note(GraphicsForensics::Event::SceneVrsScaledDraw);

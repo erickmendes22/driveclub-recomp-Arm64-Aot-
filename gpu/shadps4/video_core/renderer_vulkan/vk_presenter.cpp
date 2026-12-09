@@ -579,10 +579,12 @@ void ReportDrawBudget(Scheduler& scheduler, u32 batch_limit,
                 take(BbAndroidPerf::readback_submitted_reused), take(BbAndroidPerf::readback_forced_submit));
     std::printf("PERF_PM4_REGISTERS frames=%u identical_writes_skipped=%llu\n", frames,
                 take(BbAndroidPerf::unchanged_register_writes));
-    std::printf("PERF_VRS frames=%u draws=%llu scaled_draws=%llu scaled_candidates=%llu\n", frames,
+    std::printf("PERF_VRS frames=%u draws=%llu scaled_draws=%llu scaled_candidates=%llu "
+                "primed_scene=%llu primed_reflection=%llu\n", frames,
                 static_cast<unsigned long long>(vrs_draws - previous_vrs_draws),
                 static_cast<unsigned long long>(vrs_scaled_draws - previous_vrs_scaled_draws),
-                static_cast<unsigned long long>(vrs_scaled_candidates - previous_vrs_scaled_candidates));
+                static_cast<unsigned long long>(vrs_scaled_candidates - previous_vrs_scaled_candidates),
+                take(BbAndroidPerf::vrs_primed_scene), take(BbAndroidPerf::vrs_primed_reflection));
     previous_vrs_draws = vrs_draws;
     previous_vrs_scaled_draws = vrs_scaled_draws;
     previous_vrs_scaled_candidates = vrs_scaled_candidates;

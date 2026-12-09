@@ -54,6 +54,9 @@ struct UnitEntry { uint64_t vaddr; void (*fn)(GuestState*); };
 #else
 extern "C" void* runtime_low_map(size_t, int);
 uint64_t host_add(uint64_t a, uint64_t b) { return a + b + 1; }
+uint64_t host_six(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+    return a + 2*b + 3*c + 4*d + 5*e + 6*f;
+}
 uint64_t host_many(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f,
                    uint64_t g, uint64_t h, uint64_t i, uint64_t j, uint64_t k, uint64_t l,
                    uint64_t m, uint64_t n, uint64_t o, uint64_t p) {
@@ -134,6 +137,14 @@ int main(int argc, char** argv) {
     guest_cpu_call(large_thunk, 2, large_args);
     if (large.first != 1234 || large.second != 1235 || large.third != (large_args[0] ^ 1234)) return 11;
     std::puts("PASS: AOT host bridge passes 16 integers, 8 FP arguments, register pairs and indirect returns");
+    const auto six = reinterpret_cast<void*>(host_six);
+    const auto scalar = guest_cpu_host_function_words(six);
+    const auto generic = guest_cpu_host_function(six);
+    if (scalar == generic || scalar != guest_cpu_host_function_words(six)) return 12;
+    if (guest_cpu_call(scalar, 6, many) != 91 || guest_cpu_call(generic, 6, many) != 91) return 13;
+    const auto scalar_nested = guest_cpu_host_function_words(reinterpret_cast<void*>(host_reentry));
+    if (guest_cpu_call(scalar_nested, 1, &entry) != 43) return 14;
+    std::puts("PASS: AOT scalar bridge, separate generic slots and nested guest reentry");
     guest_cpu_thread_end();
     munmap(image, page);
     std::puts("PASS: AOT dispatch, ARM64 host bridge, nested guest calls and thread isolation");
