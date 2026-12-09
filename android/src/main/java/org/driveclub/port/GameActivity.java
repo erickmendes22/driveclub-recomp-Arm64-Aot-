@@ -229,7 +229,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                                 render.archivePatches, appliedPatches, render.archivePatches & ~appliedPatches,
                                 files.hasFile(ArchiveQuality.PACK)));
                     } catch (java.io.IOException e) {
-                        log.write("Patches", "Perfil da corrida original: " + e.getMessage());
+                        log.write("Patches", "Perfil da corrida original: " + e.toString() +
+                                (e.getCause() == null ? "" : " · causa: " + e.getCause().toString()));
                     }
                 }
                 String profilePath = "";

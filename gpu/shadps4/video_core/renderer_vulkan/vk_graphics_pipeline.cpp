@@ -7,6 +7,7 @@
 
 #include "common/assert.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_discard_frag.h"
+#include "shader_recompiler/backend/spirv/empty_fragment.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_quad_rect.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
@@ -466,7 +467,50 @@ GraphicsPipeline::GraphicsPipeline(
 
     auto [pipeline_result, pipe] =
         device.createGraphicsPipelineUnique(pipeline_cache, pipeline_info);
-    for (u32 attempt = 1; pipeline_result != vk::Result::eSuccess &&
+#ifdef __ANDROID__
+    // The Qualcomm ICD rejects some vertex-only pipelines. For a pass with
+    // no color outputs, retry with an empty fragment stage. The depth/stencil
+    // state, vertex work, descriptors and all existing shader stages stay intact.
+    const bool qualcomm = instance.GetDriverID() == vk::DriverId::eQualcommProprietary;
+    const bool vertex_only_rejection = qualcomm && pipeline_result == vk::Result::eErrorUnknown &&
+        key.num_color_attachments == 0 && key.mrt_mask == 0 &&
+        !clip_distance_emulation && !sdata.multisampling.alphaToCoverageEnable &&
+        !sdata.multisampling.sampleShadingEnable &&
+        std::ranges::none_of(shader_stages, [](const auto& s) {
+            return s.stage == vk::ShaderStageFlagBits::eFragment;
+        });
+    if (vertex_only_rejection) {
+        const auto& code = Shader::Backend::SPIRV::EmptyFragment;
+        const vk::ShaderModuleCreateInfo module_info{
+            .codeSize = code.size() * sizeof(u32), .pCode = code.data(),
+        };
+        auto [fs_result, fs] = device.createShaderModule(module_info);
+        if (fs_result == vk::Result::eSuccess && fs) {
+            shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
+                .stage = vk::ShaderStageFlagBits::eFragment, .module = fs, .pName = "main",
+            });
+            auto fallback_info = pipeline_info;
+            fallback_info.stageCount = static_cast<u32>(shader_stages.size());
+            fallback_info.pStages = shader_stages.data();
+            auto retried = device.createGraphicsPipelineUnique(pipeline_cache, fallback_info);
+            device.destroyShaderModule(fs);
+            shader_stages.pop_back();
+            if (retried.result == vk::Result::eSuccess) {
+                pipeline_result = retried.result;
+                pipe = std::move(retried.value);
+            }
+            LOG_WARNING(Render_Vulkan, "Qualcomm vertex-only pipeline fallback ({}): {}",
+                        debug_str, vk::to_string(retried.result));
+        }
+    }
+    // Avoid the one-second loop for the same rejected vertex-only configuration.
+    // Preserve the original retries for all other errors and graphics paths.
+    const bool deterministic_rejection = vertex_only_rejection &&
+                                         pipeline_result == vk::Result::eErrorUnknown;
+#else
+    constexpr bool deterministic_rejection = false;
+#endif
+    for (u32 attempt = 1; !deterministic_rejection && pipeline_result != vk::Result::eSuccess &&
                           RetryPipelineCreation(pipeline_result, attempt, "graphics", debug_str.c_str());
          ++attempt) {
         auto retried = device.createGraphicsPipelineUnique(pipeline_cache, pipeline_info);

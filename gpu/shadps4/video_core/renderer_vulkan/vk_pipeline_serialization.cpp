@@ -283,7 +283,7 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
         instance, scheduler, desc_heap, profile, sel.graphics_key, *pipeline_cache, sel.infos,
         sel.runtime_infos, sel.FetchShader(), sel.modules, sdata, true, &sel.image_binding_counts);
 
-    return true;
+    return bool(it.value()->Handle());
 }
 
 bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) {
@@ -376,7 +376,7 @@ void PipelineCache::WarmUp() {
     const auto driver_suffix = fmt::format("-vk{:04x}-{:08x}-{}-{:08x}-{:02x}{}",
         instance.GetVendorID(), instance.GetDeviceID(), u32(instance.GetDriverID()),
         instance.GetDriverVersion(), fmt::join(uuid.begin(), uuid.end(), ""),
-        profile.uniform_buffer_slots ? "-ubo-v2" : "");
+        profile.uniform_buffer_slots ? "-ubo-v3" : "");
     std::printf("GPU: Android pipeline cache driver key %s\n", driver_suffix.c_str());
     Storage::DataBase::Instance().Open(driver_suffix);
 #else

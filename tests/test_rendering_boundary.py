@@ -380,11 +380,12 @@ void DepthAtlasCases() {
     color.color_attachments[0].image_view = View(2);
     color.color_attachments[0].image_layout = vk::ImageLayout::eColorAttachmentOptimal;
     color_scheduler.BeginRendering(color, 0, &first);
-    Check(color_scheduler.events.back().area == region,
-          "known color-and-depth shadow atlas uses the aligned render area");
-    color_scheduler.BeginRendering(color, 0, &elsewhere);
     Check(color_scheduler.events.back().area == full,
-          "color shadow atlas expands if a later draw would leave the active region");
+          "color-and-depth atlas retains the 0.84 full-area path");
+    const auto color_before = color_scheduler.events.size();
+    color_scheduler.BeginRendering(color, 0, &elsewhere);
+    Check(color_scheduler.events.size() == color_before && color_scheduler.events.back().area == full,
+          "a later scissor cannot force a redundant color-atlas store/load");
     color_scheduler.EndRendering();
     color.color_attachments[0].image_layout = vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT;
     color_scheduler.BeginRendering(color, 0, &elsewhere);

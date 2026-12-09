@@ -447,13 +447,18 @@ private:
                 return compare(desc.GetSharp(inputs));
             });
         };
-        u32 index = 0;
-        for (const auto& desc : info.buffers) {
-            const auto sharp = desc.GetSharp(inputs);
-            const u8 uniform_class = uniform_profile.uniform_buffer_max_range
-                ? UniformBufferSizeLog2(uniform_profile, info, desc, sharp, index) : 0;
-            ++index;
-            if (!buffer(sharp, uniform_class)) return false;
+        // Preserve the 0.84 storage-buffer fast path, with no UBO eligibility
+        // calculation or extra per-buffer branch when the profile is disabled.
+        if (!uniform_profile.uniform_buffer_max_range) {
+            if (!matches(info.buffers, [&](AmdGpu::Buffer sharp) { return buffer(sharp); })) return false;
+        } else {
+            u32 index = 0;
+            for (const auto& desc : info.buffers) {
+                const auto sharp = desc.GetSharp(inputs);
+                if (!buffer(sharp, UniformBufferSizeLog2(uniform_profile, info, desc, sharp, index++))) {
+                    return false;
+                }
+            }
         }
         return matches(info.images, image) && matches(info.fmasks, image) &&
                matches(info.samplers, field);

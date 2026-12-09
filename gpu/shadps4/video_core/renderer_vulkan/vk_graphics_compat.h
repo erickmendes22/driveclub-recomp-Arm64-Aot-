@@ -42,7 +42,7 @@ constexpr bool HeavyMrtBatch(unsigned width, unsigned height, unsigned colors) {
 }
 constexpr bool ExtendDrawBatch(std::uint32_t soft, std::uint32_t draws, bool enabled,
                                bool open_pass, bool previous_submit_busy,
-                               bool heavy_mrt = false) {
+                               bool heavy_mrt = false, bool costly_submit = false) {
     if (!enabled || !open_pass || soft != 256 || draws < soft) {
         return false;
     }
@@ -52,7 +52,11 @@ constexpr bool ExtendDrawBatch(std::uint32_t soft, std::uint32_t draws, bool ena
     if (draws < 384) {
         return true;
     }
-    return heavy_mrt && draws < 512 && (draws > 384 || previous_submit_busy);
+    // Qualcomm's queue.submit takes several times longer per call than Turnip.
+    // Keep recording while previous work is still running; never increase the
+    // cap above 512 or postpone a submission at either decision point if the GPU has caught up.
+    return (heavy_mrt || costly_submit) && draws < 512 &&
+           (draws > 384 || previous_submit_busy);
 }
 struct CompositionViewport {
     std::uint32_t width, height;

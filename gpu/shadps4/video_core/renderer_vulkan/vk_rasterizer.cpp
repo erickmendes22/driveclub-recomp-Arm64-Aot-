@@ -2448,13 +2448,15 @@ void Rasterizer::FlushLongBatch() {
         pass->width, pass->height, pass->num_color_attachments) &&
         std::ranges::all_of(std::span{pass->color_attachments}.first(3),
                            [](const auto& color) { return bool(color.image_view); });
-    // Recheck GPU progress at both thresholds. Only the measured MRT passes
-    // may continue beyond 384, and ordinary passes retain the old hard cap.
-    const bool check_busy = batch_draws == interval || (heavy_mrt && batch_draws == 384);
+    // Recheck at both thresholds. The expensive Qualcomm submission path
+    // can also extend an ordinary pass while the preceding batch is busy.
+    const bool costly_submit = instance.GetDriverID() == vk::DriverId::eQualcommProprietary;
+    const bool check_busy = batch_draws == interval ||
+                            ((heavy_mrt || costly_submit) && batch_draws == 384);
     const bool previous_busy = can_extend && open_pass && check_busy &&
                                tick > 1 && !scheduler.IsFree(tick - 1);
     if (GraphicsCompat::ExtendDrawBatch(interval, batch_draws, can_extend, open_pass,
-                                        previous_busy, heavy_mrt)) {
+                                        previous_busy, heavy_mrt, costly_submit)) {
         if (batch_draws == interval) {
             BbAndroidPerf::draw_batch_extensions.fetch_add(1, std::memory_order_relaxed);
         }
@@ -5570,11 +5572,8 @@ void Rasterizer::BeginDrawPass(const GraphicsPipeline& pipeline, const RenderSta
     const auto* fragment = pipeline.GetStages()[u32(Shader::SwStage::Fragment)];
     const vk::Rect2D* scissor = nullptr;
 #ifdef __ANDROID__
-    const bool color_shadow_atlas = state.num_color_attachments == 1 &&
-        state.width == 2048 && state.height == 4096 && state.depth_stencil_attachment.has_depth;
-    if (!attachment_feedback_loop &&
-        (state.num_color_attachments == 0 || state.num_color_attachments == 3 ||
-         color_shadow_atlas) &&
+    if ((state.num_color_attachments == 0 ||
+         (state.num_color_attachments == 3 && !attachment_feedback_loop)) &&
         pipeline.GetGraphicsKey().num_samples == 1 &&
         pipeline.GetGraphicsKey().depth_samples == 1) {
         const auto& scissors = scheduler.GetDynamicState().scissors;

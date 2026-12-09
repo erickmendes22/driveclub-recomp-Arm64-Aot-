@@ -103,6 +103,28 @@ public final class ArchiveQualityTest extends InstrumentationTestCase {
         }
     }
 
+    public void testEmbeddedLegacyBytesAndInheritedMirrorDoNotRequireDom() throws Exception {
+        String original = "BIN\u00ff<ViewportQuality>\r\n" +
+                "<!-- legacy -- comment \u00ff and reserved space for inherited mirror settings .................................................... -->\r\n" +
+                "<Configuration name='default'><SolQualityTag name='static_objects'><Settings shadowCullThreshold='0.02' lodBias='-2.0'/></SolQualityTag>" +
+                "<SolQualityTag name='ground'><Settings lodBias='-1.0'/></SolQualityTag>" +
+                "<ShadowSplit split='0' numLookups='32'/><ShadowSplit split='1' numLookups='8'/><Lighting maxShadowCastingSpots='8'/></Configuration>" +
+                "<Configuration name='RearView' parent='default'><SolQualityTag name='static_objects'><Settings lodBias='-2.0'/></SolQualityTag></Configuration>" +
+                "</ViewportQuality>END\u00fe";
+        byte[] bytes = original.getBytes(StandardCharsets.ISO_8859_1);
+        assertEquals(15, ArchiveQuality.apply(bytes, 15));
+        String changed = new String(bytes, StandardCharsets.ISO_8859_1);
+        assertEquals(original.length(), changed.length());
+        assertTrue(changed.startsWith("BIN\u00ff<ViewportQuality>"));
+        assertTrue(changed.endsWith("</ViewportQuality>END\u00fe"));
+        assertTrue(changed.contains("shadowCullThreshold='0.025'"));
+        assertTrue(changed.contains("lodBias='-1.5'"));
+        assertTrue(changed.contains("lodBias=\"-0.5\""));
+        assertTrue(changed.contains("numLookups='4'"));
+        assertTrue(changed.contains("maxShadowCastingSpots='6'"));
+        assertTrue(changed.contains("numLookups='32'"));
+    }
+
     public void testAbsentPatchTargetLeavesOriginalPackIntact() throws Exception {
         byte[] original = "<ViewportQuality><Configuration name=\"default\" /></ViewportQuality>"
                 .getBytes(StandardCharsets.UTF_8);

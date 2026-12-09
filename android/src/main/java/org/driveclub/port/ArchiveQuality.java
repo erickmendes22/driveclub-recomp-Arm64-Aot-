@@ -1,23 +1,11 @@
 package org.driveclub.port;
 
-import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
-import java.nio.charset.StandardCharsets;
-import java.util.Arrays;
 import java.util.Locale;
-import javax.xml.parsers.DocumentBuilderFactory;
-import javax.xml.transform.OutputKeys;
-import javax.xml.transform.Transformer;
-import javax.xml.transform.TransformerFactory;
-import javax.xml.transform.dom.DOMSource;
-import javax.xml.transform.stream.StreamResult;
-import org.w3c.dom.Element;
-import org.w3c.dom.Node;
 
 final class ArchiveQuality {
     static final String PACK = "global.rpk";
@@ -170,160 +158,7 @@ final class ArchiveQuality {
 
     private static IOException invalid(String detail) { return new IOException("Qualidade da corrida: " + detail); }
 
-    // Edit a single embedded document in place. Its byte count must be constant
-    // because the game's resource pack records every resource offset and size.
     static int apply(byte[] pack, int requested) throws IOException {
-        byte[] open = "<ViewportQuality>".getBytes(StandardCharsets.US_ASCII);
-        byte[] close = "</ViewportQuality>".getBytes(StandardCharsets.US_ASCII);
-        int start = find(pack, open, 0);
-        int end = start < 0 ? -1 : find(pack, close, start + open.length);
-        if (end < 0) throw invalid("ViewportQuality ausente");
-        int length = end + close.length - start;
-        if (length > 4 << 20) throw invalid("ViewportQuality excede o limite");
-
-        try {
-            DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
-            factory.setExpandEntityReferences(false);
-            factory.setIgnoringComments(true);
-            // Android's native DOM factory does not implement the SAX feature
-            // URIs accepted by desktop Xerces. Reject external entity requests
-            // through the portable DocumentBuilder API instead.
-            javax.xml.parsers.DocumentBuilder builder = factory.newDocumentBuilder();
-            builder.setEntityResolver((publicId, systemId) -> {
-                throw new org.xml.sax.SAXException("Entidade externa não permitida");
-            });
-            Element root = builder.parse(new ByteArrayInputStream(pack, start, length))
-                    .getDocumentElement();
-            Element defaults = namedChild(root, "Configuration", "default");
-            if (defaults == null) throw invalid("configuração padrão ausente");
-            int applied = 0;
-            for (Element config = firstElement(root); config != null; config = nextElement(config)) {
-                if (!config.getTagName().equals("Configuration")) continue;
-                String name = config.getAttribute("name");
-                boolean race = name.equals("OnePlayer2D") || name.equals("OnePlayer2DInCar");
-                boolean mirror = name.equals("RearView") || name.equals("RearViewTunnel") ||
-                        name.equals("RearViewMirror");
-                if ((requested & DISTANT_CASTERS) != 0 && (config == defaults || race) &&
-                        tuneTags(config, defaults, "shadowCullThreshold", true)) applied |= DISTANT_CASTERS;
-                if ((requested & MIRROR_LOD) != 0 && mirror &&
-                        tuneTags(config, defaults, "lodBias", false)) applied |= MIRROR_LOD;
-                if ((requested & DISTANT_FILTER) != 0 && (config == defaults || race) &&
-                        lowerDistantFilter(config)) applied |= DISTANT_FILTER;
-                if ((requested & LOCAL_SPOTS) != 0 && (config == defaults || race) &&
-                        capSpots(config)) applied |= LOCAL_SPOTS;
-            }
-            if (applied == 0) return 0;
-
-            removeWhitespace(root);
-            Transformer formatter = TransformerFactory.newInstance().newTransformer();
-            formatter.setOutputProperty(OutputKeys.OMIT_XML_DECLARATION, "yes");
-            formatter.setOutputProperty(OutputKeys.INDENT, "no");
-            ByteArrayOutputStream buffer = new ByteArrayOutputStream(length);
-            formatter.transform(new DOMSource(root), new StreamResult(buffer));
-            byte[] changed = buffer.toByteArray();
-            int closeAt = changed.length - close.length;
-            if (changed.length > length || closeAt < 0 ||
-                    find(changed, close, closeAt) != closeAt) throw invalid("edições excedem o espaço do recurso");
-            System.arraycopy(changed, 0, pack, start, closeAt);
-            Arrays.fill(pack, start + closeAt, end, (byte) ' ');
-            System.arraycopy(close, 0, pack, end, close.length);
-            return applied;
-        } catch (IOException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new IOException("Qualidade da corrida: não foi possível editar ViewportQuality", e);
-        }
-    }
-
-    private static boolean tuneTags(Element config, Element defaults, String attribute, boolean shadows) {
-        boolean changed = false;
-        for (String name : new String[]{"static_objects", "ground", "transient"}) {
-            Element tag = namedChild(config, "SolQualityTag", name);
-            Element settings = tag == null ? null : child(tag, "Settings");
-            Element inherited = namedChild(defaults, "SolQualityTag", name);
-            Element fallback = inherited == null ? null : child(inherited, "Settings");
-            // Existing settings may cite the default tag. Never create an unknown tag
-            // on an inherited view, because the game's parser expects a parent entry.
-            Element source = settings != null && settings.hasAttribute(attribute) ? settings : fallback;
-            if (source == null || !source.hasAttribute(attribute)) continue;
-            if (shadows && source != settings) continue; // The default adjustment is inherited already.
-            final float original;
-            try { original = Float.parseFloat(source.getAttribute(attribute)); }
-            catch (NumberFormatException e) { continue; }
-            if (!Float.isFinite(original) || (shadows && (original <= 0 || original > 0.1f))) continue;
-            if (settings == null) {
-                if (tag == null) {
-                    tag = config.getOwnerDocument().createElement("SolQualityTag");
-                    tag.setAttribute("name", name);
-                    config.appendChild(tag);
-                }
-                settings = config.getOwnerDocument().createElement("Settings");
-                tag.appendChild(settings);
-            }
-            settings.setAttribute(attribute, Float.toString(shadows ? original * 1.25f : original + 0.5f));
-            changed = true;
-        }
-        return changed;
-    }
-
-    private static boolean lowerDistantFilter(Element config) {
-        boolean changed = false;
-        for (Element node = firstElement(config); node != null; node = nextElement(node)) {
-            if (!node.getTagName().equals("ShadowSplit") ||
-                    !node.getAttribute("split").matches("[123]")) continue;
-            if (node.getAttribute("numLookups").matches("8|16|32")) {
-                node.setAttribute("numLookups", "4");
-                changed = true;
-            }
-        }
-        return changed;
-    }
-
-    private static boolean capSpots(Element config) {
-        Element lighting = child(config, "Lighting");
-        if (lighting == null) return false;
-        int limit;
-        try { limit = Integer.parseInt(lighting.getAttribute("maxShadowCastingSpots")); }
-        catch (NumberFormatException e) { return false; }
-        if (limit < 5 || limit > 128) return false;
-        lighting.setAttribute("maxShadowCastingSpots", Integer.toString(Math.max(4, limit - limit / 4)));
-        return true;
-    }
-
-    private static Element child(Element parent, String type) {
-        for (Element n = firstElement(parent); n != null; n = nextElement(n))
-            if (n.getTagName().equals(type)) return n;
-        return null;
-    }
-
-    private static Element namedChild(Element parent, String type, String name) {
-        for (Element n = firstElement(parent); n != null; n = nextElement(n))
-            if (n.getTagName().equals(type) && n.getAttribute("name").equals(name)) return n;
-        return null;
-    }
-
-    private static Element firstElement(Node parent) { return elementOrNext(parent.getFirstChild()); }
-    private static Element nextElement(Node node) { return elementOrNext(node.getNextSibling()); }
-
-    private static Element elementOrNext(Node node) {
-        for (; node != null; node = node.getNextSibling()) if (node instanceof Element) return (Element) node;
-        return null;
-    }
-
-    private static void removeWhitespace(Node parent) {
-        for (Node n = parent.getFirstChild(); n != null; ) {
-            Node next = n.getNextSibling();
-            if (n.getNodeType() == Node.TEXT_NODE && n.getNodeValue().trim().isEmpty()) parent.removeChild(n);
-            else if (n instanceof Element) removeWhitespace(n);
-            n = next;
-        }
-    }
-
-    private static int find(byte[] haystack, byte[] needle, int at) {
-        outer: for (int i = at; i <= haystack.length - needle.length; i++) {
-            for (int j = 0; j < needle.length; j++) if (haystack[i + j] != needle[j]) continue outer;
-            return i;
-        }
-        return -1;
+        return ArchiveQualityEditor.apply(pack, requested);
     }
 }

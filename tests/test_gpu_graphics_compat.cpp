@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cstdio>
 #include "shader_recompiler/backend/spirv/early_fragment_tests.h"
+#include "shader_recompiler/backend/spirv/empty_fragment.h"
 #include "video_core/renderer_vulkan/vk_graphics_compat.h"
 using namespace Vulkan::GraphicsCompat;
 static_assert(!RangeBarriers(nullptr, true));
@@ -41,6 +42,11 @@ static_assert(!ExtendDrawBatch(256, 400, false, true, true, true));
 static_assert(!ExtendDrawBatch(256, 256, true, false, true));
 static_assert(!ExtendDrawBatch(256, 256, false, true, true));
 static_assert(!ExtendDrawBatch(96, 96, true, true, true));
+static_assert(ExtendDrawBatch(256, 384, true, true, true, false, true));
+static_assert(!ExtendDrawBatch(256, 384, true, true, false, false, true));
+static_assert(!ExtendDrawBatch(256, 512, true, true, true, false, true));
+static_assert(!ExtendDrawBatch(256, 256, true, false, true, false, true));
+static_assert(!ExtendDrawBatch(256, 256, true, true, false, false, true));
 static_assert(LimitCompositionViewport(2688, 1216, 1280, 720) == CompositionViewport{1280, 720});
 static_assert(LimitCompositionViewport(2688, 1216, 1920, 1080) == CompositionViewport{1920, 1080});
 static_assert(LimitCompositionViewport(960, 540, 1280, 720) == CompositionViewport{960, 540});
@@ -105,5 +111,13 @@ int main() {
     forbidden = shader;
     forbidden[6] = u32(spv::ExecutionModel::Vertex);
     assert(WithEarlyFragmentTests(forbidden).empty());
-    std::puts("PASS: Android Vulkan defaults, read-only VRS and early fragment tests");
+    const auto& empty = Shader::Backend::SPIRV::EmptyFragment;
+    assert(empty[0] == spv::MagicNumber && empty[3] == 5);
+    assert(empty[10] == op(spv::Op::OpEntryPoint, 5));
+    assert(empty[11] == u32(spv::ExecutionModel::Fragment));
+    assert(empty[15] == op(spv::Op::OpExecutionMode, 3));
+    assert(empty[17] == u32(spv::ExecutionMode::OriginUpperLeft));
+    assert(empty[30] == op(spv::Op::OpReturn, 1));
+    assert(empty[31] == op(spv::Op::OpFunctionEnd, 1));
+    std::puts("PASS: Android Vulkan defaults, Qualcomm batch policy and empty fragment fallback");
 }
