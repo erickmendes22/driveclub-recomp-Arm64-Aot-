@@ -376,7 +376,7 @@ void PipelineCache::WarmUp() {
     const auto driver_suffix = fmt::format("-vk{:04x}-{:08x}-{}-{:08x}-{:02x}{}",
         instance.GetVendorID(), instance.GetDeviceID(), u32(instance.GetDriverID()),
         instance.GetDriverVersion(), fmt::join(uuid.begin(), uuid.end(), ""),
-        profile.uniform_buffer_slots ? "-ubo" : "");
+        profile.uniform_buffer_slots ? "-ubo-v2" : "");
     std::printf("GPU: Android pipeline cache driver key %s\n", driver_suffix.c_str());
     Storage::DataBase::Instance().Open(driver_suffix);
 #else

@@ -128,10 +128,36 @@ int main() {
     large_uniform.buffers[0] = Resource(sharp, false);
     Check(!(ubo == Shader::StageSpecialization{large_uniform, fragment_runtime, qualcomm, {}}),
           "UBO cannot be reused for an oversized storage binding");
-    saved.Build(uniforms, fragment_runtime, {}, true);
+    saved.Build(uniforms, fragment_runtime, {}, qualcomm);
     Check(saved.Matches(uniforms, fragment_runtime, {}) &&
           !saved.Matches(large_uniform, fragment_runtime, {}),
-          "the exact memo sees buffer-range changes with Qualcomm UBOs");
+          "the exact memo sees UBO-to-storage transitions");
+    auto same_bucket = uniforms;
+    sharp.num_records = 129;
+    same_bucket.buffers[0] = Resource(sharp, false);
+    Check(saved.Matches(same_bucket, fragment_runtime, {}) &&
+          ubo == Shader::StageSpecialization{same_bucket, fragment_runtime, qualcomm, {}},
+          "changing the real range within a UBO class reuses the shader");
+    auto smaller_bucket = uniforms;
+    sharp.num_records = 64;
+    smaller_bucket.buffers[0] = Resource(sharp, false);
+    Check(!saved.Matches(smaller_bucket, fragment_runtime, {}),
+          "changing the compiled UBO array class requires another shader");
+    for (const u32 alignment : {4u, 16u, 64u, 128u, 256u}) {
+        auto p = qualcomm;
+        p.uniform_buffer_alignment = alignment;
+        for (u32 size = 4; size <= 16384; size += 4) {
+            auto candidate = AmdGpu::Buffer::Placeholder(size);
+            const auto cls = Shader::UniformBufferSizeLog2(p, uniforms, uniforms.buffers[0], candidate, 0);
+            if (!cls) continue;
+            const u32 safe = Shader::UniformWideVectors(1u << cls, alignment);
+            Check(safe * 16 <= size, "wide UBO loads fit the actual descriptor even without alignment padding");
+        }
+    }
+    auto overflowing = AmdGpu::Buffer::Placeholder(0x40000080u);
+    overflowing.stride = 4;
+    Check(!Shader::UniformBufferSizeLog2(qualcomm, uniforms, uniforms.buffers[0], overflowing, 0),
+          "overflowing guest range cannot masquerade as a small uniform buffer");
     auto writable_uniform = uniforms;
     writable_uniform.buffers[0].is_written = true;
     Check(Shader::StageSpecialization{writable_uniform, fragment_runtime, qualcomm, {}}

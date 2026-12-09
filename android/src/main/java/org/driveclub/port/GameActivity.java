@@ -225,7 +225,9 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                     try {
                         int appliedPatches = files.configureArchiveQuality(render.archivePatches);
                         log.write("Patches", String.format(java.util.Locale.ROOT,
-                                "Corrida solicitados=%x aplicados=%x", render.archivePatches, appliedPatches));
+                                "Corrida solicitados=%x aplicados=%x ausentes=%x overlay=%s",
+                                render.archivePatches, appliedPatches, render.archivePatches & ~appliedPatches,
+                                files.hasFile(ArchiveQuality.PACK)));
                     } catch (java.io.IOException e) {
                         log.write("Patches", "Perfil da corrida original: " + e.getMessage());
                     }

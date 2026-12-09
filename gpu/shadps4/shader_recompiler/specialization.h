@@ -43,6 +43,7 @@ struct BufferSpecialization {
         return stride == other.stride && is_formatted == other.is_formatted &&
                swizzle_enable == other.swizzle_enable &&
                add_tid_enable == other.add_tid_enable && is_coherent == other.is_coherent &&
+               uniform_buffer_size_log2 == other.uniform_buffer_size_log2 &&
                (!is_formatted ||
                 (data_format == other.data_format && num_format == other.num_format &&
                  dst_select == other.dst_select && num_conversion == other.num_conversion)) &&
@@ -337,10 +338,12 @@ struct StageSpecializationKey {
     }
 
     void Build(const Info& info, const RuntimeInfo& runtime_info_, Backend::Bindings start_,
-               bool uniform_buffers = false) {
+               const Profile& profile = {}) {
         runtime_info = runtime_info_;
         start = start_;
-        uniform_buffer_ranges = uniform_buffers;
+        uniform_profile.uniform_buffer_max_range = profile.uniform_buffer_max_range;
+        uniform_profile.uniform_buffer_alignment = profile.uniform_buffer_alignment;
+        uniform_profile.uniform_buffer_slots = profile.uniform_buffer_slots;
         inline_source = nullptr;
         inline_dwords = 0;
         if (CanCompareInline(info)) {
@@ -373,7 +376,7 @@ private:
     const Info* inline_source{};
     u32 inline_dwords{};
     VAddr inline_base{};
-    bool uniform_buffer_ranges{};
+    Profile uniform_profile{};
 
     static size_t Size(const Info& info, const Gcn::FetchShaderData* fetch) {
         size_t bytes = sizeof(u8) + info.buffers.size() * sizeof(AmdGpu::Buffer) +
@@ -407,10 +410,12 @@ private:
 
     template <typename Field>
     bool Visit(const Info& info, const Gcn::FetchShaderData* fetch, Field&& field) const {
-        const auto buffer = [&](AmdGpu::Buffer sharp, bool keep_range = false) {
-            // UBO eligibility and declared array size also depend on the descriptor's range.
-            sharp.base_address = keep_range && sharp.base_address != 0;
-            if (!keep_range) sharp.num_records = sharp.num_records != 0;
+        const auto buffer = [&](AmdGpu::Buffer sharp, u8 uniform_class = 0) {
+            // Preserve validity and the compiled array-size class, not the exact
+            // runtime descriptor range or address. Equal classes use identical
+            // SPIR-V; the recorder still binds the real range on each draw.
+            sharp.base_address = 0;
+            sharp.num_records = sharp.num_records ? 1u + uniform_class : 0u;
             return field(sharp);
         };
         const auto image = [&](AmdGpu::Image sharp) {
@@ -442,10 +447,16 @@ private:
                 return compare(desc.GetSharp(inputs));
             });
         };
-        return matches(info.buffers, [&](AmdGpu::Buffer sharp) {
-                   return buffer(sharp, uniform_buffer_ranges);
-               }) && matches(info.images, image) &&
-               matches(info.fmasks, image) && matches(info.samplers, field);
+        u32 index = 0;
+        for (const auto& desc : info.buffers) {
+            const auto sharp = desc.GetSharp(inputs);
+            const u8 uniform_class = uniform_profile.uniform_buffer_max_range
+                ? UniformBufferSizeLog2(uniform_profile, info, desc, sharp, index) : 0;
+            ++index;
+            if (!buffer(sharp, uniform_class)) return false;
+        }
+        return matches(info.images, image) && matches(info.fmasks, image) &&
+               matches(info.samplers, field);
     }
 };
 

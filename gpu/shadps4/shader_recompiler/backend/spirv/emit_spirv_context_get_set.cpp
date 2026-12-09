@@ -187,8 +187,9 @@ void PlanWideLoads(EmitContext& ctx, const IR::Program& program) {
             if (std::ranges::any_of(side_effects, [&](u32 p) { return p > lo && p < hi; })) {
                 continue;
             }
-            // The wide SSBO load checks a runtime array length, which fixed UBO arrays lack.
-            if (ctx.buffers[run.handle].uniform) continue;
+            // A fixed UBO has no OpArrayLength. Only group loads if there is a
+            // guaranteed in-range prefix for every descriptor in this permutation.
+            if (ctx.buffers[run.handle].uniform && !ctx.buffers[run.handle].uniform_wide_vectors) continue;
             const u32 group = u32(ctx.wide_groups.size());
             ctx.wide_groups.push_back({run.handle, run.base, run.first, Id{}});
             for (u32 i = 0; i < 4; ++i) {
@@ -211,7 +212,9 @@ static Id EmitWideDwordLoad(EmitContext& ctx, const EmitContext::BufferDefinitio
     const auto [narrow_id, narrow_pointer] = buffer.Alias(PointerType::U32);
     const Id aligned{ctx.OpIEqual(ctx.U1[1], ctx.OpBitwiseAnd(ctx.U32[1], index, ctx.ConstU32(3U)),
                                   ctx.u32_zero_value)};
-    const Id inside{ctx.OpULessThan(ctx.U1[1], wide_index, ctx.OpArrayLength(ctx.U32[1], wide_id, 0U))};
+    const Id vectors = buffer.uniform ? ctx.ConstU32(buffer.uniform_wide_vectors)
+                                      : ctx.OpArrayLength(ctx.U32[1], wide_id, 0U);
+    const Id inside{ctx.OpULessThan(ctx.U1[1], wide_index, vectors)};
     const Id wide{ctx.OpLogicalAnd(ctx.U1[1], aligned, inside)};
     const Id before = ctx.OpLabel(), wide_label = ctx.OpLabel(), narrow_label = ctx.OpLabel(),
              merge = ctx.OpLabel();

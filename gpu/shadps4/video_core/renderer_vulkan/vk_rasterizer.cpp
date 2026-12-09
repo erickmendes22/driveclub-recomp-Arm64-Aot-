@@ -1050,17 +1050,27 @@ bool Rasterizer::RunInOrder(OrderedTask task, const void* data, u32 size, u64 to
                 last_unknown_memory_task = last_memory_task;
             } else if (write->bytes) {
                 const u64 consumed = draw_pipe->ConsumedPosition();
-                std::erase_if(ordered_guest_writes, [&](const PendingWrite& pending) {
-                    return pending.position <= consumed;
-                });
+                // Entries are published in increasing packet order. Retire a prefix;
+                // do not rescan the live queue to recompute the envelope on every write.
+                const auto first_live = std::ranges::upper_bound(
+                    ordered_guest_writes, consumed, {}, &PendingWrite::position);
+                const bool rebuild = std::any_of(ordered_guest_writes.begin(), first_live,
+                    [&](const PendingWrite& pending) {
+                        return pending.begin == ordered_guest_min || pending.end == ordered_guest_max;
+                    });
+                ordered_guest_writes.erase(ordered_guest_writes.begin(), first_live);
+                if (rebuild || ordered_guest_writes.empty()) {
+                    ordered_guest_min = ~VAddr{0};
+                    ordered_guest_max = 0;
+                    for (const auto& pending : ordered_guest_writes) {
+                        ordered_guest_min = std::min(ordered_guest_min, pending.begin);
+                        ordered_guest_max = std::max(ordered_guest_max, pending.end);
+                    }
+                }
+                ordered_guest_min = std::min(ordered_guest_min, write->address);
+                ordered_guest_max = std::max(ordered_guest_max, write->address + write->bytes);
                 ordered_guest_writes.push_back(
                     {write->address, write->address + write->bytes, last_memory_task});
-                ordered_guest_min = write->address;
-                ordered_guest_max = write->address + write->bytes;
-                for (const auto& pending : ordered_guest_writes) {
-                    ordered_guest_min = std::min(ordered_guest_min, pending.begin);
-                    ordered_guest_max = std::max(ordered_guest_max, pending.end);
-                }
             }
         }
     }

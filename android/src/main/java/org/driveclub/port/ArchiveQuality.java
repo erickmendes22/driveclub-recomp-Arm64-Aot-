@@ -184,6 +184,8 @@ final class ArchiveQuality {
         try {
             DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
             factory.setExpandEntityReferences(false);
+            factory.setFeature("http://xml.org/sax/features/external-general-entities", false);
+            factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
             factory.setIgnoringComments(true);
             Element root = factory.newDocumentBuilder()
                     .parse(new ByteArrayInputStream(pack, start, length)).getDocumentElement();

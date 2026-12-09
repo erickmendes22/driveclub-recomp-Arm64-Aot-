@@ -156,20 +156,26 @@ final class RuntimeFiles implements Closeable {
     }
 
     synchronized int configureArchiveQuality(int requested) throws IOException {
-        Path target = context.getCacheDir().toPath().resolve("driveclub-race-quality.rpk");
-        Files.deleteIfExists(target);
+        // RuntimeFiles is session-local; never unlink another runtime's overlay.
+        // Drop any retained handle before rebuilding, and always extract the original.
+        for (String key : new java.util.ArrayList<>(retained.keySet())) {
+            if (key.equalsIgnoreCase(ArchiveQuality.PACK)) retained.remove(key).close();
+        }
+        if (graphicsOverlay != null) {
+            Files.deleteIfExists(graphicsOverlay);
+            graphicsOverlay = null;
+        }
         if (requested == 0) return 0;
         byte[] pack = ArchiveQuality.readPack(name ->
                 new ParcelFileDescriptor.AutoCloseInputStream(openDescriptor(name)).getChannel());
         int applied = ArchiveQuality.apply(pack, requested);
         if (applied != 0) {
-            Path temporary = Files.createTempFile(target.getParent(), "driveclub-quality", ".tmp");
+            Path temporary = Files.createTempFile(context.getCacheDir().toPath(), "driveclub-quality-", ".rpk");
             try {
                 Files.write(temporary, pack);
-                Files.move(temporary, target, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
-                graphicsOverlay = target;
+                graphicsOverlay = temporary;
             } finally {
-                Files.deleteIfExists(temporary);
+                if (graphicsOverlay == null) Files.deleteIfExists(temporary);
             }
         }
         return applied;
@@ -188,6 +194,7 @@ final class RuntimeFiles implements Closeable {
     }
 
     synchronized boolean hasFile(String relativePath) throws IOException {
+        if (usesGraphicsOverlay(relativePath)) return true;
         Node node = merged(checked(relativePath));
         return node != null && !node.directory;
     }
@@ -229,11 +236,13 @@ final class RuntimeFiles implements Closeable {
         Map<String, Node> entries = new TreeMap<>();
         if (low != null && low.directory) entries.putAll(children(low));
         if (high != null) entries.putAll(children(high));
-        String[] result = new String[entries.size()];
-        int index = 0;
-        for (Map.Entry<String, Node> entry : entries.entrySet())
-            result[index++] = (entry.getValue().directory ? "d:" : "f:") + entry.getKey();
-        return result;
+        java.util.ArrayList<String> result = new java.util.ArrayList<>(entries.size() + 1);
+        for (Map.Entry<String, Node> entry : entries.entrySet()) {
+            if (path.isEmpty() && usesGraphicsOverlay(entry.getKey())) continue;
+            result.add((entry.getValue().directory ? "d:" : "f:") + entry.getKey());
+        }
+        if (path.isEmpty() && graphicsOverlay != null) result.add("f:" + ArchiveQuality.PACK);
+        return result.toArray(new String[0]);
     }
 
     // Fonts and media libraries use fopen rather than the game's file API. Keep only

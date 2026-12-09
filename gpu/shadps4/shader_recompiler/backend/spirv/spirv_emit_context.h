@@ -356,6 +356,8 @@ public:
         std::array<BufferSpv, u32(PointerType::NumAlias)> aliases;
         u32 unified{}; ///< the descriptor binding shared by all aliases
         bool uniform{};
+        u32 uniform_bytes{};
+        u32 uniform_wide_vectors{};
 
         template <class Self>
         auto& Alias(this Self& self, PointerType alias) {

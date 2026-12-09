@@ -53,7 +53,7 @@ struct StageSpecializationKey {
     unsigned value{};
     static bool Supported(const Info&) { return true; }
     static unsigned Key(const Info& info) { return 55 + (exact_keys ? info.value : 0); }
-    void Build(const Info& info, int, unsigned, bool = false) { value = Key(info); }
+    void Build(const Info& info, int, unsigned, const auto&) { value = Key(info); }
     using FetchView = std::optional<const int*>;
     bool Matches(const Info& info, int, unsigned, FetchView* = nullptr, bool* = nullptr) const {
         return value == Key(info);

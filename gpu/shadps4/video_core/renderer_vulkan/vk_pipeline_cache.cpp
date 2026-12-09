@@ -1134,7 +1134,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     if (keyed && !program->memo_validation.disabled) {
         program->memo_recent ^= 1u;
         auto& memo = program->memo[program->memo_recent];
-        memo.key.Build(info, runtime_info, memo_start, profile.uniform_buffer_max_range != 0);
+        memo.key.Build(info, runtime_info, memo_start, profile);
         memo.end = binding;
         if (new_permutation) {
             // Compilation advances a separate Info; match the established

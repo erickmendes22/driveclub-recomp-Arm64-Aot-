@@ -336,20 +336,33 @@ inline u8 UniformBufferSizeLog2(const Profile& profile, const Info& info,
     constexpr auto types = IR::Type::U32 | IR::Type::F32;
     // The Android lighting repair may replace this list with a larger runtime allocation.
     const bool light_list = info.pgm_hash == 0x2c918c06ull && index == 1;
-    if (light_list || !profile.uniform_buffer_max_range || index >= profile.uniform_buffer_slots ||
+    if (light_list || !profile.uniform_buffer_max_range || !profile.uniform_buffer_alignment ||
+        index >= profile.uniform_buffer_slots ||
         (info.sw_stage != SwStage::Vertex && info.sw_stage != SwStage::Fragment) ||
         desc.IsSpecial() || desc.is_written || desc.is_formatted || !sharp ||
         !sharp.base_address || sharp.swizzle_enable || sharp.add_tid_enable || sharp.mtype == 3 ||
         desc.used_types == IR::Type::Void || True(desc.used_types & ~types)) {
         return 0;
     }
-    const u64 size = sharp.GetSize();
+    // GetSize() returns u32: do not allow a wrapped descriptor to qualify as a small UBO.
+    const u64 size = sharp.GetStride() ? u64(sharp.GetStride()) * sharp.num_records : sharp.num_records;
     const u64 range = size + profile.uniform_buffer_alignment - 1;
     if (!size || size % sizeof(u32) || range > profile.uniform_buffer_max_range) {
         return 0;
     }
     const u64 declared = std::bit_ceil(std::max<u64>(range, 256));
     return declared <= profile.uniform_buffer_max_range ? std::bit_width(declared) - 1 : 0;
+}
+
+// A bucket is selected from bit_ceil(max(size + alignment - 1, 256)).
+// For buckets above 256, every descriptor in that permutation has strictly
+// more than bucket/2 - (alignment-1) bytes. Use only that guaranteed prefix
+// for vec4 reads, including when the descriptor has zero alignment adjustment.
+// The smallest bucket has no useful lower bound. Never use the declared array
+// length as proof that the entire vector lies in the actual descriptor range.
+constexpr u32 UniformWideVectors(u32 bucket, u32 alignment) {
+    if (bucket <= 256 || !alignment || alignment >= bucket / 2) return 0;
+    return (bucket / 2 - alignment + 1) / 16;
 }
 
 } // namespace Shader

@@ -892,6 +892,8 @@ void EmitContext::DefineBuffers() {
         auto& spv_buffer = buffers.emplace_back(binding.buffer++, desc.buffer_type);
         spv_buffer.unified = binding.unified;
         spv_buffer.uniform = uniform_bytes != 0;
+        spv_buffer.uniform_bytes = uniform_bytes;
+        spv_buffer.uniform_wide_vectors = UniformWideVectors(uniform_bytes, profile.uniform_buffer_alignment);
         if (True(desc.used_types & IR::Type::U64)) {
             spv_buffer.Alias(PointerType::U64) =
                 DefineBuffer(desc.is_written, is_coherent, 3, desc.buffer_type, U64);
@@ -927,7 +929,8 @@ void EmitContext::DefineWideAlias(u32 handle) {
     const bool is_coherent = desc.buffer_type == BufferType::SharedMemory || desc.GetSharp(info).mtype == 3;
     const u32 next_unified = binding.unified;
     binding.unified = spv_buffer.unified;
-    spv_buffer.Alias(PointerType::U32x4) = DefineBuffer(desc.is_written, is_coherent, 4, desc.buffer_type, U32[4]);
+    spv_buffer.Alias(PointerType::U32x4) = DefineBuffer(desc.is_written, is_coherent, 4, desc.buffer_type, U32[4],
+                                                      spv_buffer.uniform_bytes);
     binding.unified = next_unified;
 }
 
