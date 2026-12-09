@@ -271,4 +271,23 @@
     <string name="saves_imported">Saves importados.</string>
     <string name="saves_exported">Saves exportados.</string>
     <string name="save_backup_failure">Falha ao transferir os saves: %1$s</string>
+    <string name="reset_track">Voltar à pista</string>
+    <string name="about">Sobre</string>
+    <string name="about_version">Versão %1$s · build %2$d</string>
+    <string name="about_description">Port Android independente de Driveclub 1.28, com recompilação ARM64 AOT local e renderização Vulkan. Use os seus próprios arquivos do jogo.</string>
+    <string name="credits">Créditos</string>
+    <string name="about_android_credit">Manutenção e adaptação Android · Daedalus Emulator</string>
+    <string name="about_base_credit">Projeto original DriveClub Recomp para Windows e Linux.</string>
+    <string name="open_upstream">Abrir projeto original</string>
+    <string name="about_bionic_credit">Infraestrutura Android Bionic: ducvd89 / Bloodborne-Android.</string>
+    <string name="about_patch_credits">Patches da comunidade: Kravickas, TonySSS, ZipperedRain, kalaposfos, squidbus, illusion e u/Charlie_Muggins.</string>
+    <string name="about_community">Comunidade e projeto</string>
+    <string name="open_channel">Canal no YouTube</string>
+    <string name="open_github">GitHub do projeto</string>
+    <string name="open_issues">Relatar problema</string>
+    <string name="about_licenses">Licenças</string>
+    <string name="about_license_details">GPL-2.0 ou posterior. GSR 2: BSD-3-Clause. Projeto não oficial, sem vínculo com os titulares do jogo.</string>
+    <string name="open_license">Licença do projeto</string>
+    <string name="open_third_party">Avisos de terceiros</string>
+    <string name="open_link">Abrir link</string>
 </resources>

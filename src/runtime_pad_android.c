@@ -23,6 +23,8 @@
 #define BTN_L2 0x100u
 #define BTN_R2 0x200u
 #define BTN_TOUCHPAD 0x100000u
+#define BTN_HANDBRAKE 0x2000u
+#define SHORT_PRESS_MASK (BTN_TOUCHPAD | BTN_HANDBRAKE)
 
 typedef struct { uint16_t x,y; uint8_t id,reserved[3]; } PadTouch;
 typedef struct {
@@ -51,6 +53,10 @@ static PadData current={.left_x=128,.left_y=128,.right_x=128,.right_y=128,
                         .orientation={0,0,0,1},.connected=1,.connected_count=1};
 static bool initialized;
 static size_t reads;
+/* Retain a short touch press until a guest sample, without keeping a held brake
+ * active after release. The bounded lifetime prevents stale input after focus loss. */
+static uint32_t pending_press;
+static uint64_t pending_until;
 static uint8_t light[3]={0,0,255};
 static uint64_t now_us(void) {
     struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t);
@@ -68,6 +74,10 @@ static uint8_t trigger(float value) {
 }
 void runtime_android_pad_update(uint32_t buttons,float lx,float ly,float rx,float ry,float l2,float r2) {
     pthread_mutex_lock(&pad_lock);
+    const uint64_t now=now_us();
+    if (now>pending_until) pending_press=0;
+    const uint32_t rising=(buttons & ~current.buttons) & SHORT_PRESS_MASK;
+    if (rising) { pending_press |= rising; pending_until=now+150000u; }
     current.buttons=buttons;
     current.left_x=axis(lx); current.left_y=axis(ly);
     current.right_x=axis(rx); current.right_y=axis(ry);
@@ -119,6 +129,12 @@ static ABI int32_t pad_read_state(int32_t handle,PadData *out) {
     pthread_mutex_lock(&pad_lock);
     if (!valid(handle)) { pthread_mutex_unlock(&pad_lock); return ERR_INVALID_HANDLE; }
     *out=current; out->timestamp=now_us(); ++reads;
+    if (out->timestamp<=pending_until) out->buttons|=pending_press;
+    pending_press=0;
+    if (out->buttons&BTN_TOUCHPAD) {
+        out->touch_count=1;
+        out->touches[0]=(PadTouch){.x=480,.y=471,.id=0};
+    }
     pthread_mutex_unlock(&pad_lock);
     bbgpu_reflex_on_input_sampled();
     if (bbgpu_overlay_captures_input() || runtime_exit_captures()) {

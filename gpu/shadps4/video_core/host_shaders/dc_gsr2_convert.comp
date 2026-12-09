@@ -34,49 +34,57 @@ layout(push_constant, std430) uniform Params {
 void main()
 {
     float Exposure_co_rcp = params.preExposure;
-    vec2 ViewportSizeInverse = params.renderSizeRcp.xy;
     uvec2 InputPos = gl_GlobalInvocationID.xy;
     if (any(greaterThanEqual(InputPos, params.renderSize))) return;
 
-    vec2 gatherCoord = vec2(gl_GlobalInvocationID.xy) * ViewportSizeInverse;
-
-    //derived from ffx_fsr2_reconstruct_dilated_velocity_and_previous_depth.h
-    //FindNearestDepth
-
-    vec4 topleft = textureGather(InputDepth, gatherCoord, 0);
-    vec2 v10 = vec2(ViewportSizeInverse.x*2.0, 0.0);
-    vec4 topRight = textureGather(InputDepth,(gatherCoord+v10), 0);
-    vec2 v12 = vec2(0.0, ViewportSizeInverse.y*2.0);
-	vec4 bottomLeft = textureGather(InputDepth,(gatherCoord+v12), 0);
-	vec2 v14 = vec2(ViewportSizeInverse.x*2.0, ViewportSizeInverse.y*2.0);
-	vec4 bottomRight = textureGather(InputDepth,(gatherCoord+v14), 0);
-	float maxC = max(max(max(topleft.y,topRight.x),bottomLeft.z),bottomRight.w);
-	float topleft4 = max(max(max(topleft.y,topleft.x),topleft.z),topleft.w);
-
-    float depthclip = 0.0;
-    if (maxC > 1.0e-05f)
-    {
-        float topRight4 = max(max(max(topRight.y,topRight.x),topRight.z),topRight.w);
-        float bottomLeft4 = max(max(max(bottomLeft.y,bottomLeft.x),bottomLeft.z),bottomLeft.w);
-        float bottomRight4 = max(max(max(bottomRight.y,bottomRight.x),bottomRight.z),bottomRight.w);
-
-        float Wdepth = 0.0;
-        float Ksep = 1.37e-05f;
-        float Kfov = params.cameraFovAngleHor;
-        float diagonal_length = length(vec2(params.renderSize));
-        float Ksep_Kfov_diagonal = Ksep * Kfov * diagonal_length;
-
-		float Depthsep = Ksep_Kfov_diagonal * maxC;
-		float EPSILON = 1.19e-07f;
-		Wdepth += clamp((Depthsep / (abs(maxC - topleft4) + EPSILON)), 0.0, 1.0);
-		Wdepth += clamp((Depthsep / (abs(maxC - topRight4) + EPSILON)), 0.0, 1.0);
-		Wdepth += clamp((Depthsep / (abs(maxC - bottomLeft4) + EPSILON)), 0.0, 1.0);
-		Wdepth += clamp((Depthsep / (abs(maxC - bottomRight4) + EPSILON)), 0.0, 1.0);
-        depthclip = clamp(1.0f - Wdepth*0.25, 0.0, 1.0);
+    // GSR2's nearest surface must also supply its motion. Driveclub uses
+    // reverse-Z, so larger depth is nearer. The old code measured nearby
+    // depth but always reprojected the center pixel's unrelated velocity.
+    ivec2 pixel = ivec2(InputPos);
+    ivec2 limit = ivec2(params.renderSize) - 1;
+    float depths[9];
+    float centerDepth = texelFetch(InputDepth, pixel, 0).r;
+    bool invalidDepth = isnan(centerDepth) || isinf(centerDepth);
+    centerDepth = invalidDepth ? 0.0 : clamp(centerDepth, 0.0, 1.0);
+    float maxC = centerDepth;
+    ivec2 nearestPixel = pixel;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            ivec2 pos = clamp(pixel + ivec2(x, y), ivec2(0), limit);
+            float d = (x == 0 && y == 0) ? centerDepth : texelFetch(InputDepth, pos, 0).r;
+            if (isnan(d) || isinf(d)) {
+                invalidDepth = true;
+                d = 0.0;
+            }
+            d = clamp(d, 0.0, 1.0);
+            depths[(y + 1) * 3 + x + 1] = d;
+            // Keep the center velocity on equal-depth surfaces.
+            if (d > maxC) {
+                maxC = d;
+                nearestPixel = pos;
+            }
+        }
     }
 
-    // Driveclub supplies current-to-previous motion in render pixels for camera and objects.
-    vec2 velocity = texelFetch(InputVelocity, ivec2(InputPos), 0).rg;
+    // Four overlapping 2x2 neighborhoods, using the same 3x3 depths as
+    // the motion dilation. This follows the reverse-Z separation test.
+    float depthclip = invalidDepth ? 1.0 : 0.0;
+    if (!invalidDepth && maxC > 1.0e-05) {
+        vec4 quadrant = vec4(
+            max(max(depths[0], depths[1]), max(depths[3], depths[4])),
+            max(max(depths[1], depths[2]), max(depths[4], depths[5])),
+            max(max(depths[3], depths[4]), max(depths[6], depths[7])),
+            max(max(depths[4], depths[5]), max(depths[7], depths[8])));
+        float separation = 1.37e-05 * max(params.cameraFovAngleHor, 0.01) *
+                           length(vec2(params.renderSize)) * maxC;
+        vec4 weights = clamp(vec4(separation) / (abs(vec4(maxC) - quadrant) + 1.19e-07),
+                             vec4(0.0), vec4(1.0));
+        depthclip = clamp(1.0 - dot(weights, vec4(0.25)), 0.0, 1.0);
+    }
+
+    // Driveclub supplies previous-minus-current UV displacement in render
+    // pixels, including camera and object motion. Convert to GSR2 NDC.
+    vec2 velocity = texelFetch(InputVelocity, nearestPixel, 0).rg;
     vec2 motion = velocity * params.renderSizeRcp * vec2(-2.0, 2.0);
     if (any(isnan(motion)) || any(isinf(motion))) {
         motion = vec2(0.0);

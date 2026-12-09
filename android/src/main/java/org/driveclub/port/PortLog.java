@@ -24,7 +24,7 @@ final class PortLog {
     }
 
     void session(Context context) {
-        write("Sessão", "Driveclub " + BuildConfig.VERSION_NAME + " · Android " + Build.VERSION.RELEASE
+        write("Sessão", "Daedalus Driveclub " + BuildConfig.VERSION_NAME + " (code " + BuildConfig.VERSION_CODE + ") · Android " + Build.VERSION.RELEASE
                 + " · " + Build.MANUFACTURER + " " + Build.MODEL + " · " + Build.SUPPORTED_ABIS[0]);
         recordExits(context);
     }

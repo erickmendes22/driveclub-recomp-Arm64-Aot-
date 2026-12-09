@@ -66,7 +66,7 @@ public final class PortActivity extends Activity {
     private PortLog log;
     private LinearLayout page, tabs, content;
     private TextView pad;
-    private boolean system;
+    private boolean system, about;
     private String gpu;
     private String controller;
 
@@ -110,6 +110,7 @@ public final class PortActivity extends Activity {
         hostPageSize = android.system.Os.sysconf(android.system.OsConstants._SC_PAGESIZE);
         log.write("Memória", "Página do sistema: " + hostPageSize + " bytes");
         system = state != null && state.getBoolean("system");
+        about = state != null && state.getBoolean("about");
         directLaunchPending = state == null ? directLaunchEnabled() : state.getBoolean(DIRECT_LAUNCH);
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(BG);
@@ -152,10 +153,14 @@ public final class PortActivity extends Activity {
     private void render() {
         ImageView logo = new ImageView(this);
         logo.setImageResource(R.drawable.driveclub_wordmark);
-        logo.setContentDescription("Driveclub");
+        logo.setContentDescription("Daedalus Driveclub");
         logo.setScaleType(ImageView.ScaleType.FIT_START);
         inset(logo, 20, 14);
         page.addView(logo, -1, dp(51));
+        TextView brand = text("DAEDALUS  /  EMULATOR", 12, WHITE, true);
+        brand.setLetterSpacing(.12f);
+        brand.setPadding(dp(20), 0, dp(20), dp(9));
+        page.addView(brand, -1, -2);
 
         FrameLayout hero = new FrameLayout(this);
         ImageView photo = new ImageView(this);
@@ -170,7 +175,7 @@ public final class PortActivity extends Activity {
         inset(title, 20, 8);
         hero.addView(title, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
         page.addView(hero, -1, dp(getResources().getConfiguration().screenHeightDp < 500 ? 118 : 178));
-        TextView version = text(BuildConfig.VERSION_NAME, 12, MUTED, false);
+        TextView version = text(BuildConfig.VERSION_NAME + " (" + BuildConfig.VERSION_CODE + ")", 12, MUTED, false);
         inset(version, 18, 10);
         FrameLayout.LayoutParams versionParams = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
         hero.addView(version, versionParams);
@@ -182,20 +187,22 @@ public final class PortActivity extends Activity {
         body();
     }
 
-    private void tab(String label, boolean target) {
+    private void tab(String label, int target) {
         LinearLayout container = column();
-        TextView button = text(label, 17, system == target ? WHITE : MUTED, true);
+        boolean selected = target == (about ? 2 : system ? 1 : 0);
+        TextView button = text(label, 16, selected ? WHITE : MUTED, true);
         button.setGravity(Gravity.CENTER);
         container.addView(button, -1, dp(48));
         View line = new View(this);
-        line.setBackgroundColor(system == target ? RED : PANEL);
+        line.setBackgroundColor(selected ? RED : PANEL);
         container.addView(line, -1, dp(3));
-        container.setSelected(system == target);
+        container.setSelected(selected);
         container.setFocusable(true);
         container.setContentDescription(label);
         container.setOnClickListener(v -> {
-            system = target;
-            if (system) directLaunchPending = false;
+            system = target == 1;
+            about = target == 2;
+            if (system || about) directLaunchPending = false;
             body();
         });
         tabs.addView(container, new LinearLayout.LayoutParams(0, -2, 1));
@@ -252,10 +259,63 @@ public final class PortActivity extends Activity {
         return getString(R.string.system_driver).equals(name) ? getString(R.string.system_driver) : name;
     }
 
+    static final String PROJECT_URL = "https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-";
+    static final String CHANNEL_URL = "https://www.youtube.com/@daedalusemulator";
+
+    private void openProjectLink(String url) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+        } catch (android.content.ActivityNotFoundException e) {
+            // On devices without a browser, the actual URL is still selectable.
+            TextView address = text(url, 14, WHITE, false);
+            address.setTextIsSelectable(true);
+            inset(address, 18, 12);
+            new AlertDialog.Builder(this).setTitle(R.string.open_link)
+                    .setView(address).setPositiveButton(R.string.close, null).show();
+        }
+    }
+
+    private void aboutPage() {
+        LinearLayout project = card("Daedalus Driveclub");
+        project.addView(text(getString(R.string.about_version, BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE), 14, RED, true));
+        project.addView(text(getString(R.string.about_description), 14, MUTED, false));
+        LinearLayout credits = card(getString(R.string.credits));
+        credits.addView(text("erickmendes22 — Daedalus Emulator", 16, WHITE, true));
+        credits.addView(text(getString(R.string.about_android_credit), 14, MUTED, false));
+        credits.addView(text("OverkillLabs3 / driveclub-recomp", 15, WHITE, true));
+        credits.addView(text(getString(R.string.about_base_credit), 14, MUTED, false));
+        action(credits, getString(R.string.open_upstream), () -> openProjectLink("https://github.com/OverkillLabs3/driveclub-recomp"));
+        credits.addView(text(getString(R.string.about_bionic_credit), 14, MUTED, false));
+        action(credits, "Bloodborne-Android", () -> openProjectLink("https://github.com/ducvd89/Bloodborne-Android"));
+        credits.addView(text("shadPS4 · Qualcomm Snapdragon Game Studios", 15, WHITE, true));
+        credits.addView(text(getString(R.string.about_patch_credits), 14, MUTED, false));
+        LinearLayout links = card(getString(R.string.about_community));
+        action(links, getString(R.string.open_channel) + " · @daedalusemulator", () -> openProjectLink(CHANNEL_URL));
+        action(links, getString(R.string.open_github), () -> openProjectLink(PROJECT_URL));
+        action(links, getString(R.string.open_issues), () -> openProjectLink(PROJECT_URL + "/issues"));
+        LinearLayout licenses = card(getString(R.string.about_licenses));
+        licenses.addView(text(getString(R.string.about_license_details), 14, MUTED, false));
+        action(licenses, getString(R.string.open_license), () -> openProjectLink(PROJECT_URL + "/blob/android-balanced-perf/LICENSE"));
+        action(licenses, getString(R.string.open_third_party), () -> openProjectLink(PROJECT_URL + "/blob/android-balanced-perf/packaging/release/THIRD_PARTY_NOTICES.txt"));
+        action(licenses, "Snapdragon GSR 2 · BSD-3-Clause", () -> {
+            try (java.io.InputStream input = getAssets().open("licenses/Snapdragon-GSR2.txt")) {
+                java.io.ByteArrayOutputStream buffer = new java.io.ByteArrayOutputStream();
+                byte[] block = new byte[4096]; int n;
+                while ((n = input.read(block)) != -1) buffer.write(block, 0, n);
+                TextView license = text(new String(buffer.toByteArray(), java.nio.charset.StandardCharsets.UTF_8), 13, WHITE, false);
+                license.setTextIsSelectable(true); inset(license, 16, 10);
+                ScrollView scroll = new ScrollView(this); scroll.addView(license);
+                new AlertDialog.Builder(this).setTitle("Snapdragon GSR 2").setView(scroll)
+                        .setPositiveButton(R.string.close, null).show();
+            } catch (IOException e) { notice(getString(R.string.about_licenses), e.getMessage()); }
+        });
+    }
+
     private void body() {
         tabs.removeAllViews();
-        tab(getString(R.string.library), false);
-        tab(getString(R.string.system), true);
+        tab(getString(R.string.library), 0);
+        tab(getString(R.string.system), 1);
+        tab(getString(R.string.about), 2);
         content.removeAllViews();
         pad = null;
         play = null;
@@ -265,7 +325,9 @@ public final class PortActivity extends Activity {
         installProgress = null;
         sourceActions.clear();
         preparation = null;
-        if (system) {
+        if (about) {
+            aboutPage();
+        } else if (system) {
             LinearLayout device = card(getString(R.string.device));
             device.addView(text(Build.MANUFACTURER + " " + Build.MODEL + "  ·  Android " + Build.VERSION.RELEASE, 15, MUTED, false));
             device.addView(text(getString(R.string.page_size, hostPageSize), 14, MUTED, false));
@@ -501,7 +563,7 @@ public final class PortActivity extends Activity {
     }
 
     private void maybeDirectLaunch() {
-        if (directLaunchPending && !system && canLaunch() && hasWindowFocus()
+        if (directLaunchPending && !system && !about && canLaunch() && hasWindowFocus()
                 && !isFinishing() && !isDestroyed()) startGame();
     }
 
@@ -1237,6 +1299,7 @@ public final class PortActivity extends Activity {
     @Override protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
         state.putBoolean("system", system);
+        state.putBoolean("about", about);
         state.putBoolean(DIRECT_LAUNCH, directLaunchPending);
         state.putBoolean("inspecting-update", inspectingUpdate);
         if (baseInstallTarget != null) state.putString("base-install-target", baseInstallTarget.toString());

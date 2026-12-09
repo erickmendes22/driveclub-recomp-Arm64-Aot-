@@ -1,4 +1,8 @@
-# DriveClub Recomp
+# Daedalus Driveclub — Android / DriveClub Recomp
+
+**Android fork:** erickmendes22 — [Daedalus Emulator](https://www.youtube.com/@daedalusemulator). Local ARM64 AOT + Bionic and Vulkan; bring your own Driveclub 1.28 files. [Android builds](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/actions) · [Issues](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/issues).
+
+Original desktop project: [OverkillLabs3/driveclub-recomp](https://github.com/OverkillLabs3/driveclub-recomp). Credits and licenses below are preserved.
 
 **DriveClub for PS4 (version 1.28), running natively on Windows and Linux.**
 

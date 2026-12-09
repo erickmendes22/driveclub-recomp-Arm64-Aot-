@@ -28,6 +28,34 @@ for w,h,ow,oh in ((640,360,1280,720),(856,480,1280,720),
         prev = (x-.5*mv[0],y+.5*mv[1])
         assert math.isclose(prev[0],x+8/w,abs_tol=1e-9)
         assert math.isclose(prev[1],y-3/h,abs_tol=1e-9)
+# The Android path must preserve the game's TAA and not inject jitter by default.
+assert "if (copy_only && preserve_guest_temporal)" in cpp
+assert "if (!preserve_guest_temporal)" in cpp
+assert "Reconstruct(preserve_guest_temporal ? output_id : color_id," in cpp
+assert "? 0.0f : 1.0f / factor;" in cpp
+assert "texelFetch(InputVelocity, nearestPixel, 0)" in convert
+assert "if (d > maxC)" in convert
+assert "sameCamera" not in up.replace("bSameCamera", "")
+assert "smoothstep(0.0, 0.1, disagreement)" in up
+assert "reconstructionWeight > 1e-4" in up
+
+# Reversed depth dilation selects foreground motion and leaves a planar
+# surface's center vector unchanged, including border clamping.
+def nearest_depth(grid, x, y):
+    selected = (x, y)
+    best = grid[y][x]
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            sx = min(max(x + dx, 0), len(grid[0]) - 1)
+            sy = min(max(y + dy, 0), len(grid) - 1)
+            if grid[sy][sx] > best:
+                best = grid[sy][sx]
+                selected = (sx, sy)
+    return selected
+assert nearest_depth([[.1,.1,.1],[.1,.2,.8],[.1,.1,.1]],1,1) == (2,1)
+assert nearest_depth([[.5]*3 for _ in range(3)],1,1) == (1,1)
+assert nearest_depth([[.5]*3 for _ in range(3)],0,0) == (0,0)
+
 confidence = 0
 for _ in range(8):
     confidence = min(1.0, confidence + .125)

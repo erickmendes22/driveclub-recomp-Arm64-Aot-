@@ -403,6 +403,7 @@ public final class RacingControlsTest extends InstrumentationTestCase {
         neutral();
 
         clickButton("Freio de mão (Círculo)", 0x2000);
+        clickButton("Voltar à pista", 0x100000);
         clickButton("Trocar câmera (R1)", 0x800);
         clickButton("Pausar (Options)", 0x8);
 

@@ -35,6 +35,39 @@ public final class DriverSelectionUiTest extends ActivityInstrumentationTestCase
         }
     }
 
+    public void testDaedalusAboutLinksOpenActualDestinations() throws Exception {
+        PortActivity activity = getActivity();
+        PerformanceTestSupport ui = new PerformanceTestSupport(getInstrumentation());
+        AtomicReference<Intent> opened = new AtomicReference<>();
+        Instrumentation.ActivityMonitor monitor = new Instrumentation.ActivityMonitor() {
+            @Override public Instrumentation.ActivityResult onStartActivity(Intent intent) {
+                if (!Intent.ACTION_VIEW.equals(intent.getAction())) return null;
+                opened.set(new Intent(intent));
+                return new Instrumentation.ActivityResult(Activity.RESULT_CANCELED, null);
+            }
+        };
+        getInstrumentation().addMonitor(monitor);
+        try {
+            ui.onUi(() -> {
+                View root = activity.getWindow().getDecorView();
+                View about = described(root, activity.getString(R.string.about));
+                assertNotNull(about); assertTrue(about.performClick());
+                Button channel = button(root, activity.getString(R.string.open_channel) + " · @daedalusemulator");
+                assertNotNull(channel); assertTrue(channel.performClick());
+                assertEquals(PortActivity.CHANNEL_URL, opened.get().getDataString());
+                Button github = button(root, activity.getString(R.string.open_github));
+                assertNotNull(github); assertTrue(github.performClick());
+                assertEquals(PortActivity.PROJECT_URL, opened.get().getDataString());
+                Button issue = button(root, activity.getString(R.string.open_issues));
+                assertNotNull(issue); assertTrue(issue.performClick());
+                assertEquals(PortActivity.PROJECT_URL + "/issues", opened.get().getDataString());
+                assertEquals("0.1.0", BuildConfig.VERSION_NAME);
+                assertTrue(BuildConfig.VERSION_CODE >= 94);
+                assertTrue(described(root, activity.getString(R.string.library)).performClick());
+            });
+        } finally { getInstrumentation().removeMonitor(monitor); }
+    }
+
     public void testDriverPickerCancelPreservesSelectionAndInstalledListOpens() throws Exception {
         PortActivity activity = getActivity();
         PerformanceTestSupport ui = new PerformanceTestSupport(getInstrumentation());

@@ -302,7 +302,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         }
         android.widget.ScrollView scroll = new android.widget.ScrollView(this);
         scroll.addView(panel);
-        gameMenu = new AlertDialog.Builder(this).setTitle("Driveclub").setView(scroll).create();
+        gameMenu = new AlertDialog.Builder(this).setTitle("Daedalus Driveclub").setView(scroll).create();
         gameMenu.setOnDismissListener(dialog -> {
             gameMenu = null;
             getWindow().getDecorView().post(this::sendPendingOptions);

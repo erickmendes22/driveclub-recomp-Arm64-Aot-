@@ -159,6 +159,20 @@ static void test_pad(void) {
     assert(data[8]==128 && data[9]==255);
     runtime_android_pad_update(0,0,0,0,0,0,0);
     assert(read_pad(handle,data)==0); memcpy(&buttons,data,4); assert(buttons==0);
+    /* A press released between guest samples must still reach the game once.
+       The same PS4 button/touch coordinates as the desktop Reset to Track. */
+    runtime_android_pad_update(0x100000,0,0,0,0,0,0);
+    runtime_android_pad_update(0,0,0,0,0,0,0);
+    assert(read_pad(handle,data)==0); memcpy(&buttons,data,4);
+    assert(buttons==0x100000 && data[52]==1);
+    uint16_t x,y; memcpy(&x,data+60,2); memcpy(&y,data+62,2);
+    assert(x==480 && y==471);
+    assert(read_pad(handle,data)==0); memcpy(&buttons,data,4);
+    assert(buttons==0 && data[52]==0);
+    runtime_android_pad_update(0x2000,0,0,0,0,0,0);
+    runtime_android_pad_update(0,0,0,0,0,0,0);
+    assert(read_pad(handle,data)==0); memcpy(&buttons,data,4); assert(buttons==0x2000);
+    assert(read_pad(handle,data)==0); memcpy(&buttons,data,4); assert(buttons==0);
     assert(close_pad(handle)==0 && read_pad(handle,data)<0);
 }
 static void test_optional_wheel(void) {

@@ -633,7 +633,18 @@ void DriveAA::NextFrame() {
         }
         return env && *env ? float(std::atof(env)) : -1.0f;
     }();
-    const float jitter_scale = forced_scale >= 0.0f ? forced_scale : 1.0f / factor;
+    // Android GSR2 consumes the game's own temporally filtered scene. Its
+    // lighting/depth reconstruction does not know about a host viewport shift.
+    // A second, host-only Halton offset moves silhouettes and screen-space
+    // effects without moving their sampling positions. Keep the original
+    // game's sampling grid by default; the debug override remains available.
+#ifdef __ANDROID__
+    const float default_jitter = BbSettings::Get().aa_mode == BbSettings::AaFsr3
+                                     ? 0.0f : 1.0f / factor;
+#else
+    const float default_jitter = 1.0f / factor;
+#endif
+    const float jitter_scale = forced_scale >= 0.0f ? forced_scale : default_jitter;
     jitter = {jitter[0] * jitter_scale, jitter[1] * jitter_scale};
 }
 
@@ -982,6 +993,16 @@ bool DriveAA::OnTaa(VideoCore::ImageId color_id, VideoCore::ImageId depth_id,
                    VideoCore::ImageId output_id, VideoCore::ImageId gbuffer_id,
                    const DcInputs* dc_inputs, bool copy_only) {
     static int reported = 0;
+#ifdef __ANDROID__
+    const bool preserve_guest_temporal = BbSettings::Get().aa_mode == BbSettings::AaFsr3;
+#else
+    constexpr bool preserve_guest_temporal = false;
+#endif
+    // GSR2 is an additional temporal reconstruction, not a replacement for
+    // the game's TAA and associated lighting history.
+    if (copy_only && preserve_guest_temporal) {
+        return false;
+    }
     const auto skip = [&](const char* why) {
         if (!copy_only) {
             reset = true;
@@ -1049,42 +1070,48 @@ bool DriveAA::OnTaa(VideoCore::ImageId color_id, VideoCore::ImageId depth_id,
     }
     if (!forward) {
         // At the render size: the reconstructed picture replaces the pass's result.
-        Reconstruct(color_id, depth_id, output_id, jitter, false);
+        Reconstruct(preserve_guest_temporal ? output_id : color_id,
+                    depth_id, output_id, jitter, false);
         return false;
     }
-    // Upscaling: the passes after this one (transparents, bloom, motion blur and depth of field)
-    // draw at the render size, and the picture only reaches the output size when the game scales
-    // it into its display buffer. Leave its auxiliary temporal outputs in place and forward
-    // the jittered scene color through the main output to the later passes.
-    scheduler.EndRendering();
-    runtime.Transit(&color, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eCopy,
-                    vk::AccessFlagBits2::eTransferRead);
-    runtime.Transit(&output, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eCopy,
-                    vk::AccessFlagBits2::eTransferWrite);
-    runtime.FlushImageBarriers();
-    scheduler.Record([source = color.GetImage(), destination = output.GetImage(), w, h](
-                         vk::CommandBuffer cmdbuf) {
-        const vk::ImageCopy region{
-            .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-            .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-            .extent = {w, h, 1},
-        };
-        cmdbuf.copyImage(source, vk::ImageLayout::eGeneral, destination,
-                         vk::ImageLayout::eGeneral, region);
-        const vk::ImageMemoryBarrier2 copied{
-            .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
-            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
-            .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-            .dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
-            .oldLayout = vk::ImageLayout::eGeneral,
-            .newLayout = vk::ImageLayout::eGeneral,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = destination,
-            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
-        };
-        cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &copied});
-    });
+    // Preserve the original game TAA output on Android. Later passes and
+    // the final GSR2 composite must read that filtered result, not a copy of
+    // the unresolved input. Other upscalers retain their existing path.
+    if (!preserve_guest_temporal) {
+        // Upscaling: the passes after this one (transparents, bloom, motion blur and depth of field)
+        // draw at the render size, and the picture only reaches the output size when the game scales
+        // it into its display buffer. Leave its auxiliary temporal outputs in place and forward
+        // the jittered scene color through the main output to the later passes.
+        scheduler.EndRendering();
+        runtime.Transit(&color, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eCopy,
+                        vk::AccessFlagBits2::eTransferRead);
+        runtime.Transit(&output, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eCopy,
+                        vk::AccessFlagBits2::eTransferWrite);
+        runtime.FlushImageBarriers();
+        scheduler.Record([source = color.GetImage(), destination = output.GetImage(), w, h](
+                             vk::CommandBuffer cmdbuf) {
+            const vk::ImageCopy region{
+                .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                .extent = {w, h, 1},
+            };
+            cmdbuf.copyImage(source, vk::ImageLayout::eGeneral, destination,
+                             vk::ImageLayout::eGeneral, region);
+            const vk::ImageMemoryBarrier2 copied{
+                .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
+                .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                .dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
+                .oldLayout = vk::ImageLayout::eGeneral,
+                .newLayout = vk::ImageLayout::eGeneral,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = destination,
+                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+            };
+            cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &copied});
+        });
+    }
     late_pending = true;
     late_depth = depth_id;
     late_jitter = jitter;  // the jitter the scene was drawn with (NextFrame moves on before the composite)
@@ -1729,6 +1756,13 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
     }
     if (!output) {
         return;
+    }
+    // At native resolution GSR2 may read and then replace the same guest
+    // image. Finish the compute read before writing it through the copy shader.
+    if (output->GetImage() == color.GetImage()) {
+        barrier(output->GetImage(), vk::ImageLayout::eGeneral,
+                vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead,
+                vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite);
     }
     // The reconstructed picture replaces what the game's pass wrote.
     const auto out_view = View(*output, vk::Format::eB10G11R11UfloatPack32,

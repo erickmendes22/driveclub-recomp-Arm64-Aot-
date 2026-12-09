@@ -115,22 +115,12 @@ void main()
     vec2 gatherCoord = vec2(InputPos) * params.renderSizeRcp;
     uint btmRight = texelFetch(YCoCgColor, InputPosBtmRight, 0).x;
     uvec4 topleft = textureGather(YCoCgColor, gatherCoord);
-    uvec2 topRight;
-    uvec2 bottomLeft;
-
-    bool sameCamera = dot(Motion, Motion) < 1.0e-8;
-
-	if (sameCamera)
-	{
-		topRight = textureGather(YCoCgColor, gatherCoord + vec2(params.renderSizeRcp.x, 0.0)).yz;
-		bottomLeft = textureGather(YCoCgColor, gatherCoord + vec2(0.0, params.renderSizeRcp.y)).xy;
-	}
-	else
-	{
-		uvec2 btmRight = textureGather(YCoCgColor, gatherCoord + vec2(params.renderSizeRcp.x, params.renderSizeRcp.y)).xz;
-		bottomLeft.y = btmRight.x;
-		topRight.x = btmRight.y;
-	}
+    // The upstream bSameCamera is a frame-wide camera-matrix decision,
+    // not a per-pixel zero-motion test. The latter switches the kernel
+    // between 5 and 9 taps every time motion crosses a tiny threshold.
+    // Use the same 9-tap reconstruction for static and moving surfaces.
+    uvec2 topRight = textureGather(YCoCgColor, gatherCoord + vec2(params.renderSizeRcp.x, 0.0)).yz;
+    uvec2 bottomLeft = textureGather(YCoCgColor, gatherCoord + vec2(0.0, params.renderSizeRcp.y)).xy;
 
     vec3 rectboxmin;
     vec3 rectboxmax;
@@ -210,7 +200,6 @@ void main()
         rectboxweight += boxweight;
     }
 
-    if (sameCamera)
     {
         {
             vec3 samplecolor = DecodeColor(btmRight);
@@ -275,13 +264,18 @@ void main()
         }
     }
 
-    rectboxweight = 1.0 / rectboxweight;
+    rectboxweight = 1.0 / max(rectboxweight, 1e-6);
     rectboxcenter *= rectboxweight;
     rectboxvar *= rectboxweight;
     rectboxvar = sqrt(abs(rectboxvar - rectboxcenter * rectboxcenter));
 
-    Upsampledcw.xyz = clamp(Upsampledcw.xyz / max(Upsampledcw.w, 1e-6), rectboxmin-vec3(0.05), rectboxmax+vec3(0.05));
-    Upsampledcw.w = Upsampledcw.w * (1.0f / 3.0f) ;
+    // Signed Lanczos lobes can nearly cancel. Fall back to the weighted
+    // neighborhood rather than amplifying a tiny/negative denominator.
+    float reconstructionWeight = Upsampledcw.w;
+    vec3 reconstructed = reconstructionWeight > 1e-4
+                       ? Upsampledcw.xyz / reconstructionWeight : rectboxcenter;
+    Upsampledcw.xyz = clamp(reconstructed, rectboxmin - vec3(0.05), rectboxmax + vec3(0.05));
+    Upsampledcw.w = max(reconstructionWeight, 1e-4) * (1.0 / 3.0);
 
 	float OneMinusWfactor = 1.0f - Wfactor;
 
@@ -300,9 +294,11 @@ void main()
     rectboxmin = max(rectboxmin, boxmin);
 
     vec3 clampedcolor = clamp(HistoryColor, rectboxmin, rectboxmax);
-    float startLerpValue = 0.2; //0.2; //MinLerpContribution;
-    if ((abs(mda.x) + abs(mda.y)) > 0.000001) startLerpValue = 0.0;
-	float lerpcontribution = (any(greaterThan(rectboxmin, HistoryColor)) || any(greaterThan(HistoryColor, rectboxmax))) ? startLerpValue : 1.0f;
+    // Smooth history clipping rather than dropping history at the
+    // first nonzero subpixel velocity. The minimum contribution follows
+    // the GSR2 integration's 0.3 setting; disocclusions still reset.
+    float disagreement = length(HistoryColor - clampedcolor);
+    float lerpcontribution = mix(1.0, 0.3, smoothstep(0.0, 0.1, disagreement));
 
 	HistoryColor = mix(clampedcolor, HistoryColor, clamp(lerpcontribution, 0.0, 1.0));
     float basemin = min(basealpha, 0.1f);

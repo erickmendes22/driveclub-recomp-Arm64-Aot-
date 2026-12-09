@@ -36,7 +36,7 @@ public final class RacingControls extends View {
     private static final int LEFT=1, RIGHT=2, GAS=3, BRAKE=4, HANDBRAKE=5, CAMERA=6,
             PAUSE=7, MODE=8, UP=9, DOWN=10, DPAD_LEFT=11, DPAD_RIGHT=12,
             CROSS=13, CIRCLE=14, SQUARE=15, TRIANGLE=16, L1=17, R1=18, TOUCHPAD=19,
-            TURN_LEFT=20, TURN_RIGHT=21, CENTER_TILT=22;
+            TURN_LEFT=20, TURN_RIGHT=21, CENTER_TILT=22, RESET_TRACK=23;
     private static final int RED=0xffef3340, WHITE=0xfff4f6fa;
     private static final class Control {
         final int id, mask;
@@ -204,6 +204,9 @@ public final class RacingControls extends View {
             add(BRAKE,0x100,"Frear (L2); segure e deslize para baixo para dosar",
                     w-m-128*u,h-m-91*u,52*u,79*u,false);
             float row=h-m-180*u;
+            // Use the same left touchpad press as the desktop R key.
+            add(RESET_TRACK,0x100000,getContext().getString(R.string.reset_track),
+                    w-m-160*u,row-43*u,48*u,48*u,false);
             add(HANDBRAKE,0x2000,"Freio de mão (Círculo)",
                     w-m-162*u,row+15*u,48*u,48*u,false);
             add(CAMERA,0x800,"Trocar câmera (R1)",
@@ -433,8 +436,13 @@ public final class RacingControls extends View {
                 canvas.drawArc(x-13*u,y-11*u,x+13*u,y+11*u,-55,110,false,paint);
                 canvas.drawArc(x-13*u,y-11*u,x+13*u,y+11*u,125,110,false,paint);
                 canvas.drawCircle(x,y,8*u,paint);
-                canvas.drawLine(x,y-4*u,x,y+u,paint);
-                canvas.drawPoint(x,y+4*u,paint);
+                // Parking-brake P, not an ambiguous warning/exclamation mark.
+                label(canvas,"P",x,y+4*u,12,WHITE,true);
+                break;
+            case RESET_TRACK:
+                canvas.drawArc(x-10*u,y-10*u,x+10*u,y+10*u,-85,300,false,paint);
+                canvas.drawLine(x-2*u,y-10*u,x+5*u,y-10*u,paint);
+                canvas.drawLine(x-2*u,y-10*u,x-2*u,y-17*u,paint);
                 break;
             case RIGHT:
                 path.reset();

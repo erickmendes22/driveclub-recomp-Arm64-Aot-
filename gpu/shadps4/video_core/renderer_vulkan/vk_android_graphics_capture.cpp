@@ -403,10 +403,10 @@ void AndroidGraphicsCapture::Write(std::shared_ptr<AndroidGraphicsCapture> captu
                 << "04-entrada-9eff1777: textura HDR efetivamente ligada antes do draw\n"
                 << "05-temporal-entrada / 06-temporal-saida: antes e depois do dispatch do jogo\n"
                 << "07-temporal-profundidade: previa logaritmica da textura R32F lida pelo shader\n"
-                << "08-temporal-movimento: RGB da textura de movimento lida pelo shader\n"
+                << "08-temporal-movimento: RGB do G-buffer usado na reconstrucao (nao e o vetor de velocidade decodificado)\n"
                 << "09-origem-entrada: HDR lido antes de um escritor da textura de origem\n"
                 << "10 a 12: HDR imediatamente apos cada draw investigado\n"
-                << "13 e 14: cena imediatamente antes e depois do FSR 3.1, antes do HUD\n"
+                << "13 e 14: cena imediatamente antes e depois da reconstrucao temporal (GSR 2), antes do HUD\n"
                 << "origem: draws/dispatches que escreveram a textura lida por 9eff1777\n"
                 << "Texturas float usam sqrt(linear/(1+linear)) em PNG, demais formatos usam os valores armazenados.\n"
                 << "As imagens internas exigem leitura GPU e podem alterar o agrupamento de passes.\n";
