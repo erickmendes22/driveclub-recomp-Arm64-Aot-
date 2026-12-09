@@ -30,6 +30,9 @@
 #include "video_core/texture_cache/texture_cache.h"
 #ifdef __ANDROID__
 #include "video_core/renderer_vulkan/vk_android_graphics_capture.h"
+#include "video_core/host_shaders/dc_gsr2_convert_comp.h"
+#include "video_core/host_shaders/dc_gsr2_upscale_comp.h"
+#include <stdexcept>
 #endif
 
 namespace Vulkan {
@@ -46,7 +49,7 @@ float Halton(u32 index, u32 base) {
     return r;
 }
 
-FfxVkPortableImage Describe(vk::Image image, vk::Format format, u32 width, u32 height,
+[[maybe_unused]] FfxVkPortableImage Describe(vk::Image image, vk::Format format, u32 width, u32 height,
                             vk::ImageUsageFlags usage, vk::ImageAspectFlags aspect,
                             FfxVkPortableResourceState state) {
     FfxVkPortableImage out{};
@@ -217,7 +220,7 @@ VKAPI_ATTR VkResult VKAPI_CALL FsrCreateSampler(VkDevice d, const VkSamplerCreat
     return r;
 }
 
-VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL FsrGetDeviceProcAddr(VkDevice device, const char* name) {
+[[maybe_unused]] VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL FsrGetDeviceProcAddr(VkDevice device, const char* name) {
     const PFN_vkVoidFunction real = g_fsr.get(device, name);
     if (!real) {
         if (g_fsr.missing.size() < 600) g_fsr.missing += std::string(g_fsr.missing.empty() ? "" : ", ") + name;
@@ -245,7 +248,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL FsrGetDeviceProcAddr(VkDevice device, c
     return real;
 }
 
-const char* PortableResultName(FfxVkPortableResult result) {
+[[maybe_unused]] const char* PortableResultName(FfxVkPortableResult result) {
     switch (result) {
     case FFX_VK_PORTABLE_OK: return "ok";
     case FFX_VK_PORTABLE_ERROR_INVALID_POINTER: return "invalid pointer";
@@ -259,7 +262,7 @@ const char* PortableResultName(FfxVkPortableResult result) {
     return "unknown";
 }
 
-void PrintIssues(const char* what, u64 issues) {
+[[maybe_unused]] void PrintIssues(const char* what, u64 issues) {
     std::printf("Anti-aliasing: %s invalid:", what);
     for (u32 bit = 0; bit < 64; ++bit) {
         if (issues & (1ull << bit)) {
@@ -375,6 +378,176 @@ int DlssCaptureFrame(bool dlss, const char* user_dir, std::string& directory) {
 }
 
 } // namespace
+
+#ifdef __ANDROID__
+class DriveGsr2 {
+public:
+    DriveGsr2(const Instance& instance, u32 w, u32 h, u32 ow, u32 oh)
+        : render_size{w, h}, output_size{ow, oh} {
+        const auto device = instance.GetDevice();
+        const auto physical_device = instance.GetPhysicalDevice();
+        const auto check = []<typename T>(vk::ResultValue<T> result) {
+            if (result.result != vk::Result::eSuccess)
+                throw std::runtime_error(vk::to_string(result.result));
+            return std::move(result.value);
+        };
+        constexpr auto rgba = vk::Format::eR16G16B16A16Sfloat;
+        constexpr auto packed = vk::Format::eR32Uint;
+        constexpr auto image_features =
+            vk::FormatFeatureFlagBits::eStorageImage | vk::FormatFeatureFlagBits::eSampledImage;
+        if ((physical_device.getFormatProperties(rgba).optimalTilingFeatures &
+             (image_features | vk::FormatFeatureFlagBits::eSampledImageFilterLinear)) !=
+                (image_features | vk::FormatFeatureFlagBits::eSampledImageFilterLinear) ||
+            (physical_device.getFormatProperties(packed).optimalTilingFeatures & image_features) !=
+                image_features) {
+            throw std::runtime_error("GSR 2 requires filterable RGBA16F and R32UI storage images");
+        }
+        const auto make = [&](Image& image, vk::Format format, const std::array<u32, 2>& size) {
+            image.storage = VideoCore::UniqueImage(device, instance.GetAllocator());
+            image.storage.Create({
+                .imageType = vk::ImageType::e2D, .format = format,
+                .extent = {size[0], size[1], 1}, .mipLevels = 1, .arrayLayers = 1,
+                .samples = vk::SampleCountFlagBits::e1, .tiling = vk::ImageTiling::eOptimal,
+                .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage,
+                .initialLayout = vk::ImageLayout::eUndefined,
+            });
+            image.view = check(device.createImageViewUnique({
+                .image = vk::Image(image.storage), .viewType = vk::ImageViewType::e2D,
+                .format = format, .subresourceRange = Range,
+            }));
+        };
+        make(converted_motion, rgba, render_size);
+        make(converted_color, packed, render_size);
+        for (auto& image : history) make(image, rgba, output_size);
+
+        const auto sampler = [&](vk::Filter filter) {
+            return check(device.createSamplerUnique({
+                .magFilter = filter, .minFilter = filter,
+                .mipmapMode = vk::SamplerMipmapMode::eNearest,
+                .addressModeU = vk::SamplerAddressMode::eClampToEdge,
+                .addressModeV = vk::SamplerAddressMode::eClampToEdge,
+                .addressModeW = vk::SamplerAddressMode::eClampToEdge,
+            }));
+        };
+        nearest = sampler(vk::Filter::eNearest);
+        linear = sampler(vk::Filter::eLinear);
+
+        std::array<vk::DescriptorSetLayoutBinding, Types.size()> bindings{};
+        for (u32 i = 0; i < bindings.size(); ++i) {
+            bindings[i] = {i + 1, Types[i], 1, vk::ShaderStageFlagBits::eCompute};
+        }
+        descriptors = check(device.createDescriptorSetLayoutUnique({
+            .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+            .bindingCount = static_cast<u32>(bindings.size()), .pBindings = bindings.data(),
+        }));
+        const vk::PushConstantRange range{vk::ShaderStageFlagBits::eCompute, 0, sizeof(Parameters)};
+        layout = check(device.createPipelineLayoutUnique({
+            .setLayoutCount = 1, .pSetLayouts = &*descriptors,
+            .pushConstantRangeCount = 1, .pPushConstantRanges = &range,
+        }));
+        const auto compute = [&](std::span<const u32> code) {
+            const auto module = check(device.createShaderModuleUnique({
+                .codeSize = code.size_bytes(), .pCode = code.data(),
+            }));
+            return check(device.createComputePipelineUnique({}, {
+                .stage = {.stage = vk::ShaderStageFlagBits::eCompute, .module = *module, .pName = "main"},
+                .layout = *layout,
+            }));
+        };
+        convert = compute(DC_GSR2_CONVERT_COMP);
+        upscale = compute(DC_GSR2_UPSCALE_COMP);
+    }
+
+    void Record(vk::CommandBuffer command, vk::ImageView color, vk::ImageView depth,
+                vk::ImageView motion, vk::ImageView result, std::array<float, 2> jitter,
+                float horizontal_fov, bool reset) {
+        using Access = vk::AccessFlagBits2;
+        const auto previous = initialized ? vk::ImageLayout::eGeneral : vk::ImageLayout::eUndefined;
+        const vk::AccessFlags2 prior = initialized ? Access::eShaderRead | Access::eShaderWrite
+                                                   : vk::AccessFlags2{};
+        const u32 next = latest ^ 1u;
+        const std::array before{
+            Dependency(converted_motion.storage, previous, prior, Access::eShaderWrite),
+            Dependency(converted_color.storage, previous, prior, Access::eShaderWrite),
+            Dependency(history[latest].storage, previous, prior, Access::eShaderRead),
+            Dependency(history[next].storage, previous, prior, Access::eShaderWrite),
+        };
+        command.pipelineBarrier2({.imageMemoryBarrierCount = static_cast<u32>(before.size()),
+                                  .pImageMemoryBarriers = before.data()});
+        const Parameters params{
+            render_size, output_size, {1.0f / render_size[0], 1.0f / render_size[1]},
+            {1.0f / output_size[0], 1.0f / output_size[1]}, jitter, 1.0f,
+            horizontal_fov, (reset || !initialized) ? 1u : 0u,
+        };
+        const auto dispatch = [&](vk::Pipeline pipeline, const std::array<vk::DescriptorImageInfo, 5>& images,
+                                  const std::array<u32, 2>& size) {
+            std::array<vk::WriteDescriptorSet, Types.size()> writes{};
+            for (u32 i = 0; i < writes.size(); ++i) {
+                writes[i] = {.dstBinding = i + 1, .descriptorCount = 1,
+                             .descriptorType = Types[i], .pImageInfo = &images[i]};
+            }
+            command.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
+            command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *layout, 0, writes);
+            command.pushConstants(*layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(params), &params);
+            command.dispatch((size[0] + 7) / 8, (size[1] + 7) / 8, 1);
+        };
+        const auto image = [](vk::ImageView view, vk::Sampler sampler = {}) {
+            return vk::DescriptorImageInfo{sampler, view, vk::ImageLayout::eGeneral};
+        };
+        dispatch(*convert, {image(color, *nearest), image(depth, *nearest), image(motion, *nearest),
+                            image(*converted_motion.view), image(*converted_color.view)}, render_size);
+        const std::array converted{
+            Dependency(converted_motion.storage, vk::ImageLayout::eGeneral, Access::eShaderWrite, Access::eShaderRead),
+            Dependency(converted_color.storage, vk::ImageLayout::eGeneral, Access::eShaderWrite, Access::eShaderRead),
+        };
+        command.pipelineBarrier2({.imageMemoryBarrierCount = static_cast<u32>(converted.size()),
+                                  .pImageMemoryBarriers = converted.data()});
+        dispatch(*upscale, {image(*history[latest].view, *linear), image(*converted_motion.view, *nearest),
+                            image(*converted_color.view, *nearest), image(result), image(*history[next].view)},
+                 output_size);
+        initialized = true;
+        latest = next;
+    }
+
+private:
+    static constexpr vk::ImageSubresourceRange Range{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+    static constexpr std::array Types{
+        vk::DescriptorType::eCombinedImageSampler, vk::DescriptorType::eCombinedImageSampler,
+        vk::DescriptorType::eCombinedImageSampler, vk::DescriptorType::eStorageImage,
+        vk::DescriptorType::eStorageImage,
+    };
+    struct Parameters {
+        std::array<u32, 2> render, output;
+        std::array<float, 2> render_inverse, output_inverse, jitter;
+        float pre_exposure, horizontal_fov;
+        u32 reset;
+    };
+    static_assert(offsetof(Parameters, reset) == 48 && sizeof(Parameters) == 52);
+    struct Image {
+        VideoCore::UniqueImage storage;
+        vk::UniqueImageView view;
+    };
+    static vk::ImageMemoryBarrier2 Dependency(vk::Image image, vk::ImageLayout old_layout,
+            vk::AccessFlags2 source, vk::AccessFlags2 destination) {
+        constexpr auto compute = vk::PipelineStageFlagBits2::eComputeShader;
+        return {.srcStageMask = compute, .srcAccessMask = source,
+                .dstStageMask = compute, .dstAccessMask = destination,
+                .oldLayout = old_layout, .newLayout = vk::ImageLayout::eGeneral,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = image, .subresourceRange = Range};
+    }
+
+    std::array<u32, 2> render_size, output_size;
+    Image converted_motion, converted_color;
+    std::array<Image, 2> history;
+    vk::UniqueSampler nearest, linear;
+    vk::UniqueDescriptorSetLayout descriptors;
+    vk::UniquePipelineLayout layout;
+    vk::UniquePipeline convert, upscale;
+    bool initialized = false;
+    u32 latest = 0;
+};
+#endif
 
 DriveAA::DriveAA(const Instance& instance_, Scheduler& scheduler_,
                  VideoCore::TextureCache& texture_cache_, Runtime& runtime_, DriveMotion& motion_,
@@ -661,8 +834,14 @@ void DriveAA::CreatePipeline() {
 }
 
 bool DriveAA::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool dlss) {
+    const bool have_temporal =
+#ifdef __ANDROID__
+        bool(gsr2);
+#else
+        context != nullptr;
+#endif
     if (ready && w == width && h == height && ow == out_width && oh == out_height &&
-        (context != nullptr) == !dlss) {
+        have_temporal == !dlss) {
         return true;
     }
     scheduler.Finish();
@@ -678,6 +857,18 @@ bool DriveAA::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool dlss) {
     height = h;
     out_width = ow;
     out_height = oh;
+#ifdef __ANDROID__
+    gsr2.reset();
+    if (!dlss) {
+        try {
+            gsr2 = std::make_unique<DriveGsr2>(instance, w, h, ow, oh);
+        } catch (const std::exception& error) {
+            std::printf("GPU_GSR2 initialization failed: %s\n", error.what());
+            return false;
+        }
+    }
+    constexpr const char* temporal_name = "GSR 2";
+#else
     if (!dlss) {
         FfxVkPortableDeviceInfo device_info{};
         device_info.structSize = sizeof(device_info);
@@ -732,6 +923,8 @@ bool DriveAA::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool dlss) {
             return false;
         }
     }
+    constexpr const char* temporal_name = "FSR 3.1";
+#endif
     const auto device = instance.GetDevice();
     const auto allocator = instance.GetAllocator();
     const auto make = [&](VideoCore::UniqueImage& image, vk::UniqueImageView& view,
@@ -770,9 +963,9 @@ bool DriveAA::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool dlss) {
     ready = true;
     reset = true;
     if (ow == w && oh == h) {
-        std::printf("Anti-aliasing: %s %ux%u", dlss ? "DLAA" : "FSR 3.1 native", w, h);
+        std::printf("Anti-aliasing: %s %ux%u", dlss ? "DLAA" : temporal_name, w, h);
     } else {
-        std::printf("Upscaling: %s %ux%u to %ux%u", dlss ? "DLSS" : "FSR 3.1", w, h, ow, oh);
+        std::printf("Upscaling: %s %ux%u to %ux%u", dlss ? "DLSS" : temporal_name, w, h, ow, oh);
     }
     std::puts("");
     return true;
@@ -1338,6 +1531,44 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
         }
         dispatched = true;
     } else {
+#ifdef __ANDROID__
+        using CaptureStage = AndroidGraphicsCapture::Stage;
+        if (fsr_capture && fsr_capture->Reserve(CaptureStage::FsrInput)) {
+            if (can_read_color) {
+                fsr_capture->Read(CaptureStage::FsrInput, instance, scheduler, cmdbuf, color.GetImage(),
+                                  vk::ImageLayout::eGeneral, color_format, {w, h},
+                                  "GSR 2 color before reconstruction");
+                barrier(color.GetImage(), vk::ImageLayout::eGeneral,
+                        vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead,
+                        vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
+            } else {
+                fsr_capture->Skip(CaptureStage::FsrInput, "scene image cannot be copied to a buffer");
+            }
+        }
+        const float tangent = (has_dc_inputs && current_dc_inputs.tan_half_fov_y != 0.0f)
+                                  ? std::abs(current_dc_inputs.tan_half_fov_y)
+                                  : std::tan(motion.VerticalFov() * 0.5f);
+        const auto timing = scheduler.BeginTemporalTiming(Scheduler::SampledWork::Gsr2Dispatch);
+        gsr2->Record(cmdbuf, color_view, depth_view, *motion_view, *result_view,
+                     {sign * frame_jitter[0], sign * frame_jitter[1]},
+                     std::max(tangent, 0.01f) * float(w) / float(h), reset);
+        if (timing) scheduler.EndTemporalTiming(*timing);
+        if (fsr_capture && fsr_capture->Reserve(CaptureStage::FsrOutput)) {
+            const vk::Image result{result_image};
+            barrier(result, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
+                    vk::AccessFlagBits2::eShaderWrite, vk::PipelineStageFlagBits2::eTransfer,
+                    vk::AccessFlagBits2::eTransferRead);
+            fsr_capture->Read(CaptureStage::FsrOutput, instance, scheduler, cmdbuf, result,
+                              vk::ImageLayout::eGeneral, vk::Format::eR16G16B16A16Sfloat, {ow, oh},
+                              "GSR 2 reconstructed color before HUD");
+            barrier(result, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eTransfer,
+                    vk::AccessFlagBits2::eTransferRead, all, rw);
+        }
+        if (upscale_frame_id == 0) {
+            std::printf("GPU_GSR2 recorded render=%ux%u output=%ux%u motion=%s stage=%s\n", w, h, ow, oh,
+                        has_dc_inputs ? "game-temporal" : "camera", upscale ? "before-hud" : "native-aa");
+        }
+#else
         FfxVkPortableUpscaleDispatchInfo info{};
         info.structSize = sizeof(info);
         info.commandBuffer = cmdbuf;
@@ -1390,47 +1621,12 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
             BbSettings::Get().aa_failed = true;
             return;
         }
-#ifdef __ANDROID__
-        using CaptureStage = AndroidGraphicsCapture::Stage;
-        if (fsr_capture && fsr_capture->Reserve(CaptureStage::FsrInput)) {
-            if (can_read_color) {
-                fsr_capture->Read(CaptureStage::FsrInput, instance, scheduler, cmdbuf, color.GetImage(),
-                                  vk::ImageLayout::eGeneral, color_format, {w, h},
-                                  "FSR 3.1 color before reconstruction");
-                barrier(color.GetImage(), vk::ImageLayout::eGeneral,
-                        vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead,
-                        vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
-            } else {
-                fsr_capture->Skip(CaptureStage::FsrInput, "scene image cannot be copied to a buffer");
-            }
-        }
-        const auto timing = scheduler.BeginTemporalTiming(Scheduler::SampledWork::Fsr31Dispatch);
-#endif
         const auto recorded = ffxVkPortableUpscaleContextRecordDispatch(context, &info);
-#ifdef __ANDROID__
-        if (timing) scheduler.EndTemporalTiming(*timing);
-#endif
         if (recorded != FFX_VK_PORTABLE_OK) {
-            std::printf("GPU_FSR31 dispatch failed: %s (%d)\n", PortableResultName(recorded), int(recorded));
+            std::printf("FSR 3.1 dispatch failed: %s (%d)\n", PortableResultName(recorded), int(recorded));
             failed = true;
             BbSettings::Get().aa_failed = true;
             return;
-        }
-#ifdef __ANDROID__
-        if (fsr_capture && fsr_capture->Reserve(CaptureStage::FsrOutput)) {
-            const vk::Image result{result_image};
-            barrier(result, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
-                    vk::AccessFlagBits2::eShaderWrite, vk::PipelineStageFlagBits2::eTransfer,
-                    vk::AccessFlagBits2::eTransferRead);
-            fsr_capture->Read(CaptureStage::FsrOutput, instance, scheduler, cmdbuf, result,
-                              vk::ImageLayout::eGeneral, vk::Format::eR16G16B16A16Sfloat, {ow, oh},
-                              "FSR 3.1 reconstructed color before HUD");
-            barrier(result, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eTransfer,
-                    vk::AccessFlagBits2::eTransferRead, all, rw);
-        }
-        if (upscale_frame_id == 0) {
-            std::printf("GPU_FSR31 recorded render=%ux%u output=%ux%u motion=%s stage=%s\n", w, h, ow, oh,
-                        has_dc_inputs ? "game-temporal" : "camera", upscale ? "before-hud" : "native-aa");
         }
 #endif
         dispatched = true;

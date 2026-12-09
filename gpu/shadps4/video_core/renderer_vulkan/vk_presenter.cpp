@@ -612,9 +612,9 @@ void ReportDrawBudget(Scheduler& scheduler, u32 batch_limit,
     previous_vrs_draws = vrs_draws;
     previous_vrs_scaled_draws = vrs_scaled_draws;
     previous_vrs_scaled_candidates = vrs_scaled_candidates;
-    if (const u64 fsr_samples = samples(Work::Fsr31Dispatch)) {
-        std::printf("PERF_FSR31 frames=%u samples=%llu gpu_ms_per_sample=%.3f\n", frames,
-                    static_cast<unsigned long long>(fsr_samples), sample_ms(Work::Fsr31Dispatch));
+    if (const u64 fsr_samples = samples(Work::Gsr2Dispatch)) {
+        std::printf("PERF_GSR2 frames=%u samples=%llu gpu_ms_per_sample=%.3f\n", frames,
+                    static_cast<unsigned long long>(fsr_samples), sample_ms(Work::Gsr2Dispatch));
     }
     const u64 guest_temporal_samples = samples(Work::GuestTemporalDispatch);
     const u64 motion_prep_samples = samples(Work::FsrMotionPreparation);

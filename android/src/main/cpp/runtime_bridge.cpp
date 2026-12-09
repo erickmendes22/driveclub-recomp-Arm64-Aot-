@@ -62,13 +62,13 @@ int configure_performance(const std::string& prepared, jint fsr_mode) {
     if (failed) return EIO;
     if (!AndroidPerformance::Parse(std::string_view(data, size), options)) return EINVAL;
     if (fsr_mode != 0 && options.disable_motion_blur) {
-        std::puts("GPU_FSR31 disabled: the prepared executable disables motion blur and depth of field");
+        std::puts("GPU_GSR2 disabled: the prepared executable disables motion blur and depth of field");
         fsr_mode = 0;
     }
-    if (setenv("BB_AA", fsr_mode ? "fsr3" : "off", 1) ||
+    if (setenv("BB_AA", fsr_mode ? "gsr2" : "off", 1) ||
         setenv("BB_AA_SCALE", fsr_scales[fsr_mode], 1) ||
         setenv("BB_UPSCALER", "none", 1) || setenv("BB_FRAME_GEN", "off", 1)) return errno;
-    std::printf("GPU_FSR31 mode=%s\n", fsr_mode ? fsr_scales[fsr_mode] : "off");
+    std::printf("GPU_GSR2 mode=%s\n", fsr_mode ? fsr_scales[fsr_mode] : "off");
 #ifdef DRIVECLUB_ANDROID_AOT
     const auto effects = std::to_string(options.graphics_patches);
     const int flags = (options.disable_motion_blur ? 1 : 0) |

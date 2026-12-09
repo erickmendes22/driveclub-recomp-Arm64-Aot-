@@ -1177,7 +1177,11 @@ static int upscale_render_size(uint32_t out_w, uint32_t out_h, uint32_t *render_
 #endif
     };
     const char *aa=getenv("BB_AA"), *want=getenv("BB_AA_SCALE");
-    if (!aa || (strcmp(aa,"dlss") && strcmp(aa,"fsr3")) || !want) return 0;
+    if (!aa || (strcmp(aa,"dlss") && strcmp(aa,"fsr3")
+#ifdef __ANDROID__
+                && strcmp(aa,"gsr2")
+#endif
+                ) || !want) return 0;
     float scale=0.0f;
     for (size_t i=0;i<sizeof scales/sizeof *scales;++i) if (!strcmp(want,scales[i].name)) scale=scales[i].scale;
     if (scale<=0.0f || out_w<640 || out_w>16384 || out_h<360 || out_h>8640) return 0;

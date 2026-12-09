@@ -194,8 +194,8 @@ final class PerformanceSettings {
 
     static final class RenderOptions {
         static final int FSR_PERFORMANCE = 4;
-        static final String[] FSR_LABELS = {"Desativado", "FSR 3.1 · AA nativo", "FSR 3.1 · Qualidade",
-                "FSR 3.1 · Equilibrado", "FSR 3.1 · Desempenho"};
+        static final String[] FSR_LABELS = {"Desativado", "GSR 2 · AA nativo", "GSR 2 · Qualidade",
+                "GSR 2 · Equilibrado", "GSR 2 · Desempenho"};
         final boolean sceneVrs;
         final int fsrMode;
         final boolean alternateMirrorDraws;
