@@ -124,6 +124,17 @@ int main() {
     const auto base_sharp = ordinary.buffers[0].GetSharp(ordinary);
     std::memcpy(from_table.flattened_ud_buf.data(), &base_sharp, sizeof(base_sharp));
     saved.Build(from_table, runtime, {});
+    bool reused_inline_data = false;
+    const unsigned before_inline = fetch_views;
+    Check(saved.Matches(from_table, runtime, {}, nullptr, &reused_inline_data) &&
+              reused_inline_data && fetch_views == before_inline,
+          "unchanged inline words skip the specialization resource walk");
+    reused_inline_data = false;
+    auto other_program = from_table;
+    other_program.buffers.clear();
+    Check(!saved.Matches(other_program, runtime, {}, nullptr, &reused_inline_data) &&
+              !reused_inline_data,
+          "an unrelated program with identical data cannot use the inline shortcut");
     std::array<u32, 4> recorded{};
     const auto lane_sharp = lane.buffers[0].GetSharp(lane);
     std::memcpy(recorded.data(), &lane_sharp, sizeof(lane_sharp));
@@ -131,7 +142,8 @@ int main() {
         .info = &from_table, .flat = recorded.data(), .flat_size = u32(recorded.size()),
     };
     Shader::Info::NumUdSnapshots() = 1;
-    Check(!saved.Matches(from_table, runtime, {}),
+    Check(!saved.Matches(from_table, runtime, {}, nullptr, &reused_inline_data) &&
+              !reused_inline_data,
           "shader key resolves descriptors from the recorded draw's resource table");
     Shader::Info::NumUdSnapshots() = 0;
     Check(saved.Matches(from_table, runtime, {}),

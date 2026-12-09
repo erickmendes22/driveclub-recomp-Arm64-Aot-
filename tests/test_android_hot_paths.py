@@ -94,6 +94,15 @@ void TestRegisterUpdate() {
 }
 
 namespace BbToggle { constexpr u64 PipelinedTasks = 1; }
+namespace BbAndroidPerf { std::atomic<unsigned> pm4_queued_retirements{}; }
+namespace Platform {
+enum class InterruptId { GpuIdle };
+struct IrqC {
+    static IrqC* Instance() { static IrqC irq; return &irq; }
+    unsigned signals{};
+    void Signal(InterruptId) { ++signals; }
+};
+}
 namespace Vulkan {
 struct DrawPipe { static constexpr unsigned ReasonCommands = 1; };
 struct Rasterizer {
@@ -101,7 +110,15 @@ struct Rasterizer {
     struct Packet { Task task; std::vector<u8> data; };
     std::queue<Packet> pending;
     unsigned drains{};
+    unsigned frame_completions{}, flushes{}, fence_publications{};
     bool queue_work{true};
+
+    void OnSubmit() { ++frame_completions; }
+    void Flush() {
+        assert(frame_completions == flushes + 1);
+        ++flushes;
+    }
+    void WaitDeferredSignals() { ++fence_publications; }
 
     bool RunInOrder(Task task, const void* data, u32 size, u64, bool writes_guest_memory) {
         assert(!writes_guest_memory);
@@ -131,10 +148,15 @@ struct Liverpool {
     };
     std::queue<HostCommand> command_queue;
     std::atomic<u32> num_commands{};
+    std::atomic<u32> num_submits{};
+    bool work_retired{}, submit_done{};
+    u64 work_generation{};
     std::mutex submit_mutex;
     std::condition_variable_any submit_cv;
     Vulkan::Rasterizer* rasterizer{};
     void ProcessCommands();
+    void EndWork(u64, bool);
+    void RetireWork(u64);
     void QueueHostCommand(Common::UniqueFunction<void>, bool);
     void RunOrderedHostCommand(void (*)(Vulkan::Rasterizer&, const u8*), const void*, u32, bool);
     template <bool wait_done = false>
@@ -149,6 +171,8 @@ struct Liverpool {
 ''' + function(liverpool, "void Liverpool::QueueHostCommand(") + '''
 ''' + function(liverpool, "void Liverpool::RunOrderedHostCommand(") + '''
 ''' + function(liverpool, "void Liverpool::ProcessCommands(") + '''
+''' + function(liverpool, "void Liverpool::EndWork(").replace("#ifdef __ANDROID__", "#if 1") + '''
+''' + function(liverpool, "void Liverpool::RetireWork(") + '''
 void TestOrderedCommands() {
     Liverpool engine;
     Vulkan::Rasterizer rasterizer;
@@ -208,6 +232,42 @@ void TestReadbackBacklog() {
                 requests, requests, exclusive_drains);
 }
 
+void TestRaceWindowRetirement() {
+    Liverpool engine;
+    Vulkan::Rasterizer rasterizer;
+    engine.rasterizer = &rasterizer;
+    // Counts from the 0.83 five-second window with 240 frames and
+    // 451 blocked submit drains. Exercise the same retirement volume.
+    constexpr unsigned markers = 451, frames = 240;
+    std::vector<int> order;
+    const auto initial_irqs = Platform::IrqC::Instance()->signals;
+    for (unsigned i = 0; i < markers; ++i) {
+        engine.work_retired = false;
+        ++engine.work_generation;
+        engine.SendOrderedDrawCommand([&order] { order.push_back(1); });
+        engine.ProcessCommands();
+        engine.EndWork(engine.work_generation, i < frames);
+        assert(!engine.work_retired);
+    }
+    assert(rasterizer.drains == 0 && rasterizer.pending.size() == 2 * markers);
+    rasterizer.DrainDrawPipe(0);
+    assert(engine.work_retired && order.size() == markers);
+    assert(rasterizer.flushes == frames && rasterizer.fence_publications == markers);
+    assert(Platform::IrqC::Instance()->signals == initial_irqs + 1);
+
+    engine.work_retired = false;
+    engine.EndWork(engine.work_generation, false);
+    engine.submit_done = true;
+    rasterizer.DrainDrawPipe(0);
+    assert(!engine.work_retired);
+    engine.submit_done = false;
+    engine.num_submits = 1;
+    engine.EndWork(engine.work_generation, false);
+    rasterizer.DrainDrawPipe(0);
+    assert(!engine.work_retired);
+    std::puts("Retirement workload: 451 markers queued without decoder drains; 240 frame flushes preserved");
+}
+
 using namespace AmdGpu;
 constexpr auto route(PM4ItOpcode op) { return GraphicsPacketRoutes[static_cast<u32>(op)]; }
 static_assert(route(PM4ItOpcode::SetConfigReg) == GraphicsPacketRoute::RegistersOnly);
@@ -227,6 +287,7 @@ int main() {
     TestRegisterUpdate();
     TestOrderedCommands();
     TestReadbackBacklog();
+    TestRaceWindowRetirement();
     BufferCache cache;
     constexpr u64 window = READBACK_WINDOW_SIZE;
     cache.submitted_readbacks[1] = {window, 0, 8, 18};

@@ -1038,8 +1038,9 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         for (const u32 slot : {program->memo_recent, program->memo_recent ^ 1u}) {
             const auto& memo = program->memo[slot];
             const size_t idx = memo.permutation;
+            bool reused_inline_data = false;
             if (idx >= program->modules.size() ||
-                !memo.key.Matches(info, runtime_info, memo_start, &lookup_fetch)) {
+                !memo.key.Matches(info, runtime_info, memo_start, &lookup_fetch, &reused_inline_data)) {
                 continue;
             }
             const auto probe = program->memo_validation.Probe(spec_memo, [&] {
@@ -1064,6 +1065,11 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
                                 info.pgm_hash, hw_stage, idx, memo_checked, memo_mismatches);
                 }
             } else if (probe != Shader::SpecializationMemoProbe::Disabled) {
+#ifdef __ANDROID__
+                if (reused_inline_data) {
+                    BbAndroidPerf::shader_inline_reuses.fetch_add(1, std::memory_order_relaxed);
+                }
+#endif
                 ++memo_hits;
                 memo_alternate_hits += slot != program->memo_recent;
                 program->memo_recent = slot;

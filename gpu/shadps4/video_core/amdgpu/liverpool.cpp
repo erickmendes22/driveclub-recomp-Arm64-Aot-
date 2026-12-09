@@ -232,6 +232,7 @@ Liverpool::Liverpool() : guest_markers_enabled{EmulatorSettings.IsVkGuestMarkers
 Liverpool::~Liverpool() {
     process_thread.request_stop();
     process_thread.join();
+    Platform::IrqC::Instance()->Unregister(Platform::InterruptId::GpuIdle, this);
 }
 
 void Liverpool::QueueHostCommand(Common::UniqueFunction<void> callback, bool needs_drain) {
@@ -275,6 +276,55 @@ void Liverpool::ProcessCommands() {
     }
 }
 
+void Liverpool::RetireWork(u64 generation) {
+    {
+        std::scoped_lock lk{submit_mutex};
+        if (generation != work_generation || num_submits || submit_done) {
+            return;
+        }
+        work_retired = true;
+    }
+    Platform::IrqC::Instance()->Signal(Platform::InterruptId::GpuIdle);
+}
+
+void Liverpool::EndWork(u64 generation, bool finish_frame) {
+    if (!rasterizer) {
+        RetireWork(generation);
+        return;
+    }
+#ifdef __ANDROID__
+    // The recorder owns the render caches until it has consumed this
+    // marker. Report idle only after it has also published the labels.
+    struct FrameEnd {
+        Liverpool* owner;
+        u64 generation;
+        bool finish_frame;
+    };
+    const FrameEnd end{this, generation, finish_frame};
+    const bool queued = rasterizer->RunInOrder([](Vulkan::Rasterizer& r, const u8* data) {
+        FrameEnd end;
+        std::memcpy(&end, data, sizeof(end));
+        if (end.finish_frame) {
+            r.OnSubmit();
+            r.Flush();
+        }
+        r.WaitDeferredSignals();
+        end.owner->RetireWork(end.generation);
+    }, &end, sizeof(end), BbToggle::PipelinedTasks, false);
+    if (queued) {
+        BbAndroidPerf::pm4_queued_retirements.fetch_add(1, std::memory_order_relaxed);
+    }
+#else
+    if (finish_frame) {
+        rasterizer->OnSubmit();
+        rasterizer->Flush();
+    }
+    rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonSubmissionEnd);
+    rasterizer->WaitDeferredSignals();
+    RetireWork(generation);
+#endif
+}
+
 void Liverpool::Process(std::stop_token stoken) {
     Common::SetCurrentThreadName("shadPS4:GpuCommandProcessor");
 #ifdef __ANDROID__
@@ -298,6 +348,7 @@ void Liverpool::Process(std::stop_token stoken) {
 #else
     constexpr bool track_idle = BB_DIAGNOSTICS;
 #endif
+    u64 last_end_generation = ~u64{0};
     while (!stoken.stop_requested()) {
         {
             const auto idle_start = track_idle ? std::chrono::steady_clock::now()
@@ -342,40 +393,41 @@ void Liverpool::Process(std::stop_token stoken) {
                 std::scoped_lock lock{queue.m_access};
                 queue.submits.pop();
 
-                --num_submits;
                 std::scoped_lock lock2{submit_mutex};
+                --num_submits;
                 submit_cv.notify_all();
             }
         }
 
-        if (submit_done) {
-            VideoCore::EndCapture();
-            if (rasterizer) {
-                rasterizer->OnSubmit();
-                rasterizer->Flush();
-            }
-            submit_done = false;
-        }
-
-        // bbport: the guest takes GPU idle (sceGnmSubmitDone) as its work being done and frees
-        // the objects that hold its fence labels. The labels must be written before: the draw
-        // recording thread and the fences it deferred to the Vulkan recording thread
-        // (RecorderFences). Else a late fence write lands in freed memory (a corrupted guest
-        // heap free list after minutes of play).
-        // The same holds when sceGnmSubmitDone finds the GPU idle and does not block at all:
-        // decoded (num_submits 0) is not done until then (work_retired).
-        if (rasterizer) {
-            rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonSubmissionEnd);
-            rasterizer->WaitDeferredSignals();
-        }
+        bool finish_frame;
+        u64 generation;
         {
             std::scoped_lock lk{submit_mutex};
-            if (num_submits == 0) {
-                work_retired = true;
+            if (num_submits) {
+                continue;
             }
+            finish_frame = submit_done.exchange(false);
+            generation = work_generation;
         }
-        Platform::IrqC::Instance()->Signal(Platform::InterruptId::GpuIdle);
+        if (finish_frame) {
+            VideoCore::EndCapture();
+        }
+
+        // Host-only readbacks can wake this loop several times between
+        // submissions. They do not create another guest retirement.
+        if (!finish_frame && generation == last_end_generation) {
+            continue;
+        }
+        EndWork(generation, finish_frame);
+        last_end_generation = generation;
     }
+#ifdef __ANDROID__
+    if (rasterizer) {
+        // Queued markers capture this Liverpool, which is destroyed after join.
+        rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonSubmissionEnd);
+        rasterizer->WaitDeferredSignals();
+    }
+#endif
 }
 
 namespace {
@@ -2205,13 +2257,13 @@ void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
             draw_prep->Enqueue(seq, std::move(prep_submission));
         }
         auto task = ProcessGraphics(dcb, ccb, seq, frame_id);
+        std::scoped_lock submit_lk{submit_mutex};
         queue.submits.emplace(task.handle);
+        ++num_submits;
+        ++work_generation;
+        work_retired = false;
+        submit_cv.notify_one();
     }
-
-    std::scoped_lock lk{submit_mutex};
-    ++num_submits;
-    work_retired = false;
-    submit_cv.notify_one();
 }
 
 void Liverpool::SubmitAsc(u32 gnm_vqid, std::span<const u32> acb) {
@@ -2222,14 +2274,14 @@ void Liverpool::SubmitAsc(u32 gnm_vqid, std::span<const u32> acb) {
     const auto& task = ProcessCompute(acb, vqid);
     {
         std::scoped_lock lock{queue.m_access};
+        std::scoped_lock submit_lk{submit_mutex};
         queue.submits.emplace(task.handle);
+        num_mapped_queues = std::max(num_mapped_queues, gnm_vqid + 1);
+        ++num_submits;
+        ++work_generation;
+        work_retired = false;
+        submit_cv.notify_one();
     }
-
-    std::scoped_lock lk{submit_mutex};
-    num_mapped_queues = std::max(num_mapped_queues, gnm_vqid + 1);
-    ++num_submits;
-    work_retired = false;
-    submit_cv.notify_one();
 }
 
 } // namespace AmdGpu

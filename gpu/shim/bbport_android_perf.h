@@ -69,7 +69,9 @@ inline std::array<std::atomic<std::uint64_t>, static_cast<unsigned>(Pm4Stream::C
     pm4_decoded_packets{};
 inline std::atomic<std::uint64_t> pm4_register_only_packets{}, pm4_ordered_host_commands{};
 inline std::atomic<std::uint64_t> pm4_ordered_readbacks{}, pm4_inline_readbacks{};
-inline std::atomic<std::uint64_t> gbuffer_inline_clears{}, gbuffer_boundaries{};
+inline std::atomic<std::uint64_t> pm4_queued_retirements{};
+inline std::atomic<std::uint64_t> readback_ticket_hits{}, readback_prefetch_copies_skipped{};
+inline std::atomic<std::uint64_t> shader_inline_reuses{};
 
 // One private count per decoder coroutine. Commit the counters when that
 // command buffer ends, keeping shared writes out of the packet decoder loop.

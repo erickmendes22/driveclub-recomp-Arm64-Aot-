@@ -81,8 +81,11 @@ static u32 asc_next_offs_dw[Liverpool::NumComputeRings];
 static VAddr tessellation_factors_ring_addr = -1;
 static constexpr u32 tessellation_offchip_buffer_size = 0x800000u;
 
-static void ResetSubmissionLock(Platform::InterruptId irq) {
+static void ResetSubmissionLock(const Liverpool& engine) {
     std::unique_lock lock{m_wait_idle};
+    if (!engine.IsGpuIdle()) {
+        return;
+    }
     submission_lock = 0;
     cv_lock.notify_all();
 }
@@ -2389,6 +2392,7 @@ s32 PS4_SYSV_ABI sceGnmSubmitDone() {
     }
     std::scoped_lock lk{m_submit_lock};
     WaitGpuIdle();
+    std::scoped_lock idle_lk{m_wait_idle};
     if (!liverpool->IsGpuIdle()) {
         submission_lock = true;
     }
@@ -2963,8 +2967,10 @@ void Initialize() {
         liverpool->ReserveCopyBufferSpace();
     }
 
-    Platform::IrqC::Instance()->Register(Platform::InterruptId::GpuIdle, ResetSubmissionLock,
-                                         nullptr);
+    auto* engine = liverpool.get();
+    Platform::IrqC::Instance()->Register(
+        Platform::InterruptId::GpuIdle,
+        [engine](Platform::InterruptId) { ResetSubmissionLock(*engine); }, engine);
 }
 
 void RegisterLib(Core::Loader::SymbolsResolver* sym) {

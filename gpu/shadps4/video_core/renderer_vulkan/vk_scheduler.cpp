@@ -349,72 +349,14 @@ void Scheduler::BeginRendering(const RenderState& new_state, [[maybe_unused]] u6
         BbAndroidPerf::contiguous_clear_passes.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    const bool driveclub_gbuffer = new_state.num_color_attachments == 3 && draw_scissor &&
-                                   !is_out_of_band && new_state.num_layers == 1 &&
-                                   DriveclubGbufferExtent(full_area.extent);
-    if (attachment_order && is_rendering && !open_depth_area.extent.width &&
-        driveclub_gbuffer) {
-        // Both instances address exactly the same views in the same layouts.
-        // Keep the tile contents and execute the guest's explicit clears there.
-        const auto driver = instance.GetDriverID();
-        const auto& depth = new_state.depth_stencil_attachment;
-        const auto colors = std::span{new_state.color_attachments}.first(3);
-        const bool writable_depth = !depth.depth_clear ||
-            (depth.has_depth && depth.image_view &&
-             (depth.image_layout == vk::ImageLayout::eDepthAttachmentOptimal ||
-              depth.image_layout == vk::ImageLayout::eDepthStencilAttachmentOptimal ||
-              depth.image_layout == vk::ImageLayout::eDepthAttachmentStencilReadOnlyOptimal));
-        const bool writable_stencil = !depth.stencil_clear ||
-            (depth.has_stencil && depth.image_view &&
-             (depth.image_layout == vk::ImageLayout::eStencilAttachmentOptimal ||
-              depth.image_layout == vk::ImageLayout::eDepthStencilAttachmentOptimal ||
-              depth.image_layout == vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal));
-        if ((driver == vk::DriverId::eMesaTurnip || driver == vk::DriverId::eQualcommProprietary) &&
-            writable_depth && writable_stencil && std::ranges::all_of(colors, [](const auto& c) {
-                return c.image_view && c.image_layout == vk::ImageLayout::eColorAttachmentOptimal;
-            }) && render_state.WithoutClears() == new_state.WithoutClears()) {
-            std::array<vk::ClearAttachment, 4> clears{};
-            u32 count = 0;
-            for (u32 i = 0; i < colors.size(); ++i) {
-                if (colors[i].is_clear) {
-                    clears[count++] = {.aspectMask = vk::ImageAspectFlagBits::eColor,
-                                       .colorAttachment = i,
-                                       .clearValue = vk::ClearValue{
-                                           .color = vk::ClearColorValue{.uint32 = colors[i].clear_value}}};
-                }
-            }
-            if (depth.depth_clear || depth.stencil_clear) {
-                vk::ImageAspectFlags aspects;
-                if (depth.depth_clear) {
-                    aspects |= vk::ImageAspectFlagBits::eDepth;
-                }
-                if (depth.stencil_clear) {
-                    aspects |= vk::ImageAspectFlagBits::eStencil;
-                }
-                clears[count++] = {.aspectMask = aspects, .clearValue = vk::ClearValue{
-                    .depthStencil = {.depth = std::bit_cast<float>(depth.clear_value[0]),
-                                     .stencil = depth.clear_value[1]}}};
-            }
-            if (count) {
-                Record([clears, count, full_area](vk::CommandBuffer cmd) {
-                    const vk::ClearRect region{.rect = full_area, .baseArrayLayer = 0, .layerCount = 1};
-                    cmd.clearAttachments(std::span{clears}.first(count), region);
-                });
-                render_state = new_state;
-                BbAndroidPerf::gbuffer_inline_clears.fetch_add(1, std::memory_order_relaxed);
-                return;
-            }
-        }
-    }
-    if (driveclub_gbuffer) {
-        BbAndroidPerf::gbuffer_boundaries.fetch_add(1, std::memory_order_relaxed);
-    }
     if (draw_scissor && !same_state && !is_out_of_band && new_state.num_layers == 1) {
         const auto& target = new_state.depth_stencil_attachment;
         const auto colors = std::span{new_state.color_attachments}.first(new_state.num_color_attachments);
         const bool depth_atlas = colors.empty() && target.image && target.image_view &&
             target.has_depth && new_state.width == 2048 && new_state.height == 4096;
-        const bool gbuffer = driveclub_gbuffer && *draw_scissor != full_area &&
+        const bool gbuffer = colors.size() == 3 && *draw_scissor != full_area &&
+            ((new_state.width == 768 && new_state.height == 512) ||
+             (new_state.width == 640 && new_state.height == 360)) &&
             std::ranges::all_of(colors, [](const RenderAttachment& color) {
                 return color.image_view && !color.is_clear;
             });

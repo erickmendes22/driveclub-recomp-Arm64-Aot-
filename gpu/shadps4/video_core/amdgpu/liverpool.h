@@ -114,6 +114,7 @@ public:
         std::scoped_lock lk{submit_mutex};
         mapped_queues[GfxQueueId].ccb_buffer_offset = 0;
         mapped_queues[GfxQueueId].dcb_buffer_offset = 0;
+        ++work_generation;
         submit_done = true;
         submit_cv.notify_one();
     }
@@ -275,6 +276,8 @@ private:
     void RunOrderedHostCommand(void (*task)(Vulkan::Rasterizer&, const u8*),
                                const void* payload, u32 size, bool readback);
     void ProcessCommands();
+    void EndWork(u64 generation, bool finish_frame);
+    void RetireWork(u64 generation);
     void Process(std::stop_token stoken);
 
     struct GpuQueue {
@@ -320,6 +323,7 @@ private:
     /// decrements num_submits once it has decoded a submission, before that). Under
     /// submit_mutex with num_submits.
     std::atomic<bool> work_retired{true};
+    u64 work_generation{}; // guarded by submit_mutex
     std::atomic<u32> num_commands{};
     std::atomic<bool> submit_done{};
     std::mutex submit_mutex;

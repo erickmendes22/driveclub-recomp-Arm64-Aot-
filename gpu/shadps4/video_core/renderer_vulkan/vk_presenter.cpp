@@ -572,23 +572,27 @@ void ReportDrawBudget(Scheduler& scheduler, u32 batch_limit,
                 take(BbAndroidPerf::depth_atlas_pixels_excluded),
                 take(BbAndroidPerf::depth_fragment_bindings_elided));
     std::printf("PERF_GBUFFER_AREA frames=%u candidates=%llu partial_passes=%llu "
-                "reopens=%llu pixels_excluded=%llu inline_clears=%llu boundaries=%llu\n", frames,
+                "reopens=%llu pixels_excluded=%llu\n", frames,
                 take(BbAndroidPerf::color_area_candidates), take(BbAndroidPerf::color_area_passes),
-                take(BbAndroidPerf::color_area_reopens), take(BbAndroidPerf::color_area_pixels_excluded),
-                take(BbAndroidPerf::gbuffer_inline_clears), take(BbAndroidPerf::gbuffer_boundaries));
-    std::printf("PERF_READBACK_SUBMIT frames=%u reused_submits=%llu forced_submits=%llu\n", frames,
-                take(BbAndroidPerf::readback_submitted_reused), take(BbAndroidPerf::readback_forced_submit));
+                take(BbAndroidPerf::color_area_reopens), take(BbAndroidPerf::color_area_pixels_excluded));
+    std::printf("PERF_READBACK_SUBMIT frames=%u reused_submits=%llu forced_submits=%llu "
+                "ticket_hits=%llu prefetch_copies_skipped=%llu\n", frames,
+                take(BbAndroidPerf::readback_submitted_reused), take(BbAndroidPerf::readback_forced_submit),
+                take(BbAndroidPerf::readback_ticket_hits), take(BbAndroidPerf::readback_prefetch_copies_skipped));
+    std::printf("PERF_SHADER_INLINE frames=%u reused=%llu\n",
+                frames, take(BbAndroidPerf::shader_inline_reuses));
     std::printf("PERF_PM4_REGISTERS frames=%u identical_writes_skipped=%llu\n", frames,
                 take(BbAndroidPerf::unchanged_register_writes));
     auto& pm4_packets = BbAndroidPerf::pm4_decoded_packets;
     std::printf("PERF_PM4_WORK frames=%u graphics_packets=%llu compute_packets=%llu "
                 "constant_packets=%llu register_only_packets=%llu ordered_host_commands=%llu "
-                "ordered_readbacks=%llu inline_readbacks=%llu\n",
+                "ordered_readbacks=%llu inline_readbacks=%llu queued_retirements=%llu\n",
                 frames, take(pm4_packets[0]), take(pm4_packets[1]), take(pm4_packets[2]),
                 take(BbAndroidPerf::pm4_register_only_packets),
                 take(BbAndroidPerf::pm4_ordered_host_commands),
                 take(BbAndroidPerf::pm4_ordered_readbacks),
-                take(BbAndroidPerf::pm4_inline_readbacks));
+                take(BbAndroidPerf::pm4_inline_readbacks),
+                take(BbAndroidPerf::pm4_queued_retirements));
     std::printf("PERF_VRS frames=%u draws=%llu scaled_draws=%llu scaled_candidates=%llu "
                 "primed_scene=%llu primed_reflection=%llu\n", frames,
                 static_cast<unsigned long long>(vrs_draws - previous_vrs_draws),

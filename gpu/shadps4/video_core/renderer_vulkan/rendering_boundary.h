@@ -25,7 +25,7 @@ inline vk::Rect2D RestrictedRenderArea(vk::Extent2D extent, vk::Rect2D scissor,
     }
     // Group slightly different scissors over the same atlas tile. The stricter
     // guest scissor still controls rasterization.
-    const uint32_t alignment = depth_atlas ? 64 : 16;
+    constexpr uint32_t alignment = 64;
     const uint32_t x = uint32_t(scissor.offset.x) / alignment * alignment;
     const uint32_t y = uint32_t(scissor.offset.y) / alignment * alignment;
     const uint32_t right = std::min(full.extent.width,
@@ -33,7 +33,7 @@ inline vk::Rect2D RestrictedRenderArea(vk::Extent2D extent, vk::Rect2D scissor,
     const uint32_t bottom = std::min(full.extent.height,
         (uint32_t(scissor.offset.y) + scissor.extent.height + alignment - 1) / alignment * alignment);
     const uint64_t full_pixels = uint64_t(extent.width) * extent.height;
-    const uint64_t allowed = depth_atlas ? full_pixels / 2 : full_pixels * 15 / 16;
+    const uint64_t allowed = depth_atlas ? full_pixels / 2 : full_pixels * 7 / 8;
     if (uint64_t(right - x) * (bottom - y) > allowed) {
         return full;
     }
@@ -42,10 +42,6 @@ inline vk::Rect2D RestrictedRenderArea(vk::Extent2D extent, vk::Rect2D scissor,
 
 inline vk::Rect2D DepthAtlasRenderArea(vk::Extent2D extent, vk::Rect2D scissor) {
     return RestrictedRenderArea(extent, scissor, true);
-}
-
-inline bool DriveclubGbufferExtent(vk::Extent2D extent) {
-    return extent == vk::Extent2D{640, 360} || extent == vk::Extent2D{768, 512};
 }
 
 // Keep each attachment stage's history until a dependency includes both its

@@ -292,9 +292,17 @@ struct StageSpecializationKey {
     using FetchView = std::optional<const Gcn::FetchShaderData*>;
 
     bool Matches(const Info& info, const RuntimeInfo& current, Backend::Bindings bindings,
-                 FetchView* lookup_fetch = nullptr) const {
+                 FetchView* lookup_fetch = nullptr, bool* reused_inline_data = nullptr) const {
         if (start != bindings || runtime_info != current) {
             return false;
+        }
+        if (reused_inline_data && inline_source == &info && inline_dwords && CanCompareInline(info)) {
+            const auto flat = info.FlatUserData();
+            if (inline_base == info.ProgramBase() && flat.size() == inline_dwords &&
+                std::memcmp(flat.data(), inline_words.data(), flat.size_bytes()) == 0) {
+                *reused_inline_data = true;
+                return true;
+            }
         }
         const Gcn::FetchShaderData* fetch;
         if (!lookup_fetch) {
@@ -326,6 +334,17 @@ struct StageSpecializationKey {
     void Build(const Info& info, const RuntimeInfo& runtime_info_, Backend::Bindings start_) {
         runtime_info = runtime_info_;
         start = start_;
+        inline_source = nullptr;
+        inline_dwords = 0;
+        if (CanCompareInline(info)) {
+            const auto flat = info.FlatUserData();
+            if (!flat.empty() && flat.size() <= inline_words.size()) {
+                inline_source = &info;
+                inline_dwords = static_cast<u32>(flat.size());
+                inline_base = info.ProgramBase();
+                std::memcpy(inline_words.data(), flat.data(), flat.size_bytes());
+            }
+        }
         const auto* fetch = Gcn::ViewFetchShader(info);
         bytes.resize(Size(info, fetch), boost::container::default_init);
         u8* out = bytes.data();
@@ -337,6 +356,17 @@ struct StageSpecializationKey {
     }
 
 private:
+    // Without a walker or vertex fetch, the flat words are the only
+    // descriptor input. Identical words and program base give the same key.
+    static bool CanCompareInline(const Info& info) {
+        return !info.has_fetch_shader && !info.srt_info.walker_func;
+    }
+
+    std::array<u32, NUM_USER_DATA_REGS> inline_words{};
+    const Info* inline_source{};
+    u32 inline_dwords{};
+    VAddr inline_base{};
+
     static size_t Size(const Info& info, const Gcn::FetchShaderData* fetch) {
         size_t bytes = sizeof(u8) + info.buffers.size() * sizeof(AmdGpu::Buffer) +
                        (info.images.size() + info.fmasks.size()) * (sizeof(AmdGpu::Image) + sizeof(u8)) +

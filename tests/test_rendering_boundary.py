@@ -65,20 +65,18 @@ std::atomic<u64> contiguous_clear_passes, disjoint_render_boundaries;
 std::atomic<u64> depth_atlas_area_candidates, depth_atlas_area_passes, depth_atlas_area_reopens;
 std::atomic<u64> depth_atlas_pixels_excluded;
 std::atomic<u64> color_area_candidates, color_area_passes, color_area_reopens, color_area_pixels_excluded;
-std::atomic<u64> gbuffer_inline_clears, gbuffer_boundaries;
 }
 #define BB_PIPE_CHECK_OBJ(...) ((void)0)
 namespace Vulkan {
 PRODUCTION_TYPES
 struct Event {
-    enum Kind {Barrier,Begin,End,Clear} kind;
+    enum Kind {Barrier,Begin,End} kind;
     vk::MemoryBarrier2 barrier{};
     vk::DependencyFlags flags{};
     std::vector<vk::RenderingAttachmentInfo> colors;
     bool depth{},stencil{};
     vk::RenderingAttachmentInfo db{},sb{};
     vk::Rect2D area{};
-    std::vector<vk::ClearAttachment> clears;
 };
 struct FakeCommandBuffer {
     std::vector<Event>* events{};
@@ -95,17 +93,6 @@ struct FakeCommandBuffer {
         e.area=info.renderArea;events->push_back(e);
     }
     void endRendering(){events->push_back(Event{Event::End});}
-    void clearAttachments(std::span<const vk::ClearAttachment> clears, vk::ClearRect region) {
-        CheckLayers(region);
-        Event e{Event::Clear};
-        e.area = region.rect;
-        e.clears.assign(clears.begin(), clears.end());
-        events->push_back(std::move(e));
-    }
-    static void CheckLayers(vk::ClearRect region) {
-        if (region.baseArrayLayer || region.layerCount != 1)
-            throw std::runtime_error("In-pass MRT clear changed the layer coverage");
-    }
 };
 struct Scheduler {
     bool is_rendering{},recording_threaded{};
@@ -338,88 +325,6 @@ void GbufferCases() {
     scheduler.BeginRendering(state, 0, &clipped);
     Check(scheduler.events.back().area == full, "an inactive MRT slot keeps the full render area");
 }
-void GbufferClearWorkload() {
-    constexpr u32 draws = 64;
-    for (bool threaded : {false, true}) {
-        Scheduler scheduler;
-        scheduler.recording_threaded = threaded;
-        RenderState state{};
-        state.width = 640;
-        state.height = 360;
-        state.num_layers = 1;
-        state.num_color_attachments = 3;
-        for (u32 i = 0; i < 3; ++i) {
-            state.color_attachments[i].image_view = View(i+1);
-            state.color_attachments[i].image = vk::Image{(VkImage)(uintptr_t)(i+1)};
-            state.color_attachments[i].image_layout = vk::ImageLayout::eColorAttachmentOptimal;
-        }
-        state.depth_stencil_attachment.image_view = View(8);
-        state.depth_stencil_attachment.image = vk::Image{(VkImage)8};
-        state.depth_stencil_attachment.image_layout = vk::ImageLayout::eDepthStencilAttachmentOptimal;
-        state.depth_stencil_attachment.has_depth = true;
-        state.depth_stencil_attachment.has_stencil = true;
-        const vk::Rect2D full{{0, 0}, {640, 360}};
-        const vk::Rect2D narrow{{0, 0}, {640, 328}};
-        const vk::Rect2D aligned{{0, 0}, {640, 336}};
-        Check(RestrictedRenderArea(full.extent, narrow, false) == aligned,
-              "a partial 640x360 G-buffer keeps 16-pixel row alignment");
-        scheduler.BeginRendering(state, 0, &full);
-        for (u32 i = 1; i < draws; ++i) {
-            auto next = state;
-            next.color_attachments[1].is_clear = 1;
-            next.color_attachments[1].clear_value[0] = i;
-            next.depth_stencil_attachment.depth_clear = true;
-            next.depth_stencil_attachment.clear_value[0] = std::bit_cast<u32>(0.3f);
-            next.depth_stencil_attachment.stencil_clear = true;
-            next.depth_stencil_attachment.clear_value[1] = i;
-            scheduler.BeginRendering(next, 0, &full);
-            scheduler.BeginRendering(state, 0, &full);
-        }
-        scheduler.EndRendering();
-        scheduler.Drain();
-        const auto count = [&](auto type) {
-            return std::ranges::count(scheduler.events, type, &Event::kind);
-        };
-        Check(count(Event::Begin) == 1 && count(Event::End) == 1 && count(Event::Barrier) == 1,
-              "clears over identical attachments keep one rendering instance and dependency");
-        Check(count(Event::Clear) == draws - 1, "every explicit clear is recorded in order");
-        u32 clear_index = 0;
-        for (const auto& event : scheduler.events) {
-            if (event.kind != Event::Clear) {
-                continue;
-            }
-            ++clear_index;
-            Check(event.area == full && event.clears.size() == 2,
-                  "in-pass clears cover the full framebuffer and both targets");
-            Check(event.clears[0].aspectMask == vk::ImageAspectFlagBits::eColor &&
-                  event.clears[0].colorAttachment == 1 &&
-                  event.clears[0].clearValue.color.uint32[0] == clear_index,
-                  "one color attachment keeps its exact original clear value");
-            Check(event.clears[1].aspectMask == (vk::ImageAspectFlagBits::eDepth |
-                  vk::ImageAspectFlagBits::eStencil) &&
-                  event.clears[1].clearValue.depthStencil.depth == 0.3f &&
-                  event.clears[1].clearValue.depthStencil.stencil == clear_index,
-                  "the clear preserves depth and stencil values and aspects");
-        }
-        std::printf("Three-target clear workload (%s): %u to %td rendering instances, %td in-pass clears\n",
-                    threaded ? "threaded" : "direct", draws, count(Event::Begin), count(Event::Clear));
-
-        const auto old_clears = count(Event::Clear);
-        scheduler.BeginRendering(state, 0, &narrow);
-        auto clear = state;
-        clear.color_attachments[0].is_clear = 1;
-        scheduler.BeginRendering(clear, 0, &narrow);
-        scheduler.Drain();
-        Check(count(Event::Clear) == old_clears && scheduler.events.back().area == full,
-              "a partial area reopens before any full-extent clear");
-        scheduler.BeginRendering(state, 0, &full);
-        clear.color_attachments[0].image_view = View(19);
-        scheduler.BeginRendering(clear, 0, &full);
-        scheduler.Drain();
-        Check(count(Event::Clear) == old_clears && scheduler.events.back().kind == Event::Begin,
-              "a change of color view reopens instead of clearing the previous image");
-    }
-}
 void DepthAtlasCases() {
     Scheduler scheduler;
     RenderState state{};
@@ -469,11 +374,7 @@ void DepthAtlasCases() {
           "diagnostic distinguishes clipped passes from corrective reopens");
 }
 }
-int main(int argc, char**) {
-    if (argc > 1) {
-        GbufferClearWorkload();
-        return failures ? 1 : 0;
-    }
+int main(){
     const Case cases[]={
         {"color LOAD",true,false,false,vk::ImageLayout::eUndefined},
         {"color CLEAR",true,false,false,vk::ImageLayout::eUndefined,false,false,true},
@@ -517,10 +418,6 @@ int main(int argc, char**) {
         subprocess.run([str(tmp / "test")], check=True,
                        env={**os.environ, "BB_ANDROID_ATTACHMENT_BOUNDARIES": "0",
                             "BB_ANDROID_DEPTH_ATLAS_AREA": "1"})
-        if args.source.resolve() == (root / "gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp").resolve():
-            subprocess.run([str(tmp / "test"), "--gbuffer-clears"], check=True,
-                           env={**os.environ, "BB_ANDROID_ATTACHMENT_BOUNDARIES": "1",
-                                "BB_ANDROID_GBUFFER_AREA": "1"})
 
 
 if __name__ == "__main__":

@@ -812,6 +812,22 @@ void BufferCache::RecordReadback(Readback& job) {
     }
     job.arena_base = arena->cpu_addr;
     job.write_seq = memory_tracker->GpuWriteSeq(job.window, READBACK_WINDOW_SIZE);
+#ifdef __ANDROID__
+    if (sync_direct_checked && arena_host_visible && direct_readback.load(std::memory_order_relaxed)) {
+        const u64 ticket = SubmittedReadbackTick(job.window, job.arena_base, READBACK_WINDOW_SIZE);
+        if (ticket && MapReadbackSpans(job.arena_base, job.copies, job.spans)) {
+            // The exact generation already has a transfer/compute-to-host
+            // dependency in a submitted buffer. Keep the open pass recording.
+            job.tick = ticket;
+            job.direct = true;
+            BbAndroidPerf::readback_ticket_hits.fetch_add(1, std::memory_order_relaxed);
+            std::scoped_lock lk{readback_mutex};
+            pending_readbacks.push_back(job.window);
+            return;
+        }
+        job.spans.clear();
+    }
+#endif
     if (early_readback) {
         NoteReadbackDemand(job.window);
         if (auto early = TakeEarlyReadback(job.window, job.arena_base, job.copies)) {
@@ -1220,7 +1236,9 @@ void BufferCache::RecordEarlyReadbacks(u64 tick) {
         const u64 block = window >> block_shift;
         const auto* arena = GetArena(block, block);
 #ifdef __ANDROID__
-        if (arena_host_visible && early_binding_guard && PrioritizeReadback()) {
+        const bool tickets_available = arena_host_visible && early_binding_guard &&
+                                       PrioritizeReadback();
+        if (tickets_available) {
             auto& ticket = submitted_readbacks[slot];
             const auto generation = memory_tracker->GpuWriteSeq(window, READBACK_WINDOW_SIZE);
             if (!ticket.tick || ticket.window != window || ticket.arena_base != arena->cpu_addr ||
@@ -1234,7 +1252,6 @@ void BufferCache::RecordEarlyReadbacks(u64 tick) {
             continue;
         }
 #endif
-        DropEarlyReadback(window);
         EarlyReadback early{.window = window, .arena_base = arena->cpu_addr};
         u64 total_size_bytes = 0;
         memory_tracker->ForEachDownloadRange<false>(window, READBACK_WINDOW_SIZE, [&](u64 address, u64 size) {
@@ -1248,8 +1265,24 @@ void BufferCache::RecordEarlyReadbacks(u64 tick) {
             });
         });
         if (total_size_bytes == 0) {
+            DropEarlyReadback(window);
             continue;
         }
+#ifdef __ANDROID__
+        if (tickets_available && sync_direct_checked &&
+            direct_readback.load(std::memory_order_relaxed)) {
+            std::vector<MappedReadbackSpan> spans;
+            if (MapReadbackSpans(early.arena_base, early.copies, spans)) {
+                // A coherent, verified mapping and exact submission ticket
+                // already provide these bytes. No staging transfer is needed.
+                DropEarlyReadback(window);
+                BbAndroidPerf::readback_prefetch_copies_skipped.fetch_add(
+                    1, std::memory_order_relaxed);
+                continue;
+            }
+        }
+#endif
+        DropEarlyReadback(window);
         early.staging = staging_pool.Request(total_size_bytes, VideoCore::MemoryType::HostCached, 0, true);
         for (auto& copy : early.copies) {
             copy.dstOffset += early.staging.offset;
