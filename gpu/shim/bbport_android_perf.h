@@ -12,6 +12,7 @@
 namespace BbAndroidPerf {
 
 enum class MemoryWait { Graphics, Compute, ConstDump, Count };
+enum class Pm4Stream { Graphics, Compute, Constant, Count };
 
 enum Phase {
     GraphicsLookup,
@@ -64,6 +65,33 @@ inline std::atomic<std::uint64_t> readback_submitted_reused{}, readback_forced_s
 inline std::atomic<std::uint64_t> pm4_write_faults_avoided{};
 inline std::atomic<std::uint64_t> deferred_compute{};
 inline std::atomic<std::uint64_t> range_order_scopes{};
+inline std::array<std::atomic<std::uint64_t>, static_cast<unsigned>(Pm4Stream::Count)>
+    pm4_decoded_packets{};
+inline std::atomic<std::uint64_t> pm4_register_only_packets{}, pm4_ordered_host_commands{};
+
+// One private count per decoder coroutine. Commit the counters when that
+// command buffer ends, keeping shared writes out of the packet decoder loop.
+template<Pm4Stream stream>
+class Pm4PacketWork {
+public:
+    void NotePacket() { ++packets; }
+    void NoteRegisterOnly() { ++register_only; }
+    ~Pm4PacketWork() {
+        if (packets) {
+            pm4_decoded_packets[static_cast<unsigned>(stream)].fetch_add(
+                packets, std::memory_order_relaxed);
+        }
+        if constexpr (stream == Pm4Stream::Graphics) {
+            if (register_only) {
+                pm4_register_only_packets.fetch_add(register_only, std::memory_order_relaxed);
+            }
+        }
+    }
+
+private:
+    std::uint64_t packets{};
+    std::uint64_t register_only{};
+};
 inline std::atomic<std::uint64_t> draw_batch_extensions{};
 inline std::atomic<std::uint64_t> graphics_descriptor_writes_elided{}, guest_temporal_replaced{};
 inline std::atomic<std::uint64_t> draw_constant_bytes_reused{};
@@ -116,6 +144,11 @@ private:
     Clock::time_point start{};
 };
 #else
+template<Pm4Stream stream>
+struct Pm4PacketWork {
+    void NotePacket() {}
+    void NoteRegisterOnly() {}
+};
 template<Phase phase, unsigned SampleRate = 32>
 struct Scope {};
 #endif

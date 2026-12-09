@@ -3,7 +3,10 @@
 
 #pragma once
 
+#include <bit>
 #include <cstdlib>
+#include <cstring>
+#include <type_traits>
 
 #include <condition_variable>
 #include <deque>
@@ -142,22 +145,34 @@ public:
     void SendCommand(auto&& func) {
         if constexpr (wait_done) {
             std::binary_semaphore sem{0};
-            {
-                std::scoped_lock lk{submit_mutex};
-                command_queue.emplace([&sem, &func] {
-                    func();
-                    sem.release();
-                });
-                ++num_commands;
-                submit_cv.notify_one();
-            }
+            QueueHostCommand([&sem, &func] {
+                func();
+                sem.release();
+            }, true);
             sem.acquire();
         } else {
-            std::scoped_lock lk{submit_mutex};
-            command_queue.emplace(std::move(func));
-            ++num_commands;
-            submit_cv.notify_one();
+            QueueHostCommand(std::move(func), true);
         }
+    }
+
+    // Submit a small, self-contained callback at the decoder's position in
+    // the draw stream. The decoder can keep feeding the recorder behind it.
+    template <typename Callback>
+    void SendOrderedDrawCommand(Callback callback) {
+        static_assert(std::is_trivially_copyable_v<Callback>);
+        QueueHostCommand([this, callback] {
+            if (!rasterizer) {
+                callback();
+                return;
+            }
+            RunOrderedHostCommand(
+                [](Vulkan::Rasterizer&, const u8* data) {
+                    std::array<u8, sizeof(Callback)> bytes;
+                    std::memcpy(bytes.data(), data, bytes.size());
+                    std::bit_cast<Callback>(bytes)();
+                },
+                &callback, sizeof(callback));
+        }, false);
     }
 
     void ReserveCopyBufferSpace() {
@@ -234,6 +249,9 @@ private:
     template <bool is_indirect = false>
     Task ProcessCompute(std::span<const u32> acb, u32 vqid);
 
+    void QueueHostCommand(Common::UniqueFunction<void> callback, bool needs_drain);
+    void RunOrderedHostCommand(void (*task)(Vulkan::Rasterizer&, const u8*),
+                               const void* payload, u32 size);
     void ProcessCommands();
     void Process(std::stop_token stoken);
 
@@ -284,7 +302,11 @@ private:
     std::atomic<bool> submit_done{};
     std::mutex submit_mutex;
     std::condition_variable_any submit_cv;
-    std::queue<Common::UniqueFunction<void>> command_queue{};
+    struct HostCommand {
+        Common::UniqueFunction<void> callback{};
+        bool needs_drain{};
+    };
+    std::queue<HostCommand> command_queue{};
     std::thread::id gpu_id;
 #if defined(__linux__) || defined(_WIN32)
     u32 gpu_tid{};

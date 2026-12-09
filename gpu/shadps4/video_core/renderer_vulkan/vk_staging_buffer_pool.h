@@ -44,7 +44,8 @@ public:
     [[nodiscard]] StagingBufferRef Request(u64 size, VideoCore::MemoryType type, u64 alignment = 0,
                                            bool deferred = false);
 
-    /// Releases a deferred allocation. It becomes reusable once the current tick completes.
+    /// Releases a held allocation from any thread after its last CPU access.
+    /// It becomes reusable once the current GPU tick completes.
     void FreeDeferred(const StagingBufferRef& ref);
 
     /// Releases idle memory.
@@ -79,8 +80,8 @@ private:
 
     void PublishStats() const;
 
-    // FreeDeferred runs on the scheduler's pending-operations thread (downloads written back once the GPU is
-    // done) while the GPU thread requests and trims: guards large_caches.
+    // Guards large allocations and the frame stamp shared by the recorder,
+    // pending operations and readback consumers.
     mutable std::mutex large_mutex;
 
     const Instance& instance;

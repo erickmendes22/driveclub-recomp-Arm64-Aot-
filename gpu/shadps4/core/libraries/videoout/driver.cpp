@@ -888,8 +888,19 @@ bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg,
     }
 
     if (!is_eop) {
-        // Non EOP flips can arrive from any thread so ask GPU thread to perform them
-        liverpool->SendCommand([=, this]() { SubmitFlipInternal(port, index, flip_arg, is_eop, content_frame_id, flip_ticket); });
+        const auto prepare = [=, this] {
+            SubmitFlipInternal(port, index, flip_arg, is_eop, content_frame_id, flip_ticket);
+        };
+#ifdef __ANDROID__
+        // Frame preparation already runs on the recorder for EOP flips.
+        // Queue ordinary frames there too, between the surrounding draws.
+        if (index >= 0) {
+            liverpool->SendOrderedDrawCommand(prepare);
+        } else
+#endif
+        {
+            liverpool->SendCommand(prepare);
+        }
     } else {
         SubmitFlipInternal(port, index, flip_arg, is_eop, content_frame_id, flip_ticket);
     }

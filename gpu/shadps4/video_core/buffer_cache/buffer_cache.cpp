@@ -1005,7 +1005,7 @@ bool BufferCache::SnapshotGpuRange(VAddr addr, u64 size, void* out) {
         staging.buffer->Invalidate(staging.offset, staging.size);
         std::memcpy(out, staging.mapped, size);
     }
-    liverpool->SendCommand([this, staging] { staging_pool.FreeDeferred(staging); });
+    staging_pool.FreeDeferred(staging);
     return done;
 }
 
@@ -1032,7 +1032,7 @@ void BufferCache::FinishReadback(const Readback& job) {
                         static_cast<unsigned long long>(job.window), static_cast<unsigned long long>(differing),
                         job.copies.size());
         }
-        liverpool->SendCommand([this, staging = job.early_verify] { staging_pool.FreeDeferred(staging); });
+        staging_pool.FreeDeferred(job.early_verify);
     }
     if (use_direct && job.verify) {
         // Both copies hold the same GPU writes unless the GPU wrote the window again in between (then the window is
@@ -1100,9 +1100,10 @@ void BufferCache::FinishReadback(const Readback& job) {
         std::erase(pending_readbacks, job.window);
     }
     readback_cv.notify_all();
-    // The staging pool belongs to the GPU thread.
+    // The consumer has finished with the bytes. The pool still checks its
+    // GPU timeline before reusing the allocation.
     if (job.staging.buffer) {
-        liverpool->SendCommand([this, staging = job.staging] { staging_pool.FreeDeferred(staging); });
+        staging_pool.FreeDeferred(job.staging);
     }
 }
 

@@ -17,6 +17,7 @@ def main():
     parser.add_argument("--vulkan-headers", required=True, type=Path)
     args = parser.parse_args()
     liverpool = (RENDER.parent / "amdgpu/liverpool.cpp").read_text()
+    liverpool_header = (RENDER.parent / "amdgpu/liverpool.h").read_text()
     buffer_cache = (RENDER.parent / "buffer_cache/buffer_cache.cpp").read_text()
     pipeline = (RENDER / "vk_pipeline_common.cpp").read_text()
     graphics = (RENDER / "vk_graphics_pipeline.cpp").read_text()
@@ -26,11 +27,19 @@ def main():
     code = '''
 #define VULKAN_HPP_NO_CONSTRUCTORS
 #include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstring>
+#include <mutex>
+#include <queue>
+#include <semaphore>
+#include <type_traits>
+#include <vector>
 #include <vulkan/vulkan.hpp>
 #include <cassert>
 #include <cstdint>
-using u32=uint32_t; using u64=uint64_t; using VAddr=u64;
+#include "common/unique_function.h"
+#include "video_core/amdgpu/pm4_graphics_route.h"
 constexpr u64 READBACK_WINDOW_SIZE = 65536;
 struct BufferCache {
     bool early_readback{true}, early_binding_guard{true};
@@ -62,13 +71,118 @@ void TestRegisterUpdate() {
     assert(regs.reg_array[31] == 21);
     write_registers(31, 2);
     assert(state.writes == 1);
+    data[1] = 19;
+    write_registers(31, 2);
+    assert(state.writes == 2 && regs.reg_array[32] == 19);
+    data[0] = 27;
+    write_registers(10, 1);
+    assert(state.writes == 3 && regs.reg_array[10] == 27);
+    write_registers(10, 4);
+    assert(state.writes == 4 && regs.reg_array[11] == 19);
+    write_registers(10, 4);
+    assert(state.writes == 4);
+    dirty = nullptr;
+    data[0] = 31;
+    write_registers(10, 1);
+    assert(state.writes == 4 && regs.reg_array[10] == 31);
+    dirty = &state;
     data[8] = 32;
     write_registers(0, 9);
-    assert(regs.reg_array[8] == 32 && state.writes == 2);
+    assert(regs.reg_array[8] == 32 && state.writes == 5);
 }
+
+namespace BbToggle { constexpr u64 PipelinedTasks = 1; }
+namespace Vulkan {
+struct DrawPipe { static constexpr unsigned ReasonCommands = 1; };
+struct Rasterizer {
+    using Task = void (*)(Rasterizer&, const u8*);
+    struct Packet { Task task; std::vector<u8> data; };
+    std::queue<Packet> pending;
+    unsigned drains{};
+    bool queue_work{true};
+
+    bool RunInOrder(Task task, const void* data, u32 size, u64, bool writes_guest_memory) {
+        assert(!writes_guest_memory);
+        const auto* bytes = static_cast<const u8*>(data);
+        if (queue_work) {
+            pending.push({task, {bytes, bytes + size}});
+            return true;
+        }
+        DrainDrawPipe(0);
+        task(*this, bytes);
+        return false;
+    }
+    void DrainDrawPipe(unsigned) {
+        ++drains;
+        while (!pending.empty()) {
+            const auto& p = pending.front();
+            p.task(*this, p.data.data());
+            pending.pop();
+        }
+    }
+};
+}
+struct Liverpool {
+    struct HostCommand {
+        Common::UniqueFunction<void> callback{};
+        bool needs_drain{};
+    };
+    std::queue<HostCommand> command_queue;
+    std::atomic<u32> num_commands{};
+    std::mutex submit_mutex;
+    std::condition_variable_any submit_cv;
+    Vulkan::Rasterizer* rasterizer{};
+    void ProcessCommands();
+    void QueueHostCommand(Common::UniqueFunction<void>, bool);
+    void RunOrderedHostCommand(void (*)(Vulkan::Rasterizer&, const u8*), const void*, u32);
+    template <bool wait_done = false>
+''' + function(liverpool_header, "void SendCommand(auto&& func)") + '''
+    template <typename Callback>
+''' + function(liverpool_header, "void SendOrderedDrawCommand(Callback callback)") + '''
+};
+''' + function(liverpool, "void Liverpool::QueueHostCommand(") + '''
+''' + function(liverpool, "void Liverpool::RunOrderedHostCommand(") + '''
+''' + function(liverpool, "void Liverpool::ProcessCommands(") + '''
+void TestOrderedCommands() {
+    Liverpool engine;
+    Vulkan::Rasterizer rasterizer;
+    engine.rasterizer = &rasterizer;
+    std::vector<int> order;
+    engine.SendOrderedDrawCommand([&order, value = 7] { order.push_back(value); });
+    engine.ProcessCommands();
+    assert(rasterizer.drains == 0 && order.empty() && rasterizer.pending.size() == 1);
+    engine.SendOrderedDrawCommand([&order] { order.push_back(11); });
+    engine.SendCommand([&order] { order.push_back(17); });
+    engine.ProcessCommands();
+    assert((order == std::vector<int>{7, 11, 17}) && rasterizer.drains == 1);
+    rasterizer.queue_work = false;
+    engine.SendOrderedDrawCommand([&order] { order.push_back(19); });
+    engine.ProcessCommands();
+    assert(order.back() == 19 && rasterizer.drains == 2);
+    engine.rasterizer = nullptr;
+    engine.SendOrderedDrawCommand([&order] { order.push_back(23); });
+    engine.ProcessCommands();
+    assert(order.back() == 23 && rasterizer.drains == 2);
+}
+
+using namespace AmdGpu;
+constexpr auto route(PM4ItOpcode op) { return GraphicsPacketRoutes[static_cast<u32>(op)]; }
+static_assert(route(PM4ItOpcode::SetConfigReg) == GraphicsPacketRoute::RegistersOnly);
+static_assert(route(PM4ItOpcode::NumInstances) == GraphicsPacketRoute::RegistersOnly);
+static_assert(route(PM4ItOpcode::SetContextReg) == GraphicsPacketRoute::ContextRegisters);
+static_assert(route(PM4ItOpcode::SetShReg) == GraphicsPacketRoute::ShaderRegisters);
+static_assert(route(PM4ItOpcode::CopyData) == GraphicsPacketRoute::Drain);
+static_assert(route(PM4ItOpcode::MemSemaphore) == GraphicsPacketRoute::Drain);
+static_assert(route(PM4ItOpcode::DispatchDirect) == GraphicsPacketRoute::Pipelined);
+static_assert(route(PM4ItOpcode::WaitRegMem) == GraphicsPacketRoute::Pipelined);
+static_assert(route(static_cast<PM4ItOpcode>(0xff)) == GraphicsPacketRoute::Unknown);
+static_assert(IsComputeShRegister(0x200, 40));
+static_assert(IsComputeShRegister(0x228, 40));
+static_assert(!IsComputeShRegister(0x229, 40));
 
 int main() {
     TestRegisterUpdate();
+    TestOrderedCommands();
     BufferCache cache;
     constexpr u64 window = READBACK_WINDOW_SIZE;
     cache.submitted_readbacks[1] = {window, 0, 8, 18};
@@ -93,7 +207,7 @@ int main() {
                         "-I", str(args.vulkan_headers.resolve()),
                         str(source), "-o", str(binary)], check=True)
         subprocess.run([str(binary)], check=True)
-    print("Android graphics descriptor recording, register deltas and submitted readback checks passed.")
+    print("Android descriptor, PM4 register and ordered callback tests passed, including submitted readback tickets.")
 
 
 if __name__ == "__main__":

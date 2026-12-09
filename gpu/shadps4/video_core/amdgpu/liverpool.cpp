@@ -1,4 +1,5 @@
 #include "bbport_android_adpf.h"
+#include "bbport_android_perf.h"
 #include "../../../shim/bbport_diagnostics.h"
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
@@ -29,6 +30,7 @@
 #include "video_core/amdgpu/liverpool.h"
 #include "bbport_write_log.h"
 #include "video_core/amdgpu/pm4_cmds.h"
+#include "video_core/amdgpu/pm4_graphics_route.h"
 #include "video_core/page_manager.h"
 #include "video_core/renderdoc.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
@@ -153,25 +155,17 @@ static std::span<const u32> NextPacket(std::span<const u32> span, size_t offset)
 
 // bbport: the type-3 opcodes ProcessGraphics handles (its switch below).
 static bool GraphicsOpcode(PM4ItOpcode opcode) {
-    switch (opcode) {
-    case PM4ItOpcode::Nop: case PM4ItOpcode::ContextControl: case PM4ItOpcode::ClearState:
-    case PM4ItOpcode::SetConfigReg: case PM4ItOpcode::SetContextReg: case PM4ItOpcode::SetShReg:
-    case PM4ItOpcode::SetUconfigReg: case PM4ItOpcode::SetPredication: case PM4ItOpcode::IndexType:
-    case PM4ItOpcode::DrawIndex2: case PM4ItOpcode::DrawIndexOffset2: case PM4ItOpcode::DrawIndexAuto:
-    case PM4ItOpcode::DrawIndirect: case PM4ItOpcode::DrawIndirectMulti: case PM4ItOpcode::DrawIndexIndirect:
-    case PM4ItOpcode::DrawIndexIndirectMulti: case PM4ItOpcode::DrawIndexIndirectCountMulti:
-    case PM4ItOpcode::DispatchDirect: case PM4ItOpcode::DispatchIndirect: case PM4ItOpcode::NumInstances:
-    case PM4ItOpcode::IndexBase: case PM4ItOpcode::IndexBufferSize: case PM4ItOpcode::SetBase:
-    case PM4ItOpcode::EventWrite: case PM4ItOpcode::EventWriteEos: case PM4ItOpcode::EventWriteEop:
-    case PM4ItOpcode::DmaData: case PM4ItOpcode::WriteData: case PM4ItOpcode::CopyData:
-    case PM4ItOpcode::MemSemaphore: case PM4ItOpcode::AcquireMem: case PM4ItOpcode::Rewind:
-    case PM4ItOpcode::WaitRegMem: case PM4ItOpcode::IndirectBuffer: case PM4ItOpcode::IncrementDeCounter:
-    case PM4ItOpcode::WaitOnCeCounter: case PM4ItOpcode::PfpSyncMe: case PM4ItOpcode::StrmoutBufferUpdate:
-    case PM4ItOpcode::GetLodStats: case PM4ItOpcode::CondExec:
-        return true;
-    default:
-        return false;
-    }
+    return GraphicsPacketRoutes[static_cast<u8>(opcode)] != GraphicsPacketRoute::Unknown;
+}
+
+// Only these context writes consume the following resource-extent NOP.
+constexpr bool ContextWritesExtent(u32 address) {
+    constexpr u32 stride = Liverpool::CbColor1Base - Liverpool::CbColor0Base;
+    return address == Liverpool::DbZInfo ||
+           (address - Liverpool::CbColor0Base <= Liverpool::CbColor7Base - Liverpool::CbColor0Base &&
+            (address - Liverpool::CbColor0Base) % stride == 0) ||
+           (address - Liverpool::CbColor0Cmask <= Liverpool::CbColor7Cmask - Liverpool::CbColor0Cmask &&
+            (address - Liverpool::CbColor0Cmask) % stride == 0);
 }
 
 // bbport: whether the dwords from `at` on read as a whole graphics command stream: padding (the standard type-2
@@ -240,22 +234,39 @@ Liverpool::~Liverpool() {
     process_thread.join();
 }
 
+void Liverpool::QueueHostCommand(Common::UniqueFunction<void> callback, bool needs_drain) {
+    std::scoped_lock lk{submit_mutex};
+    command_queue.push({std::move(callback), needs_drain});
+    ++num_commands;
+    submit_cv.notify_one();
+}
+
+void Liverpool::RunOrderedHostCommand(void (*task)(Vulkan::Rasterizer&, const u8*),
+                                      const void* payload, u32 size) {
+    const bool queued = rasterizer->RunInOrder(task, payload, size,
+                                               BbToggle::PipelinedTasks, false);
+#ifdef __ANDROID__
+    if (queued) {
+        BbAndroidPerf::pm4_ordered_host_commands.fetch_add(1, std::memory_order_relaxed);
+    }
+#else
+    (void)queued;
+#endif
+}
+
 void Liverpool::ProcessCommands() {
-    // Process incoming commands with high priority
-    while (num_commands) {
-        // bbport: commands touch the caches and record: stage B must be idle. Drained per command: one checked
-        // before the loop let a command that arrived after that check run while stage B recorded (BB_PIPE_CHECK).
-        if (rasterizer) {
-            rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonCommands);
-        }
-        Common::UniqueFunction<void> callback{};
+    while (num_commands.load(std::memory_order_relaxed)) {
+        HostCommand command;
         {
             std::scoped_lock lk{submit_mutex};
-            callback = std::move(command_queue.front());
+            command = std::move(command_queue.front());
             command_queue.pop();
             --num_commands;
         }
-        callback();
+        if (command.needs_drain && rasterizer) {
+            rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonCommands);
+        }
+        command.callback();
     }
 }
 
@@ -361,53 +372,6 @@ void Liverpool::Process(std::stop_token stoken) {
         Platform::IrqC::Instance()->Signal(Platform::InterruptId::GpuIdle);
     }
 }
-
-namespace {
-/// bbport: packets the GPU command thread handles while the draw recording thread may still
-/// work on earlier draws (register state, draws it hands over, nested buffers). Every other
-/// packet first waits for that thread to run dry (Rasterizer::DrainDrawPipe).
-bool PipelinedOpcode(PM4ItOpcode opcode) {
-    switch (opcode) {
-    case PM4ItOpcode::Nop:
-    case PM4ItOpcode::ContextControl:
-    case PM4ItOpcode::ClearState:
-    case PM4ItOpcode::SetConfigReg:
-    case PM4ItOpcode::SetContextReg:
-    case PM4ItOpcode::SetShReg:
-    case PM4ItOpcode::SetUconfigReg:
-    case PM4ItOpcode::IndexType:
-    case PM4ItOpcode::NumInstances:
-    case PM4ItOpcode::IndexBase:
-    case PM4ItOpcode::IndexBufferSize:
-    case PM4ItOpcode::SetBase:
-    case PM4ItOpcode::DrawIndex2:
-    case PM4ItOpcode::DrawIndexOffset2:
-    case PM4ItOpcode::DrawIndexAuto:
-    case PM4ItOpcode::IndirectBuffer:
-    case PM4ItOpcode::AcquireMem:
-    case PM4ItOpcode::PfpSyncMe:
-    case PM4ItOpcode::Rewind:         // polls a guest flag and yields without accessing renderer state
-    case PM4ItOpcode::IncrementDeCounter:
-    case PM4ItOpcode::WaitOnCeCounter:
-    case PM4ItOpcode::EventWrite:     // occlusion results only, no rasterizer state
-    case PM4ItOpcode::EventWriteEop:  // runs in order on the recording thread (RunInOrder)
-    case PM4ItOpcode::EventWriteEos:
-    case PM4ItOpcode::WaitRegMem:     // waits for the recording thread only while unmet
-    case PM4ItOpcode::DispatchDirect: // handed over like draws (PipelinedDispatch)
-    case PM4ItOpcode::DrawIndirect:   // likewise (PipelinedIndirectDraws; else drains itself)
-    case PM4ItOpcode::DrawIndirectMulti:
-    case PM4ItOpcode::DrawIndexIndirect:
-    case PM4ItOpcode::DrawIndexIndirectMulti:
-    case PM4ItOpcode::DrawIndexIndirectCountMulti:
-    case PM4ItOpcode::DispatchIndirect:
-    case PM4ItOpcode::WriteData:     // run in order on the recording thread (RunInOrder)
-    case PM4ItOpcode::DmaData:
-        return true;
-    default:
-        return false;
-    }
-}
-} // namespace
 
 namespace {
 void SignalEop(const PM4CmdEventWriteEop& eop) {
@@ -684,9 +648,13 @@ bool Liverpool::YieldToOtherQueues([[maybe_unused]] u64 producer, [[maybe_unused
 
 Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
     FIBER_ENTER(ccb_task_name);
+    BbAndroidPerf::Pm4PacketWork<BbAndroidPerf::Pm4Stream::Constant> packet_work;
 
     while (!ccb.empty()) {
-        ProcessCommands();
+        packet_work.NotePacket();
+        if (num_commands.load(std::memory_order_relaxed)) [[unlikely]] {
+            ProcessCommands();
+        }
 
         const auto* header = reinterpret_cast<const PM4Header*>(ccb.data());
         const u32 type = header->type;
@@ -790,7 +758,15 @@ void Liverpool::ApplyGraphicsRegisterPacket(Regs& regs, const PM4Header* header,
         const size_t bytes = words * sizeof(u32);
         // Short, unchanged writes do not dirty the 128-byte block shared
         // with the recorder. The PM4 packet still participates in the checksum.
-        if (dirty && words <= 8 && std::memcmp(target, payload, bytes) == 0) {
+        const auto unchanged = [&] {
+            switch (words) {
+            case 1: return target[0] == payload[0];
+            case 2: return target[0] == payload[0] && target[1] == payload[1];
+            case 4: return std::memcmp(target, payload, 4 * sizeof(u32)) == 0;
+            default: return words <= 8 && std::memcmp(target, payload, bytes) == 0;
+            }
+        };
+        if (dirty && unchanged()) {
 #ifdef __ANDROID__
             static thread_local u32 skipped = 0;
             if (++skipped == 256) {
@@ -800,7 +776,11 @@ void Liverpool::ApplyGraphicsRegisterPacket(Regs& regs, const PM4Header* header,
 #endif
             return;
         }
-        std::memcpy(target, payload, bytes);
+        if (words == 1) {
+            target[0] = payload[0];
+        } else {
+            std::memcpy(target, payload, bytes);
+        }
         if (dirty) dirty->Mark(word, words);
     };
     const auto mark_field = [&](const auto& field) {
@@ -829,8 +809,7 @@ void Liverpool::ApplyGraphicsRegisterPacket(Regs& regs, const PM4Header* header,
     case PM4ItOpcode::SetShReg: {
         const auto* set_data = reinterpret_cast<const PM4CmdSetData*>(header);
         // The compute program range goes to the queue's cs_state, not to regs.
-        if (!(set_data->reg_offset >= 0x200 &&
-              set_data->reg_offset <= (0x200 + sizeof(ComputeProgram) / 4))) {
+        if (!IsComputeShRegister(set_data->reg_offset, sizeof(ComputeProgram) / sizeof(u32))) {
             write_registers(Regs::ShRegWordOffset + set_data->reg_offset, count - 1);
         }
         break;
@@ -1017,6 +996,7 @@ void ScanDcb(std::span<const u32> dcb, int depth) {
 Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<const u32> ccb,
                                            u64 seq, u64 frame_id) {
     FIBER_ENTER(dcb_task_name);
+    BbAndroidPerf::Pm4PacketWork<BbAndroidPerf::Pm4Stream::Graphics> packet_work;
     // Top-level buffers enqueued for the draw preparation workers (nested IBs are not).
     Vulkan::DrawPreparation* draw_prep =
         seq != NoSeq && rasterizer ? &rasterizer->GetDrawPreparation() : nullptr;
@@ -1056,7 +1036,10 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
     u32 last_opcode = ~0u;   // bbport: for RecoverGraphicsStream's log
     size_t last_at = 0;
     while (!dcb.empty()) {
-        ProcessCommands();
+        packet_work.NotePacket();
+        if (num_commands.load(std::memory_order_relaxed)) [[unlikely]] {
+            ProcessCommands();
+        }
 
         const auto* header = reinterpret_cast<const PM4Header*>(dcb.data());
         const u32 type = header->type;
@@ -1076,7 +1059,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
         case 3:
             const u32 count = header->type3.NumWords();
             const PM4ItOpcode opcode = header->type3.opcode;
-            if (!GraphicsOpcode(opcode)) {
+            const auto route = GraphicsPacketRoutes[static_cast<u8>(opcode)];
+            if (route == GraphicsPacketRoute::Unknown) [[unlikely]] {
                 dcb = RecoverGraphicsStream(dcb, base_addr, "an unknown type-3 opcode", last_opcode, last_at);
                 continue;
             }
@@ -1084,10 +1068,18 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             last_at = (reinterpret_cast<uintptr_t>(header) - base_addr) / sizeof(u32);
             BbStats::PhaseTimer opcode_timer{BbStats::opcode_ns[static_cast<u32>(opcode) & 255]};
             ApplyGraphicsRegisterPacket(regs, header, gfx_reg_checksum, &pipe_dirty, hash_registers);
-            // DmaData to 0x3022C does nothing here (skipped below): no need to wait.
-            if (rasterizer && !PipelinedOpcode(opcode) &&
-                !(opcode == PM4ItOpcode::DmaData &&
-                  reinterpret_cast<const PM4DmaData*>(header)->dst_addr_lo == 0x3022C)) {
+            if (route == GraphicsPacketRoute::RegistersOnly ||
+                (route == GraphicsPacketRoute::ShaderRegisters &&
+                 !IsComputeShRegister(reinterpret_cast<const PM4CmdSetData*>(header)->reg_offset,
+                                      sizeof(ComputeProgram) / sizeof(u32))) ||
+                (route == GraphicsPacketRoute::ContextRegisters &&
+                 !ContextWritesExtent(Regs::ContextRegWordOffset +
+                                      reinterpret_cast<const PM4CmdSetData*>(header)->reg_offset))) {
+                packet_work.NoteRegisterOnly();
+                dcb = NextPacket(dcb, count + 1);
+                continue;
+            }
+            if (rasterizer && route == GraphicsPacketRoute::Drain) {
                 rasterizer->DrainDrawPipe(static_cast<u32>(opcode));
                 // They may write guest memory: not before fences deferred earlier.
                 rasterizer->WaitDeferredSignals();
@@ -1143,13 +1135,6 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     break;
                 }
                 break;
-            }
-            case PM4ItOpcode::ContextControl: {
-                break;
-            }
-            case PM4ItOpcode::ClearState:
-            case PM4ItOpcode::SetConfigReg: {
-                break; // registers: ApplyGraphicsRegisterPacket
             }
             case PM4ItOpcode::SetContextReg: {
                 const auto* set_data = reinterpret_cast<const PM4CmdSetData*>(header);
@@ -1226,24 +1211,16 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 const auto* set_data = reinterpret_cast<const PM4CmdSetData*>(header);
                 const auto set_size = (count - 1) * sizeof(u32);
 
-                if (set_data->reg_offset >= 0x200 &&
-                    set_data->reg_offset <= (0x200 + sizeof(ComputeProgram) / 4)) {
-                    ASSERT(set_size <= sizeof(ComputeProgram));
-                    auto* addr = reinterpret_cast<u32*>(&mapped_queues[GfxQueueId].cs_state) +
-                                 (set_data->reg_offset - 0x200);
-                    std::memcpy(addr, header + 2, set_size);
-                } // other SH registers: ApplyGraphicsRegisterPacket
+                // Graphics SH writes already took the register-only path.
+                ASSERT(set_size <= sizeof(ComputeProgram));
+                auto* addr = reinterpret_cast<u32*>(&mapped_queues[GfxQueueId].cs_state) +
+                             (set_data->reg_offset - 0x200);
+                std::memcpy(addr, header + 2, set_size);
                 break;
-            }
-            case PM4ItOpcode::SetUconfigReg: {
-                break; // registers: ApplyGraphicsRegisterPacket
             }
             case PM4ItOpcode::SetPredication: {
                 LOG_WARNING(Render, "Unimplemented IT_SET_PREDICATION");
                 break;
-            }
-            case PM4ItOpcode::IndexType: {
-                break; // registers: ApplyGraphicsRegisterPacket
             }
             case PM4ItOpcode::DrawIndex2: {
                 if (DebugState.DumpingCurrentReg()) {
@@ -1427,11 +1404,6 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     "gfx:{}:DispatchIndirect", fmt::make_format_args(cmd_address),
                     [&] { rasterizer->DispatchIndirect(indirect_args_addr, offset, size); });
                 break;
-            }
-            case PM4ItOpcode::NumInstances:
-            case PM4ItOpcode::IndexBase:
-            case PM4ItOpcode::IndexBufferSize: {
-                break; // registers: ApplyGraphicsRegisterPacket
             }
             case PM4ItOpcode::SetBase: {
                 const auto* set_base = reinterpret_cast<const PM4CmdSetBase*>(header);
@@ -1714,6 +1686,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
 template <bool is_indirect>
 Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
     FIBER_ENTER(acb_task_name[vqid]);
+    BbAndroidPerf::Pm4PacketWork<BbAndroidPerf::Pm4Stream::Compute> packet_work;
+    const bool hash_registers = rasterizer && rasterizer->GetDrawPreparation().Enabled();
     auto& queue = asc_queues[{vqid}];
 
     struct IndirectPatch {
@@ -1725,7 +1699,9 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
     auto base_addr = reinterpret_cast<VAddr>(acb.data());
     size_t acb_size = acb.size_bytes();
     while (!acb.empty()) {
-        ProcessCommands();
+        if (num_commands.load(std::memory_order_relaxed)) [[unlikely]] {
+            ProcessCommands();
+        }
         if (rasterizer) {
             // bbport: compute work uses the caches, so the recording thread must be idle first. Padding, Nop and
             // register writes do no work: no drain for them (~6000 compute drains/s in races, most before
@@ -1820,6 +1796,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             break;
         }
 
+        packet_work.NotePacket();
         if (header->type == 2) {
             // Type-2 packet are used for padding purposes
             next_dw_off = 1;
@@ -1955,9 +1932,11 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                             header + 2, set_size);
                 // bbport: interleaves with the graphics stream at an unpredictable point, so
                 // draw-preparation workers cannot reproduce it: make their checksums differ.
-                gfx_reg_checksum = HashRegisterPacket(gfx_reg_checksum ^ 0xA5C0A5C0A5C0ull,
-                                                      reinterpret_cast<const u32*>(header),
-                                                      header->type3.NumWords() + 1);
+                if (hash_registers) {
+                    gfx_reg_checksum = HashRegisterPacket(gfx_reg_checksum ^ 0xA5C0A5C0A5C0ull,
+                                                        reinterpret_cast<const u32*>(header),
+                                                        header->type3.NumWords() + 1);
+                }
             }
             break;
         }

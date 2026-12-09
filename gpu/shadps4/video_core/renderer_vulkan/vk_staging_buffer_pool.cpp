@@ -167,15 +167,15 @@ void StagingBufferPool::FreeDeferred(const StagingBufferRef& ref) {
 }
 
 void StagingBufferPool::TickFrame() {
-    ++frame;
-    for (Ring& ring : rings) {
-        TrimRing(ring);
-    }
     {
         std::scoped_lock lk{large_mutex};
+        ++frame;
         for (auto& cache : large_caches) {
             TrimLarge(cache);
         }
+    }
+    for (Ring& ring : rings) {
+        TrimRing(ring);
     }
     PublishStats();
 }
