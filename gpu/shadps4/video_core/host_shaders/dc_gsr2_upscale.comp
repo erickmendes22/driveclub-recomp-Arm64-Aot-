@@ -48,7 +48,37 @@ layout(push_constant, std430) uniform Params {
     float preExposure;
     float cameraFovAngleHor;
     uint reset;
+    uint hasReference;
 } params;
+
+// Like the Uncharted Android integration, collapse the bicubic history
+// sample to five linear taps. Keep alpha from the center sample so the
+// negative lobes can sharpen color without inflating confidence.
+vec4 FetchHistory(vec2 uv, float rejection) {
+    if (rejection > 0.25) return textureLod(PrevHistoryOutput, uv, 0.0);
+    vec2 size = vec2(params.displaySize);
+    vec2 position = uv * size;
+    vec2 center = floor(position - 0.5) + 0.5;
+    vec2 f = position - center;
+    vec2 f2 = f * f, f3 = f2 * f;
+    vec2 w0 = -0.5 * f3 + f2 - 0.5 * f;
+    vec2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+    vec2 w2 = -1.5 * f3 + 2.0 * f2 + 0.5 * f;
+    vec2 w3 = 0.5 * f3 - 0.5 * f2;
+    vec2 w12 = w1 + w2;
+    vec2 middle = (center + w2 / w12) * params.displaySizeRcp;
+    vec2 first = (center - 1.0) * params.displaySizeRcp;
+    vec2 last = (center + 2.0) * params.displaySizeRcp;
+    vec4 sampleCenter = textureLod(PrevHistoryOutput, middle, 0.0);
+    vec4 sides = vec4(w12.x * w0.y, w0.x * w12.y, w3.x * w12.y, w12.x * w3.y);
+    float centerWeight = w12.x * w12.y;
+    vec3 color = sampleCenter.rgb * centerWeight
+        + textureLod(PrevHistoryOutput, vec2(middle.x, first.y), 0.0).rgb * sides.x
+        + textureLod(PrevHistoryOutput, vec2(first.x, middle.y), 0.0).rgb * sides.y
+        + textureLod(PrevHistoryOutput, vec2(last.x, middle.y), 0.0).rgb * sides.z
+        + textureLod(PrevHistoryOutput, vec2(middle.x, last.y), 0.0).rgb * sides.w;
+    return vec4(color / (centerWeight + dot(sides, vec4(1.0))), sampleCenter.a);
+}
 
 void main()
 {
@@ -76,9 +106,10 @@ void main()
     float depthfactor = mda.z;
     float ColorMax = mda.w;
 
-    bool useHistory = params.reset == 0u && all(greaterThan(PrevUV, vec2(0.0))) &&
+    bool useHistory = params.reset == 0u && depthfactor < 0.95 && all(greaterThan(PrevUV, vec2(0.0))) &&
                       all(lessThan(PrevUV, vec2(1.0)));
-    vec4 History = useHistory ? textureLod(PrevHistoryOutput, PrevUV, 0.0) : vec4(0.0);
+    vec4 History = vec4(0.0);
+    if (useHistory) History = FetchHistory(PrevUV, depthfactor);
     vec3 HistoryColor = History.xyz;
     // The previous adaptation copied its history weight unchanged. After a
     // reset it was zero forever. Store actual sample confidence in alpha.
@@ -274,7 +305,7 @@ void main()
     float reconstructionWeight = Upsampledcw.w;
     vec3 reconstructed = reconstructionWeight > 1e-4
                        ? Upsampledcw.xyz / reconstructionWeight : rectboxcenter;
-    Upsampledcw.xyz = clamp(reconstructed, rectboxmin - vec3(0.05), rectboxmax + vec3(0.05));
+    Upsampledcw.xyz = clamp(reconstructed, rectboxmin, rectboxmax);
     Upsampledcw.w = max(reconstructionWeight, 1e-4) * (1.0 / 3.0);
 
 	float OneMinusWfactor = 1.0f - Wfactor;
@@ -294,25 +325,20 @@ void main()
     rectboxmin = max(rectboxmin, boxmin);
 
     vec3 clampedcolor = clamp(HistoryColor, rectboxmin, rectboxmax);
-    // Smooth history clipping rather than dropping history at the
-    // first nonzero subpixel velocity. The minimum contribution follows
-    // the GSR2 integration's 0.3 setting; disocclusions still reset.
+    // Restrict history to colors supported by the current neighborhood.
+    // Also reduce its weight when clipping changes it substantially.
     float disagreement = length(HistoryColor - clampedcolor);
-    float lerpcontribution = mix(1.0, 0.3, smoothstep(0.0, 0.1, disagreement));
-
-	HistoryColor = mix(clampedcolor, HistoryColor, clamp(lerpcontribution, 0.0, 1.0));
-    float basemin = min(basealpha, 0.1f);
-    basealpha = mix(basemin, basealpha, clamp(lerpcontribution, 0.0, 1.0));
+    float agreement = (1.0 - smoothstep(0.005, 0.08, disagreement)) * (1.0 - depthfactor);
+    basealpha *= agreement;
 
     ////blend color
     float alphasum = max(EPSILON, basealpha + Upsampledcw.w);
     float alpha = clamp(Upsampledcw.w / alphasum, 0.08, 1.0);
     if (!useHistory || depthfactor >= 0.95) alpha = 1.0;
-    Upsampledcw.xyz = mix(HistoryColor, Upsampledcw.xyz, alpha);
+    Upsampledcw.xyz = mix(clampedcolor, Upsampledcw.xyz, alpha);
     
     // Confidence grows on valid, agreeing samples and drops at disocclusion.
-    float agreement = useHistory ? mix(0.45, 1.0, lerpcontribution) * (1.0 - depthfactor) : 0.0;
-    float nextConfidence = min(1.0, confidence * agreement + 0.125);
+    float nextConfidence = min(1.0, confidence * agreement + 0.125 * (1.0 - depthfactor));
     imageStore(HistoryOutput, ivec2(gl_GlobalInvocationID.xy), vec4(Upsampledcw.xyz, nextConfidence));
 
     ////ycocg to rgb

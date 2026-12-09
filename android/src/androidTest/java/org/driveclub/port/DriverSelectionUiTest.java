@@ -53,7 +53,14 @@ public final class DriverSelectionUiTest extends ActivityInstrumentationTestCase
                 View about = described(root, activity.getString(R.string.about));
                 assertNotNull(about); assertTrue(about.performClick());
                 Button channel = button(root, activity.getString(R.string.open_channel) + " · @daedalusemulator");
-                assertNotNull(channel); assertTrue(channel.performClick());
+                Button upstream = button(root, activity.getString(R.string.open_upstream));
+                assertNotNull(channel);
+                assertNotNull(upstream);
+                View community = (View) channel.getParent(), credits = (View) upstream.getParent();
+                android.view.ViewGroup cards = (android.view.ViewGroup) community.getParent();
+                assertSame(cards, credits.getParent());
+                assertTrue(cards.indexOfChild(community) < cards.indexOfChild(credits));
+                assertTrue(channel.performClick());
                 assertEquals(PortActivity.CHANNEL_URL, opened.get().getDataString());
                 Button github = button(root, activity.getString(R.string.open_github));
                 assertNotNull(github); assertTrue(github.performClick());

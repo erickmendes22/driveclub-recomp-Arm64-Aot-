@@ -440,9 +440,22 @@ public final class RacingControls extends View {
                 label(canvas,"P",x,y+4*u,12,WHITE,true);
                 break;
             case RESET_TRACK:
-                canvas.drawArc(x-10*u,y-10*u,x+10*u,y+10*u,-85,300,false,paint);
-                canvas.drawLine(x-2*u,y-10*u,x+5*u,y-10*u,paint);
-                canvas.drawLine(x-2*u,y-10*u,x-2*u,y-17*u,paint);
+                // A turn back down onto a marked lane.
+                path.reset();
+                path.moveTo(x+10*u,y-2*u);
+                path.cubicTo(x+10*u,y-15*u,x-7*u,y-15*u,x-7*u,y-2*u);
+                path.moveTo(x-12*u,y-6*u);
+                path.lineTo(x-7*u,y-u);
+                path.lineTo(x-2*u,y-6*u);
+                path.moveTo(x-5*u,y+4*u);
+                path.lineTo(x-9*u,y+12*u);
+                path.moveTo(x+5*u,y+4*u);
+                path.lineTo(x+9*u,y+12*u);
+                path.moveTo(x,y+6*u);
+                path.lineTo(x,y+8*u);
+                path.moveTo(x,y+11*u);
+                path.lineTo(x,y+12*u);
+                canvas.drawPath(path,paint);
                 break;
             case RIGHT:
                 path.reset();

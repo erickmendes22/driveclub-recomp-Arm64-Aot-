@@ -458,7 +458,7 @@ public:
         upscale = compute(DC_GSR2_UPSCALE_COMP);
     }
 
-    void Record(vk::CommandBuffer command, vk::ImageView color, vk::ImageView depth,
+    void Record(vk::CommandBuffer command, vk::ImageView color, vk::ImageView reference, vk::ImageView depth,
                 vk::ImageView motion, vk::ImageView result, std::array<float, 2> jitter,
                 float horizontal_fov, bool reset, bool game_motion) {
         using Access = vk::AccessFlagBits2;
@@ -483,34 +483,38 @@ public:
         const Parameters params{
             render_size, output_size, {1.0f / render_size[0], 1.0f / render_size[1]},
             {1.0f / output_size[0], 1.0f / output_size[1]}, jitter, 1.0f,
-            horizontal_fov, reset_history ? 1u : 0u,
+            horizontal_fov, reset_history ? 1u : 0u, reference != color ? 1u : 0u,
         };
-        const auto dispatch = [&](vk::Pipeline pipeline, const std::array<vk::DescriptorImageInfo, 5>& images,
+        const auto dispatch = [&](vk::Pipeline pipeline, std::span<const vk::DescriptorImageInfo> images,
                                   const std::array<u32, 2>& size) {
             std::array<vk::WriteDescriptorSet, Types.size()> writes{};
-            for (u32 i = 0; i < writes.size(); ++i) {
+            for (u32 i = 0; i < images.size(); ++i) {
                 writes[i] = {.dstBinding = i + 1, .descriptorCount = 1,
                              .descriptorType = Types[i], .pImageInfo = &images[i]};
             }
             command.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
-            command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *layout, 0, writes);
+            command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *layout, 0,
+                                         static_cast<u32>(images.size()), writes.data());
             command.pushConstants(*layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(params), &params);
             command.dispatch((size[0] + 7) / 8, (size[1] + 7) / 8, 1);
         };
         const auto image = [](vk::ImageView view, vk::Sampler sampler = {}) {
             return vk::DescriptorImageInfo{sampler, view, vk::ImageLayout::eGeneral};
         };
-        dispatch(*convert, {image(color, *nearest), image(depth, *nearest), image(motion, *nearest),
-                            image(*converted_motion.view), image(*converted_color.view)}, render_size);
+        const std::array convert_images{image(color, *nearest), image(depth, *nearest),
+            image(motion, *nearest), image(*converted_motion.view), image(*converted_color.view),
+            image(reference, *nearest)};
+        dispatch(*convert, convert_images, render_size);
         const std::array converted{
             Dependency(converted_motion.storage, vk::ImageLayout::eGeneral, Access::eShaderWrite, Access::eShaderRead),
             Dependency(converted_color.storage, vk::ImageLayout::eGeneral, Access::eShaderWrite, Access::eShaderRead),
         };
         command.pipelineBarrier2({.imageMemoryBarrierCount = static_cast<u32>(converted.size()),
                                   .pImageMemoryBarriers = converted.data()});
-        dispatch(*upscale, {image(*history[latest].view, *linear), image(*converted_motion.view, *nearest),
-                            image(*converted_color.view, *nearest), image(result), image(*history[next].view)},
-                 output_size);
+        const std::array upscale_images{image(*history[latest].view, *linear),
+            image(*converted_motion.view, *nearest), image(*converted_color.view, *nearest),
+            image(result), image(*history[next].view)};
+        dispatch(*upscale, upscale_images, output_size);
         initialized = true;
         previous_game_motion = game_motion;
         latest = next;
@@ -521,15 +525,15 @@ private:
     static constexpr std::array Types{
         vk::DescriptorType::eCombinedImageSampler, vk::DescriptorType::eCombinedImageSampler,
         vk::DescriptorType::eCombinedImageSampler, vk::DescriptorType::eStorageImage,
-        vk::DescriptorType::eStorageImage,
+        vk::DescriptorType::eStorageImage, vk::DescriptorType::eCombinedImageSampler,
     };
     struct Parameters {
         std::array<u32, 2> render, output;
         std::array<float, 2> render_inverse, output_inverse, jitter;
         float pre_exposure, horizontal_fov;
-        u32 reset;
+        u32 reset, has_reference;
     };
-    static_assert(offsetof(Parameters, reset) == 48 && sizeof(Parameters) == 52);
+    static_assert(offsetof(Parameters, reset) == 48 && sizeof(Parameters) == 56);
     struct Image {
         VideoCore::UniqueImage storage;
         vk::UniqueImageView view;
@@ -1013,6 +1017,9 @@ bool DriveAA::OnTaa(VideoCore::ImageId color_id, VideoCore::ImageId depth_id,
         return false;
     };
     const auto begin_temporal = [&] {
+#ifdef __ANDROID__
+        if (preserve_guest_temporal && late_pending) reset = true;
+#endif
         late_pending = false;
         redirect_valid = false;
         jitter_due = true;
@@ -1113,6 +1120,10 @@ bool DriveAA::OnTaa(VideoCore::ImageId color_id, VideoCore::ImageId depth_id,
         });
     }
     late_pending = true;
+#ifdef __ANDROID__
+    late_temporal_color = output_id;
+    late_temporal_uid = output.image_uid;
+#endif
     late_depth = depth_id;
     late_jitter = jitter;  // the jitter the scene was drawn with (NextFrame moves on before the composite)
     late_width = w;
@@ -1123,7 +1134,12 @@ bool DriveAA::OnTaa(VideoCore::ImageId color_id, VideoCore::ImageId depth_id,
     return true;
 }
 
-bool DriveAA::WantsComposite(const VideoCore::Image& image) const {
+bool DriveAA::WantsComposite(const VideoCore::Image& image, [[maybe_unused]] u64 shader_hash) const {
+#ifdef __ANDROID__
+    // The port's capture identifies the actual scene-to-display composite.
+    // Other display draws can sample an HDR image of the same size.
+    if (BbSettings::Get().aa_mode == BbSettings::AaFsr3 && shader_hash != 0xcf007151) return false;
+#endif
     return late_pending && image.info.size.width == late_width &&
            image.info.size.height == late_height &&
            image.info.pixel_format == vk::Format::eB10G11R11UfloatPack32;
@@ -1221,6 +1237,20 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
     }
 #endif
     runtime.Transit(&color, vk::ImageLayout::eGeneral, color_stages, color_access);
+#ifdef __ANDROID__
+    vk::ImageView reference_view = color_view;
+    if (upscale && late_temporal_color) {
+        auto* reference = texture_cache.TryGetImage(late_temporal_color, late_temporal_uid);
+        if (reference && reference->GetImage() != color.GetImage() &&
+            reference->info.size == color.info.size && reference->info.num_samples == 1 &&
+            reference->info.pixel_format == color_format &&
+            (reference->usage_flags & vk::ImageUsageFlagBits::eSampled)) {
+            reference_view = View(*reference, color_format, vk::ImageAspectFlagBits::eColor);
+            runtime.Transit(reference, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
+                            vk::AccessFlagBits2::eShaderRead);
+        }
+    }
+#endif
     VideoCore::Image* output = output_id ? &texture_cache.GetImage(output_id) : nullptr;
     if (output) {
         runtime.Transit(output, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
@@ -1590,7 +1620,7 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
         const auto timing = scheduler.BeginTemporalTiming(Scheduler::SampledWork::Gsr2Dispatch);
         // GSR samples the input at outputUV + jitter/renderSize. The
         // viewport was shifted by +frame_jitter: no FSR/DLSS sign override.
-        gsr2->Record(cmdbuf, color_view, depth_view, *motion_view, *result_view,
+        gsr2->Record(cmdbuf, color_view, reference_view, depth_view, *motion_view, *result_view,
                      frame_jitter, std::max(tangent, 0.01f) * float(w) / float(h),
                      reset, has_dc_inputs);
         if (timing) scheduler.EndTemporalTiming(*timing);
@@ -1606,8 +1636,10 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
                     vk::AccessFlagBits2::eTransferRead, all, rw);
         }
         if (upscale_frame_id == 0) {
-            std::printf("GPU_GSR2 recorded render=%ux%u output=%ux%u motion=%s stage=%s\n", w, h, ow, oh,
-                        has_dc_inputs ? "game-temporal" : "camera", upscale ? "before-hud" : "native-aa");
+            std::printf("GPU_GSR2 recorded render=%ux%u output=%ux%u motion=%s stage=%s reference=%s\n",
+                        w, h, ow, oh, has_dc_inputs ? "game-temporal" : "camera",
+                        upscale ? "scene-composite" : "native-aa",
+                        reference_view != color_view ? "guest-taa" : "same-scene");
         }
 #else
         FfxVkPortableUpscaleDispatchInfo info{};

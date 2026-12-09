@@ -14,7 +14,7 @@ assert "frame_jitter, std::max(tangent" in cpp
 assert "reset || !initialized || previous_game_motion != game_motion" in cpp
 assert "vec2 PrevUV = Hruv + vec2(-0.5, 0.5) * Motion" in up
 assert "vec2 motion = velocity * params.renderSizeRcp * vec2(-2.0, 2.0)" in convert
-assert "confidence * agreement + 0.125" in up
+assert "confidence * agreement + 0.125 * (1.0 - depthfactor)" in up
 assert "vec4(Upsampledcw.xyz, nextConfidence)" in up
 assert "if (!useHistory || depthfactor >= 0.95) alpha = 1.0" in up
 for w,h,ow,oh in ((640,360,1280,720),(856,480,1280,720),
@@ -36,8 +36,15 @@ assert "? 0.0f : 1.0f / factor;" in cpp
 assert "texelFetch(InputVelocity, nearestPixel, 0)" in convert
 assert "if (d > maxC)" in convert
 assert "sameCamera" not in up.replace("bSameCamera", "")
-assert "smoothstep(0.0, 0.1, disagreement)" in up
+assert "smoothstep(0.005, 0.08, disagreement)" in up
 assert "reconstructionWeight > 1e-4" in up
+assert "shader_hash != 0xcf007151" in cpp
+assert "TryGetImage(late_temporal_color, late_temporal_uid)" in cpp
+assert "if (preserve_guest_temporal && late_pending) reset = true" in cpp
+assert "texelFetch(TemporalReference, pixel, 0)" in convert
+assert "depthclip = max(depthclip, reactive)" in convert
+assert "if (useHistory) History = FetchHistory(PrevUV, depthfactor)" in up
+assert "mix(clampedcolor, Upsampledcw.xyz, alpha)" in up
 
 # Reversed depth dilation selects foreground motion and leaves a planar
 # surface's center vector unchanged, including border clamping.
@@ -60,7 +67,23 @@ confidence = 0
 for _ in range(8):
     confidence = min(1.0, confidence + .125)
 assert confidence == 1
-assert min(1.0,confidence*0+.125) == .125
+assert min(1.0, confidence * 0 + .125 * (1 - 1)) == 0
+
+# A five-tap bicubic history sample must preserve constant color, including
+# subpixel locations that would otherwise dim with each reprojection.
+def weights(f):
+    return (-.5*f**3+f*f-.5*f, 1.5*f**3-2.5*f*f+1,
+            -1.5*f**3+2*f*f+.5*f, .5*f**3-.5*f*f)
+
+for x in (0.0, .25, .5, .75, .999):
+    for y in (0.0, .25, .5, .75, .999):
+        a, b, c, d = weights(x)
+        e, f, g, h = weights(y)
+        center = (b+c)*(f+g)
+        sides = ((b+c)*e, a*(f+g), d*(f+g), (b+c)*h)
+        total = center + sum(sides)
+        assert total > 0.95
+        assert math.isclose((.2*center + sum(.2*w for w in sides))/total, .2)
 with tempfile.TemporaryDirectory() as d:
     for name in ("dc_gsr2_convert.comp","dc_gsr2_upscale.comp"):
         binary = Path(d) / (name+".spv")

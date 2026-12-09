@@ -5197,7 +5197,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             // Upscaling: the draw scaling the game's picture into the display buffer gets it
             // upscaled by FSR or DLSS (DriveAA::OnComposite) and samples that instead, below.
             if (drive_redirect && composite_pending && binding_proxy_ok[binding_index] && !is_storage &&
-                !binding.is_target && drive_aa->WantsComposite(image)) {
+                !binding.force_general && !binding.is_target && drive_aa->WantsComposite(image, stage.pgm_hash)) {
                 drive_aa->OnComposite(image_id);
             }
             // HDR output: the scene picture the composite samples (the upscaled one when it

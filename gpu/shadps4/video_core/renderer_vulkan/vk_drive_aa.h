@@ -90,7 +90,7 @@ public:
     [[nodiscard]] bool LatePending() const {
         return late_pending;
     }
-    [[nodiscard]] bool WantsComposite(const VideoCore::Image& image) const;
+    [[nodiscard]] bool WantsComposite(const VideoCore::Image& image, u64 shader_hash) const;
     /// Upscales `color` to the output size; the draw then samples the result (Redirect).
     void OnComposite(VideoCore::ImageId color);
 
@@ -146,6 +146,10 @@ private:
     VideoCore::ImageId redirect_id{};
     /// Upscaling: the scene of this frame waits for its composite (OnTaa to OnComposite).
     bool late_pending = false;
+#ifdef __ANDROID__
+    VideoCore::ImageId late_temporal_color{};
+    u64 late_temporal_uid = 0;
+#endif
     VideoCore::ImageId late_depth{};
     std::array<float, 2> late_jitter{};
     u32 late_width = 0, late_height = 0;

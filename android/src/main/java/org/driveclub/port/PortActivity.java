@@ -279,6 +279,10 @@ public final class PortActivity extends Activity {
         LinearLayout project = card("Daedalus Driveclub");
         project.addView(text(getString(R.string.about_version, BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE), 14, RED, true));
         project.addView(text(getString(R.string.about_description), 14, MUTED, false));
+        LinearLayout links = card(getString(R.string.about_community));
+        action(links, getString(R.string.open_channel) + " · @daedalusemulator", () -> openProjectLink(CHANNEL_URL));
+        action(links, getString(R.string.open_github), () -> openProjectLink(PROJECT_URL));
+        action(links, getString(R.string.open_issues), () -> openProjectLink(PROJECT_URL + "/issues"));
         LinearLayout credits = card(getString(R.string.credits));
         credits.addView(text("erickmendes22 — Daedalus Emulator", 16, WHITE, true));
         credits.addView(text(getString(R.string.about_android_credit), 14, MUTED, false));
@@ -289,10 +293,6 @@ public final class PortActivity extends Activity {
         action(credits, "Bloodborne-Android", () -> openProjectLink("https://github.com/ducvd89/Bloodborne-Android"));
         credits.addView(text("shadPS4 · Qualcomm Snapdragon Game Studios", 15, WHITE, true));
         credits.addView(text(getString(R.string.about_patch_credits), 14, MUTED, false));
-        LinearLayout links = card(getString(R.string.about_community));
-        action(links, getString(R.string.open_channel) + " · @daedalusemulator", () -> openProjectLink(CHANNEL_URL));
-        action(links, getString(R.string.open_github), () -> openProjectLink(PROJECT_URL));
-        action(links, getString(R.string.open_issues), () -> openProjectLink(PROJECT_URL + "/issues"));
         LinearLayout licenses = card(getString(R.string.about_licenses));
         licenses.addView(text(getString(R.string.about_license_details), 14, MUTED, false));
         action(licenses, getString(R.string.open_license), () -> openProjectLink(PROJECT_URL + "/blob/android-balanced-perf/LICENSE"));

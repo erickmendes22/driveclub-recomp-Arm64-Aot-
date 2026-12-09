@@ -98,7 +98,7 @@ int configure_performance(const std::string& prepared, jint fsr_mode) {
                 "motion blur/DOF=%s; photomode processing=%s; photomode camera=%s; requested present=%s\n",
                 options.frame_mode == 0 ? "original 30" : options.frame_mode == 1 ? "fixed 60" :
                 options.frame_mode == 3 ? "capped deltatime" : "unlocked deltatime (experimental)",
-                options.FrameLimit(), fsr_mode > 1 ? "FSR 3.1 preset" : options.RenderResolution().c_str(),
+                options.FrameLimit(), fsr_mode > 1 ? "GSR 2 preset" : options.RenderResolution().c_str(),
                 options.OutputResolution().c_str(),
                 options.disable_motion_blur ? "off" : "original", options.disable_photomode_processing ? "off" : "original",
                 options.free_photomode_camera ? "unrestricted" : "original", options.PresentMode());

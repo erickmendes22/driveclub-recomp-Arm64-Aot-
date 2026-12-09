@@ -18,6 +18,7 @@ layout(binding = 2) uniform sampler2D InputDepth;
 layout(binding = 3) uniform sampler2D InputVelocity;
 layout(binding = 4, rgba16f) uniform writeonly image2D MotionDepthClipAlphaBuffer;
 layout(binding = 5, r32ui) uniform writeonly uimage2D YCoCgColor;
+layout(binding = 6) uniform sampler2D TemporalReference;
 
 layout(push_constant, std430) uniform Params {
     uvec2 renderSize;
@@ -28,6 +29,7 @@ layout(push_constant, std430) uniform Params {
     float preExposure;
     float cameraFovAngleHor;
     uint reset;
+    uint hasReference;
 } params;
 
 
@@ -92,11 +94,26 @@ void main()
     }
 
     ////////////compute luma
-    vec3 Colorrgb = clamp(texelFetch(InputColor, ivec2(InputPos), 0).xyz, vec3(0.0), vec3(65504.0));
+    vec3 Colorrgb = clamp(texelFetch(InputColor, pixel, 0).xyz, vec3(0.0), vec3(65504.0));
+    if (any(isnan(Colorrgb))) Colorrgb = vec3(0.0);
 
     ///simple tonemap
     float ColorMax = max(max(Colorrgb.x, Colorrgb.y), Colorrgb.z) + Exposure_co_rcp;
     Colorrgb /= vec3(ColorMax);
+
+    // The motion and depth belong to the scene before these late effects.
+    // Trust the current color where effects alter it without matching motion.
+    if (params.hasReference != 0u) {
+        vec3 reference = clamp(texelFetch(TemporalReference, pixel, 0).rgb, vec3(0.0), vec3(65504.0));
+        if (any(isnan(reference))) {
+            depthclip = 1.0;
+        } else {
+            reference /= max(max(reference.r, reference.g), reference.b) + Exposure_co_rcp;
+            vec3 delta = abs(Colorrgb - reference);
+            float reactive = smoothstep(0.025, 0.18, max(max(delta.r, delta.g), delta.b));
+            depthclip = max(depthclip, reactive);
+        }
+    }
 
     vec3 Colorycocg;
     Colorycocg.x = 0.25 * (Colorrgb.x + 2.0 * Colorrgb.y + Colorrgb.z);
