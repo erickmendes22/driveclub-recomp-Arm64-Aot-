@@ -184,11 +184,16 @@ final class ArchiveQuality {
         try {
             DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
             factory.setExpandEntityReferences(false);
-            factory.setFeature("http://xml.org/sax/features/external-general-entities", false);
-            factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
             factory.setIgnoringComments(true);
-            Element root = factory.newDocumentBuilder()
-                    .parse(new ByteArrayInputStream(pack, start, length)).getDocumentElement();
+            // Android's native DOM factory does not implement the SAX feature
+            // URIs accepted by desktop Xerces. Reject external entity requests
+            // through the portable DocumentBuilder API instead.
+            javax.xml.parsers.DocumentBuilder builder = factory.newDocumentBuilder();
+            builder.setEntityResolver((publicId, systemId) -> {
+                throw new org.xml.sax.SAXException("Entidade externa não permitida");
+            });
+            Element root = builder.parse(new ByteArrayInputStream(pack, start, length))
+                    .getDocumentElement();
             Element defaults = namedChild(root, "Configuration", "default");
             if (defaults == null) throw invalid("configuração padrão ausente");
             int applied = 0;

@@ -241,7 +241,10 @@ final class RuntimeFiles implements Closeable {
             if (path.isEmpty() && usesGraphicsOverlay(entry.getKey())) continue;
             result.add((entry.getValue().directory ? "d:" : "f:") + entry.getKey());
         }
-        if (path.isEmpty() && graphicsOverlay != null) result.add("f:" + ArchiveQuality.PACK);
+        if (path.isEmpty() && graphicsOverlay != null) {
+            result.add("f:" + ArchiveQuality.PACK);
+            result.sort(java.util.Comparator.comparing(entry -> entry.substring(2)));
+        }
         return result.toArray(new String[0]);
     }
 
