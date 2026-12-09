@@ -108,6 +108,36 @@ int main() {
     Check(!saved.Matches(lane, runtime, {}, &fetch) &&
               saved.Matches(ordinary, runtime, {}, &fetch) && fetch_views == before_fetch + 1,
           "alternate keys share one fetch lookup, including a missing fetch shader");
+    Shader::Info uniforms{};
+    uniforms.hw_stage = Shader::HwStage::Fragment;
+    uniforms.sw_stage = Shader::SwStage::Fragment;
+    Shader::RuntimeInfo fragment_runtime{};
+    fragment_runtime.Initialize(uniforms.hw_stage, uniforms.sw_stage);
+    Shader::Profile qualcomm{};
+    qualcomm.uniform_buffer_max_range = 16384;
+    qualcomm.uniform_buffer_alignment = 64;
+    qualcomm.uniform_buffer_slots = 8;
+    sharp = AmdGpu::Buffer::Placeholder(128);
+    sharp.base_address = 0x400000;
+    sharp.stride = 4;
+    uniforms.buffers.push_back(Resource(sharp, false));
+    const Shader::StageSpecialization ubo{uniforms, fragment_runtime, qualcomm, {}};
+    Check(ubo.buffers[0].uniform_buffer_size_log2 != 0, "bounded read-only FS buffer uses a UBO");
+    auto large_uniform = uniforms;
+    sharp.num_records = 8192;
+    large_uniform.buffers[0] = Resource(sharp, false);
+    Check(!(ubo == Shader::StageSpecialization{large_uniform, fragment_runtime, qualcomm, {}}),
+          "UBO cannot be reused for an oversized storage binding");
+    saved.Build(uniforms, fragment_runtime, {}, true);
+    Check(saved.Matches(uniforms, fragment_runtime, {}) &&
+          !saved.Matches(large_uniform, fragment_runtime, {}),
+          "the exact memo sees buffer-range changes with Qualcomm UBOs");
+    auto writable_uniform = uniforms;
+    writable_uniform.buffers[0].is_written = true;
+    Check(Shader::StageSpecialization{writable_uniform, fragment_runtime, qualcomm, {}}
+              .buffers[0].uniform_buffer_size_log2 == 0,
+          "a writable resource stays in storage");
+
     auto changed_runtime = runtime;
     changed_runtime.hw.cs.workgroup_size[0] = 16;
     Check(!saved.Matches(ordinary, changed_runtime, {}),

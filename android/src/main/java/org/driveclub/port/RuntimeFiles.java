@@ -28,6 +28,7 @@ final class RuntimeFiles implements Closeable {
     private final Uri base, update;
     private final Map<String, Map<String, Node>> directories = new LinkedHashMap<>();
     private final Map<String, ParcelFileDescriptor> retained = new LinkedHashMap<>();
+    private Path graphicsOverlay;
 
     private static final class Node {
         final Uri tree, uri;
@@ -154,7 +155,33 @@ final class RuntimeFiles implements Closeable {
         }
     }
 
+    synchronized int configureArchiveQuality(int requested) throws IOException {
+        Path target = context.getCacheDir().toPath().resolve("driveclub-race-quality.rpk");
+        Files.deleteIfExists(target);
+        if (requested == 0) return 0;
+        byte[] pack = ArchiveQuality.readPack(name ->
+                new ParcelFileDescriptor.AutoCloseInputStream(openDescriptor(name)).getChannel());
+        int applied = ArchiveQuality.apply(pack, requested);
+        if (applied != 0) {
+            Path temporary = Files.createTempFile(target.getParent(), "driveclub-quality", ".tmp");
+            try {
+                Files.write(temporary, pack);
+                Files.move(temporary, target, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+                graphicsOverlay = target;
+            } finally {
+                Files.deleteIfExists(temporary);
+            }
+        }
+        return applied;
+    }
+
+    private boolean usesGraphicsOverlay(String relativePath) {
+        return graphicsOverlay != null && relativePath.equalsIgnoreCase(ArchiveQuality.PACK);
+    }
+
     synchronized ParcelFileDescriptor openDescriptor(String relativePath) throws IOException {
+        if (usesGraphicsOverlay(relativePath))
+            return ParcelFileDescriptor.open(graphicsOverlay.toFile(), ParcelFileDescriptor.MODE_READ_ONLY);
         Node node = merged(checked(relativePath));
         if (node == null || node.directory) throw new FileNotFoundException("Arquivo ausente: " + relativePath);
         return open(node);
@@ -171,6 +198,9 @@ final class RuntimeFiles implements Closeable {
 
     // Called by JNI from guest file threads. Native code owns each detached descriptor.
     synchronized int openFile(String relativePath) throws IOException {
+        if (usesGraphicsOverlay(relativePath)) {
+            try (ParcelFileDescriptor fd = openDescriptor(relativePath)) { return fd.detachFd(); }
+        }
         Node node = merged(checked(relativePath));
         if (node == null) return -OsConstants.ENOENT;
         if (node.directory) return -OsConstants.EISDIR;
@@ -178,6 +208,8 @@ final class RuntimeFiles implements Closeable {
     }
 
     synchronized long[] statFile(String relativePath) throws IOException {
+        if (usesGraphicsOverlay(relativePath))
+            return new long[]{Files.size(graphicsOverlay), Files.getLastModifiedTime(graphicsOverlay).toMillis(), 0};
         Node node = merged(checked(relativePath));
         if (node == null) return null;
         long size = node.size;
@@ -210,9 +242,11 @@ final class RuntimeFiles implements Closeable {
         String path = checked(relativePath);
         ParcelFileDescriptor fd = retained.get(path);
         if (fd == null) {
-            Node node = merged(path);
-            if (node == null || node.directory) return null;
-            fd = open(node);
+            try {
+                fd = openDescriptor(path);
+            } catch (FileNotFoundException missing) {
+                return null;
+            }
             retained.put(path, fd);
         }
         return "/proc/self/fd/" + fd.getFd();
@@ -225,6 +259,11 @@ final class RuntimeFiles implements Closeable {
         }
         retained.clear();
         directories.clear();
+        if (graphicsOverlay != null) {
+            try { Files.deleteIfExists(graphicsOverlay); }
+            catch (IOException e) { if (failure == null) failure = e; }
+            graphicsOverlay = null;
+        }
         if (failure != null) throw failure;
     }
 }

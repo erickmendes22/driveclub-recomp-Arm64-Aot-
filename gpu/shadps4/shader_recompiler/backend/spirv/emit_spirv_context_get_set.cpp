@@ -187,6 +187,8 @@ void PlanWideLoads(EmitContext& ctx, const IR::Program& program) {
             if (std::ranges::any_of(side_effects, [&](u32 p) { return p > lo && p < hi; })) {
                 continue;
             }
+            // The wide SSBO load checks a runtime array length, which fixed UBO arrays lack.
+            if (ctx.buffers[run.handle].uniform) continue;
             const u32 group = u32(ctx.wide_groups.size());
             ctx.wide_groups.push_back({run.handle, run.base, run.first, Id{}});
             for (u32 i = 0; i < 4; ++i) {

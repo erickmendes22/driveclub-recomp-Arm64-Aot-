@@ -290,6 +290,25 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
       desc_heap{instance, scheduler.GetWorkSemaphore(), DescriptorHeapSizes} {
     sel.regs = &liverpool->regs;
     const auto& vk12_props = instance.GetVk12Properties();
+    u32 uniform_range = 0;
+    u32 uniform_alignment = 0;
+    u32 uniform_slots = 0;
+#ifdef __ANDROID__
+    const auto alignment = std::max(instance.StorageMinAlignment(), instance.UniformMinAlignment());
+    const char* uniform_setting = std::getenv("BB_ANDROID_QUALCOMM_UBO");
+    if ((!uniform_setting || uniform_setting[0] != '0') &&
+        instance.GetDriverID() == vk::DriverId::eQualcommProprietary &&
+        instance.GetModelName() == "Adreno (TM) 840" && instance.HasStandardUniformBufferLayout() &&
+        alignment <= 256 && instance.MaxUniformBufferRange() >= 4096) {
+        uniform_slots = instance.MaxGraphicsUniformBufferSlots();
+        if (uniform_slots) {
+            uniform_alignment = static_cast<u32>(alignment);
+            uniform_range = std::min(16384u, instance.MaxUniformBufferRange());
+        }
+    }
+    std::printf("GPU_ADRENO_UBO range=%u alignment=%u slots_per_stage=%u\n",
+                uniform_range, uniform_alignment, uniform_slots);
+#endif
     profile = Shader::Profile{
         .max_viewport_width = instance.GetMaxViewportWidth(),
         .max_viewport_height = instance.GetMaxViewportHeight(),
@@ -297,6 +316,9 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         .supported_spirv = SpirvVersion1_6,
         .subgroup_size = instance.SubgroupSize(),
         .sparse_page_shift = sparse_page_shift,
+        .uniform_buffer_max_range = uniform_range,
+        .uniform_buffer_alignment = uniform_alignment,
+        .uniform_buffer_slots = uniform_slots,
         .support_int8 = instance.IsShaderInt8Supported(),
         .support_int16 = instance.IsShaderInt16Supported(),
         .support_int64 = instance.IsShaderInt64Supported(),
@@ -354,7 +376,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
             const char* env = std::getenv("BB_LDS_BARRIERS");
             return !(env && env[0] == '0');
         }(),
-        .needs_buffer_offsets = instance.StorageMinAlignment() > 4,
+        .needs_buffer_offsets = instance.StorageMinAlignment() > 4 || uniform_alignment > 4,
         .needs_unorm_fixup = instance.GetDriverID() == vk::DriverId::eMesaKosmickrisp,
         .needs_clip_distance_emulation = instance.GetDriverID() == vk::DriverId::eNvidiaProprietary,
         .supports_shader_stencil_export = instance_.IsShaderStencilExportSupported(),
@@ -1112,7 +1134,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     if (keyed && !program->memo_validation.disabled) {
         program->memo_recent ^= 1u;
         auto& memo = program->memo[program->memo_recent];
-        memo.key.Build(info, runtime_info, memo_start);
+        memo.key.Build(info, runtime_info, memo_start, profile.uniform_buffer_max_range != 0);
         memo.end = binding;
         if (new_permutation) {
             // Compilation advances a separate Info; match the established

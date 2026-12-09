@@ -1531,17 +1531,16 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 ASSERT(!write_data->wr_one_addr.Value());
                 if (rasterizer) {
                     // In order with the draws (on the draw recording thread when in use).
-                    const u32 data_size = (count - 2) * sizeof(u32);
                     BbWriteLog::NoteIntent(write_data->Address<u64>(), write_data->data,
-                                           data_size, BbWriteLog::WriteDataIntent);
+                                           (count - 2) * sizeof(u32),
+                                           BbWriteLog::WriteDataIntent);
                     if (rasterizer->RunInOrder(&RunWriteData, header, (count + 1) * sizeof(u32),
                                                BbToggle::PipelinedMemoryWrites, true,
                                                Vulkan::Rasterizer::GuestWriteRange{
-                                                   write_data->Address<VAddr>(), data_size,
-                                                   {reinterpret_cast<const u8*>(write_data->data),
-                                                    data_size}})) {
-                        NotePendingWrite(*write_data, data_size);
-                        rasterizer->NotePendingGpuWrite(write_data->Address<VAddr>(), data_size);
+                                                   write_data->Address<VAddr>(), (count - 2) * sizeof(u32)})) {
+                        NotePendingWrite(*write_data, (count - 2) * sizeof(u32));
+                        rasterizer->NotePendingGpuWrite(write_data->Address<VAddr>(),
+                                                        (count - 2) * sizeof(u32));
                     }
                 } else {
                     std::memcpy(write_data->Address<u64*>(), write_data->data, (count - 2) * 4);
@@ -2059,9 +2058,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                                            (header->type3.NumWords() + 1) * sizeof(u32),
                                            BbToggle::PipelinedMemoryWrites, true,
                                            Vulkan::Rasterizer::GuestWriteRange{
-                                               write_data->Address<VAddr>(), data_size,
-                                               {reinterpret_cast<const u8*>(write_data->data),
-                                                data_size}})) {
+                                               write_data->Address<VAddr>(), data_size})) {
                     NotePendingWrite(*write_data, data_size);
                     rasterizer->NotePendingGpuWrite(write_data->Address<VAddr>(), data_size);
                 }
@@ -2135,19 +2132,19 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             if (rasterizer && ComputeInOrder()) {
                 ComputeReleaseMem task{*reinterpret_cast<const PM4CmdReleaseMem*>(header), queue.pipe_id};
                 const auto& release = task.packet;
-                const auto select = release.data_sel.Value();
-                const u32 bytes = select == DataSelect::GdsMemStore ? release.num_dw * sizeof(u32)
-                                : select == DataSelect::Data32Low ? sizeof(u32) : sizeof(u64);
-                const bool wide = select == DataSelect::Data64;
-                const bool value_known = select == DataSelect::Data32Low || wide;
-                const u64 data = wide ? release.DataQWord() : release.DataDWord();
-                const std::span<const u8> literal{
-                    reinterpret_cast<const u8*>(&data), value_known ? bytes : 0};
+                const u32 bytes = release.data_sel.Value() == DataSelect::GdsMemStore
+                                      ? release.num_dw * sizeof(u32)
+                                      : release.data_sel.Value() == DataSelect::Data32Low
+                                            ? sizeof(u32)
+                                            : sizeof(u64);
                 if (rasterizer->RunInOrder(&RunComputeReleaseMem, &task, sizeof(task),
                                            BbToggle::PipelinedMemoryWrites, true,
                                            Vulkan::Rasterizer::GuestWriteRange{
-                                               release.Address<VAddr>(), bytes, literal})) {
+                                               release.Address<VAddr>(), bytes})) {
                     // Waits on the label before the recording thread writes it see the value to come.
+                    const bool wide = release.data_sel.Value() == DataSelect::Data64;
+                    const bool value_known = release.data_sel.Value() == DataSelect::Data32Low || wide;
+                    const u64 data = wide ? release.DataQWord() : release.DataDWord();
                     NotePendingLabel(release.Address<VAddr>(), data, bytes, value_known);
                 }
                 break;

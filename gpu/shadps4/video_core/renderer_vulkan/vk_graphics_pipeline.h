@@ -80,6 +80,7 @@ public:
         std::vector<u32> tcs{};
         std::vector<u32> tes{};
         std::vector<u32> fragment{};
+        std::array<u16, MaxShaderStages> uniform_buffer_masks{};
 
         void Serialize(Serialization::Archive& ar) const;
         bool Deserialize(Serialization::Archive& ar);
@@ -106,6 +107,10 @@ public:
 
     bool AllowsCoarseShading() const { return allows_coarse_shading; }
 
+    u16 UniformBufferMask(Shader::SwStage stage) const {
+        return uniform_buffer_masks[u32(stage)];
+    }
+
     /// Gets the attributes and bindings for vertex inputs.
     template <typename Attribute, typename Binding>
     void GetVertexInputs(VertexInputs<Attribute>& attributes, VertexInputs<Binding>& bindings,
@@ -119,6 +124,7 @@ private:
 
 private:
     GraphicsPipelineKey key;
+    std::array<u16, MaxShaderStages> uniform_buffer_masks{};
     bool allows_coarse_shading{};
     std::optional<const Shader::Gcn::FetchShaderData> fetch_shader{};
 };

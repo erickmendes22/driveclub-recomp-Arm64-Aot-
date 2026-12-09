@@ -35,6 +35,7 @@ struct BufferSpecialization {
     // SPIR-V decoration. They must survive normal permutation lookup too.
     bool add_tid_enable{};
     bool is_coherent{};
+    u8 uniform_buffer_size_log2{};
     AmdGpu::CompMapping dst_select{};
     AmdGpu::NumberConversion num_conversion{};
 
@@ -133,8 +134,10 @@ struct StageSpecialization {
         }
         u32 binding{};
         ForEachSharp(binding, buffers, info->buffers,
-                     [](auto& spec, const auto& desc, AmdGpu::Buffer sharp) {
+                     [&](auto& spec, const auto& desc, AmdGpu::Buffer sharp) {
                          spec.stride = sharp.GetStride();
+                         spec.uniform_buffer_size_log2 =
+                             UniformBufferSizeLog2(profile_, info_, desc, sharp, binding - 1);
                          spec.is_formatted = desc.is_formatted;
                          spec.swizzle_enable = sharp.swizzle_enable;
                          spec.add_tid_enable = sharp.add_tid_enable;
@@ -257,9 +260,11 @@ struct StageSpecialization {
 
         u32 binding{};
         for (u32 i = 0; i < buffers.size(); i++) {
-            if (other.bitset[binding++] && buffers[i] != other.buffers[i]) {
+            if (buffers[i].uniform_buffer_size_log2 != other.buffers[i].uniform_buffer_size_log2 ||
+                (other.bitset[binding] && buffers[i] != other.buffers[i])) {
                 return false;
             }
+            ++binding;
         }
         for (u32 i = 0; i < images.size(); i++) {
             if (other.bitset[binding++] && images[i] != other.images[i]) {
@@ -331,9 +336,11 @@ struct StageSpecializationKey {
         return info.sw_stage != SwStage::TessellationControl && info.sw_stage != SwStage::TessellationEval;
     }
 
-    void Build(const Info& info, const RuntimeInfo& runtime_info_, Backend::Bindings start_) {
+    void Build(const Info& info, const RuntimeInfo& runtime_info_, Backend::Bindings start_,
+               bool uniform_buffers = false) {
         runtime_info = runtime_info_;
         start = start_;
+        uniform_buffer_ranges = uniform_buffers;
         inline_source = nullptr;
         inline_dwords = 0;
         if (CanCompareInline(info)) {
@@ -366,6 +373,7 @@ private:
     const Info* inline_source{};
     u32 inline_dwords{};
     VAddr inline_base{};
+    bool uniform_buffer_ranges{};
 
     static size_t Size(const Info& info, const Gcn::FetchShaderData* fetch) {
         size_t bytes = sizeof(u8) + info.buffers.size() * sizeof(AmdGpu::Buffer) +
@@ -398,10 +406,11 @@ private:
     };
 
     template <typename Field>
-    static bool Visit(const Info& info, const Gcn::FetchShaderData* fetch, Field&& field) {
-        const auto buffer = [&](AmdGpu::Buffer sharp) {
-            sharp.base_address = 0;
-            sharp.num_records = sharp.num_records != 0; // operator bool
+    bool Visit(const Info& info, const Gcn::FetchShaderData* fetch, Field&& field) const {
+        const auto buffer = [&](AmdGpu::Buffer sharp, bool keep_range = false) {
+            // UBO eligibility and declared array size also depend on the descriptor's range.
+            sharp.base_address = keep_range && sharp.base_address != 0;
+            if (!keep_range) sharp.num_records = sharp.num_records != 0;
             return field(sharp);
         };
         const auto image = [&](AmdGpu::Image sharp) {
@@ -433,7 +442,9 @@ private:
                 return compare(desc.GetSharp(inputs));
             });
         };
-        return matches(info.buffers, buffer) && matches(info.images, image) &&
+        return matches(info.buffers, [&](AmdGpu::Buffer sharp) {
+                   return buffer(sharp, uniform_buffer_ranges);
+               }) && matches(info.images, image) &&
                matches(info.fmasks, image) && matches(info.samplers, field);
     }
 };

@@ -41,13 +41,14 @@ STUBS = r'''
 using u32 = std::uint32_t;
 using u64 = std::uint64_t;
 using u8 = std::uint8_t;
+using u16 = std::uint16_t;
 #define ASSERT(x) assert(x)
 namespace boost::container {
 template <typename T, size_t> using small_vector = std::vector<T>;
 }
 namespace vk {
 using ShaderModule = unsigned;
-enum class DescriptorType { eStorageBuffer, eStorageImage, eSampledImage, eSampler };
+enum class DescriptorType { eStorageBuffer, eUniformBuffer, eStorageImage, eSampledImage, eSampler };
 struct ShaderStageFlagBits { static constexpr unsigned eCompute = 32; };
 struct DescriptorSetLayoutBinding {
     u32 binding{};
@@ -214,6 +215,10 @@ int main() {
                 }
                 Check(warm.back().binding == levels + 4,
                       "later graphics stage starts after selected mip-array binding range");
+                if (test_uniform_buffer) {
+                    Check(warm.back().descriptorType == vk::DescriptorType::eUniformBuffer,
+                          "selected uniform buffer type survives preloading");
+                }
             }
             Check(warm == cold, "preloaded layout equals cold layout of selected permutation");
             Check(warm[2].descriptorCount == levels && warm[3].binding == levels + 2,
@@ -254,7 +259,12 @@ def main():
                           compute_src.index("    const vk::PushConstantRange push_constants")]
     generated = STUBS + "\nbool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) {" + loader + "}\n"
     generated += "constexpr bool test_fragment_binding_end = " + ("true" if "fragment_binding_end." in graphics else "false") + ";\n"
-    generated += "Layout GraphicsLayout(std::array<const Shader::Info*, 3> stages, bool preloading, const PipelineImageBindingCounts* image_binding_counts, Shader::Backend::Bindings& fragment_binding_end) {" + graphics + "return bindings;}\n"
+    generated += "constexpr bool test_uniform_buffer = " + (
+        "true" if "UniformBufferMask" in graphics else "false") + ";\n"
+    generated += "Layout GraphicsLayout(std::array<const Shader::Info*, 3> stages, bool preloading, const PipelineImageBindingCounts* image_binding_counts, Shader::Backend::Bindings& fragment_binding_end) {"
+    if "UniformBufferMask" in graphics:
+        generated += "const auto UniformBufferMask = [](Shader::SwStage stage) -> u16 { return stage == Shader::SwStage::Vertex; };"
+    generated += graphics + "return bindings;}\n"
     generated += "Layout ComputeLayout(const Shader::Info* info, bool preloading, std::span<const u32> image_binding_counts) {" + compute + "return bindings;}\n"
     generated += TEST
     with tempfile.TemporaryDirectory(prefix="driveclub-preload-") as directory:

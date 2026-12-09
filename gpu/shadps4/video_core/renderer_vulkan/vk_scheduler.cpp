@@ -333,8 +333,8 @@ void Scheduler::BeginRendering(const RenderState& new_state, [[maybe_unused]] u6
             {new_state.num_color_attachments ? new_state.color_attachments[0].image_view :
                                                 new_state.depth_stencil_attachment.image_view,
              open_depth_area};
-        (new_state.num_color_attachments ? BbAndroidPerf::color_area_reopens :
-             BbAndroidPerf::depth_atlas_area_reopens).fetch_add(1, std::memory_order_relaxed);
+        const bool atlas = new_state.width == 2048 && new_state.height == 4096;
+        (atlas ? BbAndroidPerf::depth_atlas_area_reopens : BbAndroidPerf::color_area_reopens).fetch_add(1, std::memory_order_relaxed);
     }
     if (same_state && area_compatible) {
         return;
@@ -352,7 +352,12 @@ void Scheduler::BeginRendering(const RenderState& new_state, [[maybe_unused]] u6
     if (draw_scissor && !same_state && !is_out_of_band && new_state.num_layers == 1) {
         const auto& target = new_state.depth_stencil_attachment;
         const auto colors = std::span{new_state.color_attachments}.first(new_state.num_color_attachments);
-        const bool depth_atlas = colors.empty() && target.image && target.image_view &&
+        const bool atlas_color_safe = colors.empty() ||
+            (colors.size() == 1 && colors.front().image && colors.front().image_view &&
+             colors.front().image_layout == vk::ImageLayout::eColorAttachmentOptimal &&
+             !colors.front().is_clear);
+        // The shadow atlas also has passes that rasterize shadow data into a color image.
+        const bool depth_atlas = atlas_color_safe && target.image && target.image_view &&
             target.has_depth && new_state.width == 2048 && new_state.height == 4096;
         const bool gbuffer = colors.size() == 3 && *draw_scissor != full_area &&
             ((new_state.width == 768 && new_state.height == 512) ||
@@ -376,7 +381,7 @@ void Scheduler::BeginRendering(const RenderState& new_state, [[maybe_unused]] u6
             if ((depth_atlas ? restrict_atlas : restrict_gbuffer) &&
                 (driver == vk::DriverId::eMesaTurnip || driver == vk::DriverId::eQualcommProprietary)) {
                 const auto region = RestrictedRenderArea(full_area.extent, *draw_scissor, depth_atlas);
-                const auto view = depth_atlas ? target.image_view : colors[0].image_view;
+                const auto view = colors.empty() ? target.image_view : colors[0].image_view;
                 const auto reopened = [&](const DepthAreaReopen& entry) {
                     return entry.view == view && entry.area == region;
                 };

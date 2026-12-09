@@ -46,14 +46,14 @@ struct StageSpecialization {
     unsigned value{};
     std::optional<int> fetch_shader_data;
     StageSpecialization() = default;
-    StageSpecialization(const Info& info, int, int, unsigned) : value(info.value) { ++built_specs; }
+    StageSpecialization(const Info& info, int, const auto&, unsigned) : value(info.value) { ++built_specs; }
     bool operator==(const StageSpecialization& other) const { return value == other.value; }
 };
 struct StageSpecializationKey {
     unsigned value{};
     static bool Supported(const Info&) { return true; }
     static unsigned Key(const Info& info) { return 55 + (exact_keys ? info.value : 0); }
-    void Build(const Info& info, int, unsigned) { value = Key(info); }
+    void Build(const Info& info, int, unsigned, bool = false) { value = Key(info); }
     using FetchView = std::optional<const int*>;
     bool Matches(const Info& info, int, unsigned, FetchView* = nullptr, bool* = nullptr) const {
         return value == Key(info);
@@ -109,7 +109,8 @@ struct Harness {
     unsigned last_binding{};
     Result Lookup(std::unique_ptr<Program>& program) {
         auto& info = program->info;
-        const int runtime_info = 0, profile = 0, hw_stage = 0;
+        const int runtime_info = 0, hw_stage = 0;
+        const struct { unsigned uniform_buffer_max_range{}; } profile;
         const SwStage sw_stage = SwStage::Vertex;
         const Shader::Params params{info.value};
         unsigned binding{};

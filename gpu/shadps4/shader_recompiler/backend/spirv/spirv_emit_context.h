@@ -354,7 +354,8 @@ public:
         BufferType buffer_type;
         std::array<Id, u32(PointerSize::NumClass)> offsets;
         std::array<BufferSpv, u32(PointerType::NumAlias)> aliases;
-        u32 unified{}; ///< bbport: the descriptor binding its aliases share (DefineWideAlias)
+        u32 unified{}; ///< the descriptor binding shared by all aliases
+        bool uniform{};
 
         template <class Self>
         auto& Alias(this Self& self, PointerType alias) {
@@ -440,7 +441,7 @@ private:
                                     bool output, bool loaded = false, bool array = false);
 
     BufferSpv DefineBuffer(bool is_written, bool is_coherent, u32 elem_shift,
-                           BufferType buffer_type, Id data_type);
+                           BufferType buffer_type, Id data_type, u32 uniform_bytes = 0);
 
     Id DefineFloat32ToUfloatM5(u32 mantissa_bits, std::string_view name);
     Id DefineUfloatM5ToFloat32(u32 mantissa_bits, std::string_view name);

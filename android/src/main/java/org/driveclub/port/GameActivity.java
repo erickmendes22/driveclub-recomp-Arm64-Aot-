@@ -221,6 +221,15 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                 log.write("Runtime", BuildConfig.CPU_AOT ? "Bionic + ARM64 AOT local, TSO desativado"
                         : "Bionic + FEX; conteúdo aberto diretamente das pastas escolhidas");
                 PerformanceSettings.RenderOptions render = PerformanceSettings.readRenderOptions(this);
+                if (render.archivePatches != 0) {
+                    try {
+                        int appliedPatches = files.configureArchiveQuality(render.archivePatches);
+                        log.write("Patches", String.format(java.util.Locale.ROOT,
+                                "Corrida solicitados=%x aplicados=%x", render.archivePatches, appliedPatches));
+                    } catch (java.io.IOException e) {
+                        log.write("Patches", "Perfil da corrida original: " + e.getMessage());
+                    }
+                }
                 String profilePath = "";
                 if (BuildConfig.PGO_CAPTURE) {
                     Path directory = Files.createDirectories(getFilesDir().toPath().resolve("pgo"));

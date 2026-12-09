@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <bit>
+
 #include "common/ordered_guest_reads.h"
 
 #include <algorithm>
@@ -20,6 +22,7 @@
 #include "shader_recompiler/ir/type.h"
 #include "shader_recompiler/params.h"
 #include "shader_recompiler/resource.h"
+#include "shader_recompiler/profile.h"
 #include "shader_recompiler/runtime_info.h"
 
 namespace Serialization {
@@ -272,10 +275,9 @@ struct Info : InfoPersistent {
         if (ptr_index != IR::NumScalarRegs) {
             std::memcpy(&base, &ud[ptr_index], sizeof(base));
             base = reinterpret_cast<const u32*>(VAddr(base) & 0xFFFFFFFFFFFFULL);
-            Common::OrderedGuestReads::Read(&data, base + dword_offset, sizeof(T));
-        } else {
-            std::memcpy(&data, base + dword_offset, sizeof(T));
+            Common::OrderedGuestReads::Before(base + dword_offset, sizeof(T));
         }
+        std::memcpy(&data, base + dword_offset, sizeof(T));
         return data;
     }
 
@@ -327,5 +329,27 @@ struct Info : InfoPersistent {
     bool Deserialize(Serialization::Archive& ar);
 };
 DECLARE_ENUM_FLAG_OPERATORS(Info::ReadConstType);
+
+// Keep the GoW III UBO classification shared by translation, specialization and descriptor layouts.
+inline u8 UniformBufferSizeLog2(const Profile& profile, const Info& info,
+                               const BufferResource& desc, AmdGpu::Buffer sharp, u32 index) {
+    constexpr auto types = IR::Type::U32 | IR::Type::F32;
+    // The Android lighting repair may replace this list with a larger runtime allocation.
+    const bool light_list = info.pgm_hash == 0x2c918c06ull && index == 1;
+    if (light_list || !profile.uniform_buffer_max_range || index >= profile.uniform_buffer_slots ||
+        (info.sw_stage != SwStage::Vertex && info.sw_stage != SwStage::Fragment) ||
+        desc.IsSpecial() || desc.is_written || desc.is_formatted || !sharp ||
+        !sharp.base_address || sharp.swizzle_enable || sharp.add_tid_enable || sharp.mtype == 3 ||
+        desc.used_types == IR::Type::Void || True(desc.used_types & ~types)) {
+        return 0;
+    }
+    const u64 size = sharp.GetSize();
+    const u64 range = size + profile.uniform_buffer_alignment - 1;
+    if (!size || size % sizeof(u32) || range > profile.uniform_buffer_max_range) {
+        return 0;
+    }
+    const u64 declared = std::bit_ceil(std::max<u64>(range, 256));
+    return declared <= profile.uniform_buffer_max_range ? std::bit_width(declared) - 1 : 0;
+}
 
 } // namespace Shader

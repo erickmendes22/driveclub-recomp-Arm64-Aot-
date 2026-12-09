@@ -116,6 +116,15 @@ final class PerformanceSettingsDialog {
         label(form, "Experimental. Alguns detalhes dos retrovisores e reflexos se atualizam com metade da frequência.", false);
         CheckBox shadows = checkbox(form, "Reduzir sombras de objetos pequenos e distantes", render.originalShadowCulling);
         label(form, "Usa o limiar original do jogo para selecionar quais objetos projetam sombras.", false);
+        label(form, "Patches de corrida", true);
+        CheckBox distantCasters = checkbox(form, "Menos sombras de objetos pequenos distantes",
+                (render.archivePatches & ArchiveQuality.DISTANT_CASTERS) != 0);
+        CheckBox mirrorLod = checkbox(form, "Cenário mais leve no retrovisor",
+                (render.archivePatches & ArchiveQuality.MIRROR_LOD) != 0);
+        CheckBox distantFilter = checkbox(form, "Filtro mais leve nas sombras distantes",
+                (render.archivePatches & ArchiveQuality.DISTANT_FILTER) != 0);
+        CheckBox localSpots = checkbox(form, "Limitar sombras de luzes locais",
+                (render.archivePatches & ArchiveQuality.LOCAL_SPOTS) != 0);
         label(form, "Modo foto", true);
         label(form, "As duas opções abaixo afetam somente o modo foto.", false);
         CheckBox photoProcessing = checkbox(form, "Modo foto: desativar processamento adicional", current.disablePhotomodeProcessing);
@@ -127,11 +136,15 @@ final class PerformanceSettingsDialog {
                 .setNegativeButton("Cancelar", null)
                 .setPositiveButton("Aplicar", (dialog, which) -> {
                     int fsrMode = fsr.getSelectedItemPosition();
+                    int archivePatches = (distantCasters.isChecked() ? ArchiveQuality.DISTANT_CASTERS : 0)
+                            | (mirrorLod.isChecked() ? ArchiveQuality.MIRROR_LOD : 0)
+                            | (distantFilter.isChecked() ? ArchiveQuality.DISTANT_FILTER : 0)
+                            | (localSpots.isChecked() ? ArchiveQuality.LOCAL_SPOTS : 0);
                     try {
                         PerformanceSettings.saveRenderOptions(activity,
                                 new PerformanceSettings.RenderOptions(vrs.isChecked(), fsrMode,
                                         mirrors.isChecked(), shadows.isChecked(), adpf.isChecked(), affinity.isChecked(),
-                                        objectCulling.isChecked()));
+                                        objectCulling.isChecked(), archivePatches));
                     } catch (java.io.IOException failure) {
                         android.widget.Toast.makeText(activity, "Não foi possível salvar as opções de renderização",
                                 android.widget.Toast.LENGTH_LONG).show();

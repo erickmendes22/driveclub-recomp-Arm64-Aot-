@@ -47,8 +47,8 @@ static u32 ShaderBinaryVersion() {
 }
 // Each translator generation and switch combination keeps its own cache.
 u32 ShaderCacheVersion() { return ShaderBinaryVersion(); }
-static constexpr u32 ShaderMetaVersion = 13u; // preserve fragment shading safety after preload
-static constexpr u32 PipelineKeyVersion = 9u;
+static constexpr u32 ShaderMetaVersion = 14u; // includes the uniform buffer array size
+static constexpr u32 PipelineKeyVersion = 10u;
 
 } // namespace Serialization
 
@@ -228,6 +228,7 @@ void GraphicsPipeline::SerializationSupport::Serialize(Serialization::Archive& a
     sdata.Write(multisampling);
     sdata.Write(tcs);
     sdata.Write(tes);
+    sdata.Write(&uniform_buffer_masks, sizeof(uniform_buffer_masks));
 }
 
 bool GraphicsPipeline::SerializationSupport::Deserialize(Serialization::Archive& ar) {
@@ -239,6 +240,7 @@ bool GraphicsPipeline::SerializationSupport::Deserialize(Serialization::Archive&
     sdata.Read(multisampling);
     sdata.Read(tcs);
     sdata.Read(tes);
+    sdata.Read(&uniform_buffer_masks, sizeof(uniform_buffer_masks));
     return true;
 }
 
@@ -371,9 +373,10 @@ void PipelineCache::WarmUp() {
     // A different ICD can require a different shader profile for the same GPU.
     // Keep both caches so a driver switch does not discard either one's warm-up.
     const auto uuid = instance.GetPipelineCacheUUID();
-    const auto driver_suffix = fmt::format("-vk{:04x}-{:08x}-{}-{:08x}-{:02x}",
+    const auto driver_suffix = fmt::format("-vk{:04x}-{:08x}-{}-{:08x}-{:02x}{}",
         instance.GetVendorID(), instance.GetDeviceID(), u32(instance.GetDriverID()),
-        instance.GetDriverVersion(), fmt::join(uuid.begin(), uuid.end(), ""));
+        instance.GetDriverVersion(), fmt::join(uuid.begin(), uuid.end(), ""),
+        profile.uniform_buffer_slots ? "-ubo" : "");
     std::printf("GPU: Android pipeline cache driver key %s\n", driver_suffix.c_str());
     Storage::DataBase::Instance().Open(driver_suffix);
 #else

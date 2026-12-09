@@ -91,8 +91,10 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
         assertTrue(upgraded.originalObjectCulling);
         assertTrue(upgraded.adpf);
         assertFalse(upgraded.recordingAffinity);
+        assertEquals(0, upgraded.archivePatches);
         PerformanceSettings.saveRenderOptions(context,
-                new PerformanceSettings.RenderOptions(true, 4, true, true, true, false, false));
+                new PerformanceSettings.RenderOptions(true, 4, true, true, true, false, false,
+                        ArchiveQuality.MIRROR_LOD | ArchiveQuality.LOCAL_SPOTS));
         PerformanceSettings.RenderOptions comparison = PerformanceSettings.readRenderOptions(context);
         assertFalse(comparison.originalObjectCulling);
         assertTrue(comparison.originalShadowCulling);
@@ -100,6 +102,7 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
         assertTrue(comparison.adpf);
         assertFalse(comparison.recordingAffinity);
         assertEquals(4, comparison.fsrMode);
+        assertEquals(ArchiveQuality.MIRROR_LOD | ArchiveQuality.LOCAL_SPOTS, comparison.archivePatches);
         assertEquals("An earlier preparation snapshot stays immutable", 1080, original.internalHeight);
         Path generation = generation();
         Files.write(generation.resolve("work/prep/android-options.txt"), selected.preparationKey().getBytes(StandardCharsets.US_ASCII));

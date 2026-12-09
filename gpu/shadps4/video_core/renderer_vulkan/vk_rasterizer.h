@@ -157,7 +157,6 @@ public:
     struct GuestWriteRange {
         VAddr address;
         u64 bytes;
-        std::span<const u8> literal{};
     };
     /// Returns true when the task was handed to the recording thread (not run yet).
     /// `writes_guest_memory`: a PipelinedMemoryWrites task that writes guest memory, so the next
@@ -408,7 +407,7 @@ private:
     AmdGpu::CbDbExtent DbExtent() const;
 
     const VideoCore::Buffer* ExpandedLightingDepthBounds(u64 bytes);
-    void BindBuffers(const Shader::Info& stage, const PreparedStage* prepared,
+    void BindBuffers(const Shader::Info& stage, const PreparedStage* prepared, u16 uniform_mask,
                      Shader::Backend::Bindings& binding,
                      Shader::PushData& push_data, u32& write_index);
     /// `on_helper`: run by the texture binding helper; out-of-date images are not refreshed.
@@ -603,6 +602,7 @@ private:
         u64 offset;
         u32 size;
         bool is_written;
+        bool uniform{};
     };
     boost::container::static_vector<BoundBuffer, Shader::NUM_BUFFERS> bound_buffers;
     bool bound_dma_reads{};
@@ -755,24 +755,14 @@ private:
         VAddr end;
         u64 position;
     };
-    struct OrderedGuestWrite : PendingWrite {
-        const u8* packet_literal{};
-        std::array<u8, sizeof(u64)> immediate{};
-        bool has_immediate{};
-
-        const u8* Literal() const {
-            return has_immediate ? immediate.data() : packet_literal;
-        }
-    };
     std::vector<PendingWrite> pending_writes;
-    std::vector<OrderedGuestWrite> ordered_guest_writes;
+    std::vector<PendingWrite> ordered_guest_writes;
     VAddr ordered_guest_min = ~VAddr{0}, ordered_guest_max = 0;
     u64 last_unknown_memory_task = 0;
     BbAndroidPerf::MemoryWait current_guest_read_source{};
     Common::OrderedGuestReads OrderGuestReads(BbAndroidPerf::MemoryWait source);
-    bool WaitGuestRanges(std::span<const Common::OrderedGuestReads::Range> ranges,
-                         BbAndroidPerf::MemoryWait source, void* output = nullptr,
-                         bool prefer_interpreter = false);
+    void WaitGuestRanges(std::span<const Common::OrderedGuestReads::Range> ranges,
+                         BbAndroidPerf::MemoryWait source);
     /// bbport: position of a write noted for the packet being built (resolved after its Commit).
     static constexpr u64 UnresolvedWrite = ~0ull;
     void TrackPendingGpuWrite(VAddr address, u64 size, u64 position);

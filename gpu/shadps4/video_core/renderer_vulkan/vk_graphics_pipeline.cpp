@@ -40,6 +40,23 @@ GraphicsPipeline::GraphicsPipeline(
       fetch_shader{std::move(fetch_shader_)} {
     const vk::Device device = instance.GetDevice();
     std::ranges::copy(infos, stages.begin());
+    if (!preloading && profile.uniform_buffer_slots) {
+        for (const auto* stage : stages) {
+            if (!stage || (stage->sw_stage != Shader::SwStage::Vertex &&
+                           stage->sw_stage != Shader::SwStage::Fragment)) {
+                continue;
+            }
+            auto& mask = sdata.uniform_buffer_masks[u32(stage->sw_stage)];
+            const u32 limit = std::min<u32>(stage->buffers.size(), profile.uniform_buffer_slots);
+            for (u32 i = 0; i < limit; ++i) {
+                const auto& buffer = stage->buffers[i];
+                if (Shader::UniformBufferSizeLog2(profile, *stage, buffer, buffer.GetSharp(*stage), i)) {
+                    mask |= u16{1} << i;
+                }
+            }
+        }
+    }
+    uniform_buffer_masks = sdata.uniform_buffer_masks;
     BuildDescSetLayout(preloading, image_binding_counts);
     const auto debug_str = GetDebugString();
 
@@ -529,13 +546,13 @@ void GraphicsPipeline::BuildDescSetLayout(
             continue;
         }
         const auto stage_bit = LogicalStageToStageBit[u32(stage->sw_stage)];
-        for (const auto& buffer : stage->buffers) {
-            const auto sharp =
-                preloading ? AmdGpu::Buffer{}
-                           : buffer.GetSharp(*stage); // See for the comment in compute PL creation
+        const auto uniform_mask = UniformBufferMask(stage->sw_stage);
+        for (u32 i = 0; i < stage->buffers.size(); ++i) {
+            const bool uniform = i < 16 && ((uniform_mask >> i) & 1u);
             bindings.push_back({
                 .binding = binding++,
-                .descriptorType = vk::DescriptorType::eStorageBuffer,
+                .descriptorType = uniform ? vk::DescriptorType::eUniformBuffer
+                                          : vk::DescriptorType::eStorageBuffer,
                 .descriptorCount = 1,
                 .stageFlags = stage_bit,
             });

@@ -1053,30 +1053,8 @@ bool Rasterizer::RunInOrder(OrderedTask task, const void* data, u32 size, u64 to
                 std::erase_if(ordered_guest_writes, [&](const PendingWrite& pending) {
                     return pending.position <= consumed;
                 });
-                auto& pending = ordered_guest_writes.emplace_back(
-                    OrderedGuestWrite{{write->address, write->address + write->bytes,
-                                       last_memory_task}, nullptr, {}, false});
-#ifdef __ANDROID__
-                static const bool forward_literals = [] {
-                    const char* value = std::getenv("BB_ANDROID_FORWARD_PM4_WRITES");
-                    return !value || value[0] != '0';
-                }();
-                if (forward_literals && write->literal.size() == write->bytes) {
-                    const VAddr literal_address = reinterpret_cast<VAddr>(write->literal.data());
-                    const VAddr task_address = reinterpret_cast<VAddr>(data);
-                    const u64 offset = literal_address - task_address;
-                    if (offset <= size && write->bytes <= size - offset) {
-                        // Stage A alone recycles packet storage, after the consumer has
-                        // retired it. The read path uses only packets still pending.
-                        pending.packet_literal = out + sizeof(TaskPacket) + offset;
-                    } else if (write->bytes <= pending.immediate.size()) {
-                        std::memcpy(pending.immediate.data(), write->literal.data(), write->bytes);
-                        pending.has_immediate = true;
-                    }
-                }
-#else
-                (void)pending;
-#endif
+                ordered_guest_writes.push_back(
+                    {write->address, write->address + write->bytes, last_memory_task});
                 ordered_guest_min = write->address;
                 ordered_guest_max = write->address + write->bytes;
                 for (const auto& pending : ordered_guest_writes) {
@@ -1098,9 +1076,8 @@ void Rasterizer::WaitQueuedMemoryWrites(BbAndroidPerf::MemoryWait source) {
     }
 }
 
-bool Rasterizer::WaitGuestRanges(std::span<const Common::OrderedGuestReads::Range> ranges,
-                                 BbAndroidPerf::MemoryWait source, void* output,
-                                 bool prefer_interpreter) {
+void Rasterizer::WaitGuestRanges(std::span<const Common::OrderedGuestReads::Range> ranges,
+                                 BbAndroidPerf::MemoryWait source) {
     const auto overlaps = [](const auto& range, VAddr begin, VAddr end) {
         return range.size != 0 && range.address < end &&
                (range.address >= begin || range.size > begin - range.address);
@@ -1108,13 +1085,13 @@ bool Rasterizer::WaitGuestRanges(std::span<const Common::OrderedGuestReads::Rang
     if (std::ranges::none_of(ranges, [&](const auto& range) {
             return overlaps(range, ordered_guest_min, ordered_guest_max);
         })) {
-        return false;
+        return;
     }
     // The ranges are all known before the SRT starts. A single wait for the
     // latest overlapping writer covers all earlier writers in queue order.
     const u64 consumed = draw_pipe->ConsumedPosition();
     if (consumed >= last_memory_task) {
-        return false;
+        return;
     }
     for (auto it = ordered_guest_writes.rbegin(); it != ordered_guest_writes.rend(); ++it) {
         if (it->position <= consumed) {
@@ -1123,32 +1100,10 @@ bool Rasterizer::WaitGuestRanges(std::span<const Common::OrderedGuestReads::Rang
         if (std::ranges::any_of(ranges, [&](const auto& range) {
                 return overlaps(range, it->begin, it->end);
             })) {
-            if (const auto* literal = it->Literal()) {
-                const auto covers = [&](const auto& range) {
-                    return range.size != 0 && range.address >= it->begin &&
-                           range.address < it->end && range.size <= it->end - range.address;
-                };
-                if (prefer_interpreter && std::ranges::any_of(ranges, covers)) {
-                    return true;
-                }
-                if (output) {
-                    const auto& range = ranges.front();
-                    if (covers(range)) {
-                        // The newest overlapping packet supplies every byte of this read.
-                        // Stage B still commits the actual write in the original order.
-                        std::memcpy(output, literal + (range.address - it->begin), range.size);
-#ifdef __ANDROID__
-                        BbAndroidPerf::forwarded_guest_reads.fetch_add(1, std::memory_order_relaxed);
-#endif
-                        return true;
-                    }
-                }
-            }
             draw_pipe->WaitFor(it->position, source);
             break;
         }
     }
-    return false;
 }
 
 Common::OrderedGuestReads Rasterizer::OrderGuestReads(BbAndroidPerf::MemoryWait source) {
@@ -1175,11 +1130,9 @@ Common::OrderedGuestReads Rasterizer::OrderGuestReads(BbAndroidPerf::MemoryWait 
 #ifdef __ANDROID__
     BbAndroidPerf::range_order_scopes.fetch_add(1, std::memory_order_relaxed);
 #endif
-    return {this, [](void* context, std::span<const Common::OrderedGuestReads::Range> ranges,
-                     void* output, bool prefer_interpreter) {
+    return {this, [](void* context, std::span<const Common::OrderedGuestReads::Range> ranges) {
                 auto& self = *static_cast<Rasterizer*>(context);
-                return self.WaitGuestRanges(ranges, self.current_guest_read_source, output,
-                                            prefer_interpreter);
+                self.WaitGuestRanges(ranges, self.current_guest_read_source);
             }};
 }
 
@@ -2445,32 +2398,7 @@ void Rasterizer::FlushBatchAtRenderBoundary(const GraphicsPipeline* pipeline) {
             }
         }
         if (pass->MatchesAttachmentSlots(color_count, active_colors, DepthTargetEnabled(regs))) {
-            const auto changes_image = [&](VideoCore::ImageId id, const RenderAttachment& current,
-                                           VAddr address) {
-                if (!id || !current.image || !address) {
-                    return false;
-                }
-                const auto* image = texture_cache.TryGetImage(id, 0);
-                return image && image->GetImage() == current.image &&
-                       (address < image->info.guest_address ||
-                        address - image->info.guest_address >= image->info.guest_size);
-            };
-            bool retarget = false;
-            for (u32 slot = 0; slot < color_count && !retarget; ++slot) {
-                if (active_colors & (1u << slot)) {
-                    retarget = changes_image(cb_descs[slot].first, pass->color_attachments[slot],
-                                             regs.color_buffers[slot].Address());
-                }
-            }
-            // A stencil allocation may be separate from the image's depth range.
-            if (!retarget && regs.depth_control.depth_enable && regs.depth_buffer.DepthValid()) {
-                retarget = changes_image(db_desc.first, pass->depth_stencil_attachment,
-                                         regs.depth_buffer.DepthAddress());
-            }
-            if (!retarget) {
-                return;
-            }
-            BbAndroidPerf::draw_batch_retargets.fetch_add(1, std::memory_order_relaxed);
+            return;
         }
     }
 
@@ -3291,6 +3219,10 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     // Bind resource buffers and textures.
     auto binding = pipeline->InitialResourceBinding();
     push_data = MakeUserData(Regs());
+    const auto uniform_mask = [pipeline](Shader::SwStage stage) -> u16 {
+        return pipeline->IsCompute() ? 0
+                                     : static_cast<const GraphicsPipeline*>(pipeline)->UniformBufferMask(stage);
+    };
 #ifdef __ANDROID__
     if (pipeline->OmitsFragmentStage()) {
         BbAndroidPerf::depth_fragment_bindings_elided.fetch_add(1, std::memory_order_relaxed);
@@ -3306,7 +3238,8 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
                               stage->samplers.size());
             stage->PushUd(binding, push_data);
             const PreparedStage* prepared = FindPreparedStage(*stage);
-            BindBuffers(*stage, prepared, binding, push_data, set_write_index);
+            BindBuffers(*stage, prepared, uniform_mask(stage->sw_stage), binding,
+                        push_data, set_write_index);
             BindTextures(*stage, prepared, binding, set_write_index, needs_image_barrier);
             uses_dma |= stage->uses_dma;
         }
@@ -3350,7 +3283,8 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
         bind_helper.Fork(&RunTextureTask, this);
         for (u32 i = 0; i < task.count; ++i) {
             auto& stage = buffer_stages[i];
-            BindBuffers(*stage.info, stage.prepared, stage.binding, push_data, stage.write_index);
+            BindBuffers(*stage.info, stage.prepared, uniform_mask(stage.info->sw_stage),
+                        stage.binding, push_data, stage.write_index);
         }
         if (draw_inputs.pending && !BbToggle::Disabled(BbToggle::EarlyDrawInputs)) {
             ResolveVertexBuffers(draw_inputs.pipeline, draw_inputs.prepared);
@@ -3766,13 +3700,14 @@ void Rasterizer::ResetBindings(bool is_compute) {
     for (auto& image_id : bound_images) {
         texture_cache.GetImage(image_id).binding = {};
     }
-    for (const auto [buffer, offset, size, is_written] : bound_buffers) {
+    for (const auto [buffer, offset, size, is_written, uniform] : bound_buffers) {
         const auto dst_stage = is_compute ? vk::PipelineStageFlagBits2::eComputeShader
                                           : vk::PipelineStageFlagBits2::eAllGraphics;
         const auto write_flag =
             is_written ? vk::AccessFlagBits2::eShaderWrite : vk::AccessFlagBits2::eNone;
-        runtime.AccessBuffer(buffer, offset, size, dst_stage,
-                             vk::AccessFlagBits2::eShaderRead | write_flag);
+        const auto read_flag = uniform ? vk::AccessFlagBits2::eUniformRead
+                                       : vk::AccessFlagBits2::eShaderRead;
+        runtime.AccessBuffer(buffer, offset, size, dst_stage, read_flag | write_flag);
     }
     if (bound_dma_reads) {
         buffer_cache.RecordDmaReads(is_compute ? vk::PipelineStageFlagBits2::eComputeShader
@@ -4433,6 +4368,7 @@ const VideoCore::Buffer* Rasterizer::ExpandedLightingDepthBounds(u64 bytes) {
 }
 
 void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* prepared,
+                             u16 uniform_mask,
                              Shader::Backend::Bindings& binding,
                              Shader::PushData& push_data, u32& write_index) {
     const u64 alignment = instance.StorageMinAlignment();
@@ -4454,6 +4390,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
     g_taa_noted = note_taa;
     for (u32 buffer_index = 0; buffer_index < stage.buffers.size(); ++buffer_index) {
         const auto& desc = stage.buffers[buffer_index];
+        const bool uniform = buffer_index < 16 && ((uniform_mask >> buffer_index) & 1u);
         const RingBinding* ring = num_ring_stages ? FindRingBinding(stage, buffer_index) : nullptr;
         if (ring) {
             // Copied by the GPU command thread into the constant ring (read-only).
@@ -4715,7 +4652,9 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                     }
                 }
 #endif
-                const u64 offset_aligned = Common::AlignDown(offset, alignment);
+                const u64 descriptor_alignment =
+                    uniform ? std::max(alignment, instance.UniformMinAlignment()) : alignment;
+                const u64 offset_aligned = Common::AlignDown(offset, descriptor_alignment);
                 const u64 adjust = offset - offset_aligned;
                 if (adjust % 4 != 0) {
                     LOG_WARNING(Render_Vulkan, "Buffer binding in shader {:#x} isn't dword aligned",
@@ -4731,7 +4670,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                     return env && env[0] == '1';
                 }();
                 if (track_stream || desc.is_written || !buffer_cache.IsHostWrittenBuffer(buffer)) {
-                    bound_buffers.emplace_back(buffer, offset, size, desc.is_written);
+                    bound_buffers.emplace_back(buffer, offset, size, desc.is_written, uniform);
                     needs_buffer_barrier |=
                         runtime.IsBufferAccessed(buffer, offset, size, desc.is_written);
                 }
@@ -4747,7 +4686,8 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
         set_write.dstBinding = binding.unified++;
         set_write.dstArrayElement = 0;
         set_write.descriptorCount = 1;
-        set_write.descriptorType = vk::DescriptorType::eStorageBuffer;
+        set_write.descriptorType = uniform ? vk::DescriptorType::eUniformBuffer
+                                           : vk::DescriptorType::eStorageBuffer;
         set_write.pBufferInfo = &buffer_infos.back();
         ++binding.buffer;
     }
@@ -5620,8 +5560,11 @@ void Rasterizer::BeginDrawPass(const GraphicsPipeline& pipeline, const RenderSta
     const auto* fragment = pipeline.GetStages()[u32(Shader::SwStage::Fragment)];
     const vk::Rect2D* scissor = nullptr;
 #ifdef __ANDROID__
-    if ((state.num_color_attachments == 0 ||
-         (state.num_color_attachments == 3 && !attachment_feedback_loop)) &&
+    const bool color_shadow_atlas = state.num_color_attachments == 1 &&
+        state.width == 2048 && state.height == 4096 && state.depth_stencil_attachment.has_depth;
+    if (!attachment_feedback_loop &&
+        (state.num_color_attachments == 0 || state.num_color_attachments == 3 ||
+         color_shadow_atlas) &&
         pipeline.GetGraphicsKey().num_samples == 1 &&
         pipeline.GetGraphicsKey().depth_samples == 1) {
         const auto& scissors = scheduler.GetDynamicState().scissors;

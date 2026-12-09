@@ -372,6 +372,29 @@ void DepthAtlasCases() {
     Check(BbAndroidPerf::depth_atlas_area_passes == 2 &&
           BbAndroidPerf::depth_atlas_area_reopens == 2,
           "diagnostic distinguishes clipped passes from corrective reopens");
+
+    Scheduler color_scheduler;
+    auto color = state;
+    color.num_color_attachments = 1;
+    color.color_attachments[0].image = vk::Image{(VkImage)2};
+    color.color_attachments[0].image_view = View(2);
+    color.color_attachments[0].image_layout = vk::ImageLayout::eColorAttachmentOptimal;
+    color_scheduler.BeginRendering(color, 0, &first);
+    Check(color_scheduler.events.back().area == region,
+          "known color-and-depth shadow atlas uses the aligned render area");
+    color_scheduler.BeginRendering(color, 0, &elsewhere);
+    Check(color_scheduler.events.back().area == full,
+          "color shadow atlas expands if a later draw would leave the active region");
+    color_scheduler.EndRendering();
+    color.color_attachments[0].image_layout = vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT;
+    color_scheduler.BeginRendering(color, 0, &elsewhere);
+    Check(color_scheduler.events.back().area == full,
+          "a feedback-loop attachment retains the full atlas");
+    color_scheduler.EndRendering();
+    color.color_attachments[0].image_layout = vk::ImageLayout::eColorAttachmentOptimal;
+    color.color_attachments[0].is_clear = 1;
+    color_scheduler.BeginRendering(color, 0, &elsewhere);
+    Check(color_scheduler.events.back().area == full, "color clears preserve the complete atlas");
 }
 }
 int main(){

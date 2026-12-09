@@ -213,7 +213,6 @@ public:
         prefetch_waits = BbAndroidPerf::prefetched_readback_waits.load(std::memory_order_relaxed);
         deferred_compute = BbAndroidPerf::deferred_compute.load(std::memory_order_relaxed);
         range_scopes = BbAndroidPerf::range_order_scopes.load(std::memory_order_relaxed);
-        forwarded_reads = BbAndroidPerf::forwarded_guest_reads.load(std::memory_order_relaxed);
         pm4_stores = BbAndroidPerf::pm4_write_faults_avoided.load(std::memory_order_relaxed);
         spill_bytes = BbAndroidPerf::stream_spill_bytes.load(std::memory_order_relaxed);
         spills = BbAndroidPerf::stream_spills.load(std::memory_order_relaxed);
@@ -255,10 +254,8 @@ public:
         AppendCounters(log, memory_previous, BbAndroidPerf::memory_waits, memory_labels, frames);
         const u64 deferred = BbAndroidPerf::deferred_compute.load(std::memory_order_relaxed);
         const u64 scopes = BbAndroidPerf::range_order_scopes.load(std::memory_order_relaxed);
-        const u64 forwarded = BbAndroidPerf::forwarded_guest_reads.load(std::memory_order_relaxed);
-        fmt::format_to(out, " deferred_compute_jobs={} range_order_scopes={} forwarded_reads={}",
-                       deferred - deferred_compute, scopes - range_scopes, forwarded - forwarded_reads);
-        forwarded_reads = forwarded;
+        fmt::format_to(out, " deferred_compute_jobs={} range_order_scopes={}",
+                       deferred - deferred_compute, scopes - range_scopes);
         deferred_compute = deferred;
         range_scopes = scopes;
         const auto direct = ReadVolume(BbAndroidPerf::sync_readback_direct);
@@ -399,7 +396,7 @@ private:
     u64 label_yields{};
     std::array<Value, BbAndroidPerf::memory_waits.size()> memory_previous{};
     Volume direct_reads{}, staged_reads{}, prefetch{};
-    u64 prefetch_hits{}, prefetch_waits{}, deferred_compute{}, range_scopes{}, forwarded_reads{};
+    u64 prefetch_hits{}, prefetch_waits{}, deferred_compute{}, range_scopes{};
     u64 pm4_stores{}, compute_fence_skips{};
     u64 spill_bytes{};
     u64 spills{};
@@ -564,10 +561,9 @@ void ReportDrawBudget(Scheduler& scheduler, u32 batch_limit,
     const auto take = [](auto& counter) {
         return static_cast<unsigned long long>(counter.exchange(0, std::memory_order_relaxed));
     };
-    std::printf("PERF_GPU_BATCH frames=%u extended_batches=%llu soft_limit=%u "
-                "maximum_extension_limit=%u same_slots_retarget=%llu\n",
+    std::printf("PERF_GPU_BATCH frames=%u extended_batches=%llu soft_limit=%u maximum_extension_limit=%u\n",
                 frames, take(BbAndroidPerf::draw_batch_extensions), batch_limit,
-                batch_limit == 256 ? 512u : batch_limit, take(BbAndroidPerf::draw_batch_retargets));
+                batch_limit == 256 ? 512u : batch_limit);
     std::printf("PERF_DEPTH_ATLAS frames=%u candidates=%llu partial_passes=%llu "
                 "full_area_reopens=%llu pixels_excluded=%llu fragment_binds_elided=%llu\n", frames,
                 take(BbAndroidPerf::depth_atlas_area_candidates),
