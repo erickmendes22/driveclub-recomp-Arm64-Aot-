@@ -41,14 +41,14 @@ public final class ArchiveQualityTest extends InstrumentationTestCase {
         java.nio.file.Path root = context.getNoBackupFilesDir().toPath()
                 .resolve("driveclub/installed/quality-test-" + java.util.UUID.randomUUID());
         java.nio.file.Files.createDirectories(root);
-        byte[] original = ("<ViewportQuality><!-- reserve sufficient bytes for edits -->" +
+        byte[] original = rpk("<ViewportQuality><!-- reserve sufficient bytes for edits -->" +
                 "<Configuration name=\"default\"><Lighting maxShadowCastingSpots=\"8\"/>" +
-                "</Configuration></ViewportQuality>").getBytes(StandardCharsets.UTF_8);
+                "</Configuration></ViewportQuality>", "other.xml");
         java.nio.file.Path pack = root.resolve("global.rpk");
         try {
             // Use the real archive entry layout, not a loose XML file. The game
             // must see a new loose overlay while the original DATX data stays intact.
-            int chunk = 256, offset = 200;
+            int chunk = 512, offset = 200;
             byte[] plain = new byte[chunk * 2];
             System.arraycopy(original, 0, plain, offset, original.length);
             java.nio.ByteBuffer ndx = java.nio.ByteBuffer.allocate(105).order(java.nio.ByteOrder.LITTLE_ENDIAN);
@@ -123,6 +123,52 @@ public final class ArchiveQualityTest extends InstrumentationTestCase {
         assertTrue(changed.contains("numLookups='4'"));
         assertTrue(changed.contains("maxShadowCastingSpots='6'"));
         assertTrue(changed.contains("numLookups='32'"));
+    }
+
+    private static byte[] latin(String value) { return value.getBytes(StandardCharsets.ISO_8859_1); }
+
+    /** PS4 resource header, two XML entries and a ResourceInfo table. */
+    private static byte[] rpk(String xml, String secondName) {
+        byte[] target = latin(xml);
+        byte[] decoy = latin("<ViewportQuality><Configuration name='default'><Lighting maxShadowCastingSpots='99'/></Configuration></ViewportQuality>");
+        byte[] names = latin("data/viewportquality.xml\0" + secondName + "\0");
+        long first = (39L << 48) | 7, second = (39L << 48) | 9;
+        java.nio.ByteBuffer b = java.nio.ByteBuffer.allocate(4096).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        b.put(latin("EVOSLITL")).putInt(18).put(latin("Resource PacK file"));
+        int tocSizeAt = b.position(); b.putInt(0).putInt(0);
+        int off1 = b.position(); b.put(latin("EVOSLITL")).putLong(second).putInt(1).putInt(decoy.length).put(decoy);
+        int off2 = b.position(); b.put(latin("EVOSLITL")).putLong(first).putInt(1).putInt(target.length).put(target);
+        int toc = b.position();
+        b.put(latin("EVOSLITL")).putLong(1L << 48).putInt(0x40002).putInt(0x11111111);
+        b.putInt(2).putInt(0).putInt(0).putInt(names.length).putInt(0).putInt(0).putInt(0).putLong(first).put(names);
+        b.putLong(first).putInt(target.length+24).putInt(off2).putShort((short)0).putShort((short)1).putInt(0).putShort((short)0);
+        b.putLong(second).putInt(decoy.length+24).putInt(off1).putShort((short)0).putShort((short)1).putInt(latin("data/viewportquality.xml\0").length).putShort((short)0);
+        b.putInt(tocSizeAt, b.position()-toc); b.putInt(tocSizeAt+4,toc);
+        return Arrays.copyOf(b.array(), b.position());
+    }
+
+    public void testResourceTableSelectsXmlAndPreservesDecoyAndOffsets() throws Exception {
+        String xml = "<ViewportQuality><!-- </ViewportQuality> example and space -->" +
+                "<Configuration name='default'><Lighting maxShadowCastingSpots='8'/></Configuration><Unrelated> </ViewportQuality>";
+        byte[] pack = rpk(xml, "other.xml"), original = pack.clone();
+        java.util.ArrayList<String> diagnostic = new java.util.ArrayList<>();
+        assertEquals(8, RpkViewportResource.apply(pack, 8, diagnostic::add));
+        String changed = new String(pack, StandardCharsets.ISO_8859_1);
+        assertTrue(changed.contains("maxShadowCastingSpots='6'"));
+        assertTrue(changed.contains("maxShadowCastingSpots='99'"));
+        int differences = 0;
+        for (int i = 0; i < pack.length; i++) if (pack[i] != original[i]) differences++;
+        assertEquals(1, differences);
+        pack = rpk(xml, "viewportquality.xml"); original = pack.clone();
+        try {
+            RpkViewportResource.apply(pack, 8, diagnostic::add);
+            fail("Ambiguous indexed resources must not be modified");
+        } catch (java.io.IOException expected) { assertTrue(Arrays.equals(pack, original)); }
+        pack = rpk(xml, "other.xml"); pack[0] = 0; original = pack.clone();
+        try {
+            RpkViewportResource.apply(pack, 8, diagnostic::add);
+            fail("Invalid resource pack must not be modified");
+        } catch (java.io.IOException expected) { assertTrue(Arrays.equals(pack, original)); }
     }
 
     public void testAbsentPatchTargetLeavesOriginalPackIntact() throws Exception {

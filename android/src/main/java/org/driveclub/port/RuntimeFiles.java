@@ -156,6 +156,10 @@ final class RuntimeFiles implements Closeable {
     }
 
     synchronized int configureArchiveQuality(int requested) throws IOException {
+        return configureArchiveQuality(requested, ignored -> {});
+    }
+
+    synchronized int configureArchiveQuality(int requested, java.util.function.Consumer<String> diagnostic) throws IOException {
         // RuntimeFiles is session-local; never unlink another runtime's overlay.
         // Drop any retained handle before rebuilding, and always extract the original.
         for (String key : new java.util.ArrayList<>(retained.keySet())) {
@@ -167,8 +171,8 @@ final class RuntimeFiles implements Closeable {
         }
         if (requested == 0) return 0;
         byte[] pack = ArchiveQuality.readPack(name ->
-                new ParcelFileDescriptor.AutoCloseInputStream(openDescriptor(name)).getChannel());
-        int applied = ArchiveQuality.apply(pack, requested);
+                new ParcelFileDescriptor.AutoCloseInputStream(openDescriptor(name)).getChannel(), diagnostic);
+        int applied = RpkViewportResource.apply(pack, requested, diagnostic);
         if (applied != 0) {
             Path temporary = Files.createTempFile(context.getCacheDir().toPath(), "driveclub-quality-", ".rpk");
             try {

@@ -15,7 +15,12 @@ final class ArchiveQuality {
     interface OpenFile { FileChannel open(String name) throws IOException; }
 
     static byte[] readPack(OpenFile files) throws IOException {
+        return readPack(files, ignored -> {});
+    }
+
+    static byte[] readPack(OpenFile files, java.util.function.Consumer<String> diagnostic) throws IOException {
         try (FileChannel loose = files.open(PACK)) {
+            diagnostic.accept("global.rpk: recurso externo já presente");
             return read(loose, 0, bounded(loose.size(), MAX_PACK)).array();
         } catch (FileNotFoundException absent) {
             // A normal installation keeps global.rpk inside the DATX volumes.
@@ -43,11 +48,17 @@ final class ArchiveQuality {
         }
         int record = start + 32 * lo;
         if (lo == records || index.getInt(record + 12) != hash) throw invalid("global.rpk ausente no DATX");
+        if (lo + 1 < records && index.getInt(record + 32 + 12) == hash)
+            throw invalid("hash global.rpk ambíguo no DATX");
         long location = index.getLong(record);
         int size = bounded(index.getInt(record + 8), MAX_PACK);
         int volumeBits = index.getLong(8) <= (1408492800L + 11644473600L) * 10000000L ? 8 : 16;
         int volume = (int) (location & ((1L << volumeBits) - 1));
-        try (FileChannel file = files.open(String.format(Locale.ROOT, "game%03d.dat", volume))) {
+        String volumeName = String.format(Locale.ROOT, "game%03d.dat", volume);
+        diagnostic.accept(String.format(Locale.ROOT,
+                "DATX global.rpk: volume=%s hash=%08x offset=%d bytes=%d", volumeName, hash,
+                location >>> volumeBits, size));
+        try (FileChannel file = files.open(volumeName)) {
             return extract(file, chunkSize, location >>> volumeBits, size);
         }
     }

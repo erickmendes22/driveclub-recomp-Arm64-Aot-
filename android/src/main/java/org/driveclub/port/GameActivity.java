@@ -223,7 +223,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                 PerformanceSettings.RenderOptions render = PerformanceSettings.readRenderOptions(this);
                 if (render.archivePatches != 0) {
                     try {
-                        int appliedPatches = files.configureArchiveQuality(render.archivePatches);
+                        int appliedPatches = files.configureArchiveQuality(render.archivePatches,
+                                message -> log.write("Patches", message));
                         log.write("Patches", String.format(java.util.Locale.ROOT,
                                 "Corrida solicitados=%x aplicados=%x ausentes=%x overlay=%s",
                                 render.archivePatches, appliedPatches, render.archivePatches & ~appliedPatches,

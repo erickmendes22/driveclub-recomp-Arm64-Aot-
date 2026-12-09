@@ -29,17 +29,24 @@ final class ArchiveQualityEditor {
     private static final class Tag {
         final String name; final int insert; final boolean empty;
         int close;
+        boolean recovered;
         final List<Tag> children = new ArrayList<>();
         final Map<String, Attr> attrs = new LinkedHashMap<>();
         Tag(String name, int insert, boolean empty) { this.name = name; this.insert = insert; this.empty = empty; this.close = insert; }
         String value(String name) { Attr a = attrs.get(name); return a == null ? "" : a.value; }
         Tag child(String type, String name) {
-            for (Tag t : children) if (t.name.equals(type) && (name == null || t.value("name").equals(name))) return t;
-            return null;
+            Tag found = null;
+            for (Tag t : children) {
+                if (!t.name.equals(type) || (name != null && !t.value("name").equals(name))) continue;
+                if (found != null) return null; // ambiguous targets must not be edited
+                found = t;
+            }
+            return found;
         }
     }
     private static final class Document {
         Tag root;
+        final List<String> recovered = new ArrayList<>();
         final List<Edit> padding = new ArrayList<>();
     }
     private static IOException invalid(String detail) { return new IOException("Qualidade da corrida: " + detail); }
@@ -53,6 +60,16 @@ final class ArchiveQualityEditor {
         }
         throw invalid("tag não terminada na posição " + start);
     }
+    private static String stackPath(ArrayDeque<Tag> stack) {
+        StringBuilder path = new StringBuilder();
+        for (Tag tag : stack) {
+            if (path.length() > 240) break;
+            if (path.length() != 0) path.append('/');
+            path.append(tag.name);
+        }
+        return path.toString();
+    }
+
     private static Document parse(String s) throws IOException {
         Document doc = new Document();
         ArrayDeque<Tag> stack = new ArrayDeque<>();
@@ -78,7 +95,19 @@ final class ArchiveQualityEditor {
             String name = s.substring(first, nameEnd);
             if (name.isEmpty()) throw invalid("tag sem nome");
             if (closing) {
-                if (stack.isEmpty() || !stack.peek().name.equals(name)) throw invalid("fechamento inesperado: " + name);
+                // If a legacy resource has omitted end tags, recover only to
+                // an explicitly named ancestor; do not rewrite its structure.
+                // No XML tags are repaired in the actual resource.
+                Tag matching = null;
+                for (Tag node : stack) if (node.name.equals(name)) { matching = node; break; }
+                if (matching == null) throw invalid("fechamento inesperado: " + name +
+                        " em " + start + " pilha=" + stackPath(stack));
+                while (stack.peek() != matching) {
+                    Tag node = stack.pop();
+                    node.recovered = true;
+                    node.close = start;
+                    doc.recovered.add(node.name + " antes de " + name);
+                }
                 stack.pop().close = start;
             } else {
                 int before = end - 1;
@@ -108,10 +137,13 @@ final class ArchiveQualityEditor {
     }
     private static void set(Tag tag, String name, String value, List<Edit> edits) {
         Attr old = tag.attrs.get(name);
-        if (old == null) edits.add(new Edit(tag.insert, tag.insert, " " + name + "=\"" + value + "\""));
+        if (old == null) {
+            if (!tag.recovered) edits.add(new Edit(tag.insert, tag.insert, " " + name + "=\"" + value + "\""));
+        }
         else if (!old.value.equals(value)) edits.add(new Edit(old.from, old.to, value));
     }
     private static void append(Tag parent, String child, List<Edit> edits) {
+        if (parent.recovered) return; // no insertion into an implicitly closed container
         if (!parent.empty) edits.add(new Edit(parent.close, parent.close, child));
         else edits.add(new Edit(parent.insert, parent.insert + 1, ">" + child + "</" + parent.name));
     }
@@ -152,12 +184,25 @@ final class ArchiveQualityEditor {
         }
         if (missing.length() != 0) append(config, missing.toString(), edits);
     }
+    private static boolean hasNestedConfiguration(Tag node) {
+        ArrayDeque<Tag> pending = new ArrayDeque<>(node.children);
+        while (!pending.isEmpty()) {
+            Tag child = pending.pop();
+            if (child.name.equals("Configuration")) return true;
+            pending.addAll(child.children);
+        }
+        return false;
+    }
+
     private static String editOne(String original, int patch) throws IOException {
         Document doc = parse(original);
-        if (doc.root.child("Configuration", "default") == null) throw invalid("configuração padrão ausente");
+        if (doc.root.child("Configuration", "default") == null) throw invalid("configuração padrão ausente ou ambígua");
         List<Edit> edits = new ArrayList<>();
         for (Tag config : doc.root.children) {
             if (!config.name.equals("Configuration")) continue;
+            // A nested Configuration is ambiguous in a damaged document:
+            // never treat it as if it were a sibling or move its attributes.
+            if (hasNestedConfiguration(config)) continue;
             String name = config.value("name");
             boolean race = name.equals("default") || name.equals("OnePlayer2D") || name.equals("OnePlayer2DInCar");
             boolean mirror = name.equals("RearView") || name.equals("RearViewTunnel") || name.equals("RearViewMirror");
@@ -198,7 +243,8 @@ final class ArchiveQualityEditor {
         Arrays.fill(spaces, ' ');
         out.insert(out.length() - CLOSE.length(), new String(spaces));
         String changed = out.toString();
-        parse(changed);
+        if (!doc.recovered.equals(parse(changed).recovered))
+            throw invalid("edição alterou a estrutura legada");
         return changed;
     }
     private static int find(byte[] bytes, String marker, int from) {
@@ -208,20 +254,79 @@ final class ArchiveQualityEditor {
         }
         return -1;
     }
+    // Locate the actual closing root, not the first occurrence of its text.
+    // A commented example, CDATA or a quoted attribute is not a root boundary.
+    private static int rootEnd(String source) throws IOException {
+        int at = 0, depth = 0;
+        while (at < source.length()) {
+            int start = source.indexOf('<', at);
+            if (start < 0) break;
+            String terminal = source.startsWith("<!--", start) ? "-->" :
+                    source.startsWith("<![CDATA[", start) ? "]]>" :
+                    source.startsWith("<?", start) ? "?>" : null;
+            if (terminal != null) {
+                int end = source.indexOf(terminal, start + 2);
+                if (end < 0) throw invalid("declaração não terminada em " + start);
+                at = end + terminal.length();
+                continue;
+            }
+            int end = tagEnd(source, start);
+            if (source.startsWith(OPEN, start)) ++depth;
+            if (source.startsWith(CLOSE, start) && --depth == 0) return end + 1;
+            at = end + 1;
+        }
+        throw invalid("fechamento real ViewportQuality ausente");
+    }
+
     static int apply(byte[] pack, int requested) throws IOException {
-        // ISO-8859-1 maps every byte to one char. Only allocate the embedded document.
-        int start = find(pack, OPEN, 0), end = start < 0 ? -1 : find(pack, CLOSE, start + OPEN.length());
-        if (end < 0) throw invalid("ViewportQuality ausente");
-        int length = end + CLOSE.length() - start;
-        if (length > 4 << 20) throw invalid("ViewportQuality excede o limite");
-        String document = new String(pack, start, length, StandardCharsets.ISO_8859_1);
-        int applied = 0;
+        return apply(pack, requested, ignored -> {});
+    }
+
+    static int apply(byte[] pack, int requested, java.util.function.Consumer<String> diagnostic) throws IOException {
+        if (requested == 0) return 0;
+        int selected = -1, candidates = 0;
+        String document = null;
+        Document parsed = null;
+        IOException last = null;
+        for (int start = find(pack, OPEN, 0); start >= 0; start = find(pack, OPEN, start + OPEN.length())) {
+            if (selected >= 0 && start < selected + document.length()) continue;
+            if (++candidates > 32) throw invalid("mais de 32 candidatos ViewportQuality");
+            try {
+                String tail = new String(pack, start, Math.min(pack.length - start, 4 << 20),
+                        StandardCharsets.ISO_8859_1);
+                String candidate = tail.substring(0, rootEnd(tail));
+                Document structure = parse(candidate);
+                if (structure.root.child("Configuration", "default") == null)
+                    throw invalid("configuração padrão ausente ou ambígua");
+                if (selected >= 0) throw new IllegalStateException("recursos ViewportQuality ambíguos");
+                selected = start;
+                document = candidate;
+                parsed = structure;
+            } catch (IOException e) {
+                last = e;
+                diagnostic.accept("ViewportQuality candidato " + start + ": " + e.getMessage());
+            } catch (IllegalStateException e) {
+                throw invalid(e.getMessage());
+            }
+        }
+        if (selected < 0) throw last != null ? last : invalid("ViewportQuality ausente");
+        diagnostic.accept("ViewportQuality offset=" + selected + " bytes=" + document.length() +
+                " candidatos=" + candidates + " recuperações=" + parsed.recovered.size() +
+                " " + String.join(", ", parsed.recovered.subList(0, Math.min(8, parsed.recovered.size()))));
+        int length = document.length(), applied = 0;
         for (int patch = 1; patch <= 8; patch <<= 1) {
             if ((requested & patch) == 0) continue;
-            String changed = editOne(document, patch);
-            if (!changed.equals(document)) { applied |= patch; document = changed; }
+            try {
+                String changed = editOne(document, patch);
+                if (!changed.equals(document)) {
+                    applied |= patch;
+                    document = changed;
+                } else diagnostic.accept("Patch " + patch + ": alvo ausente, ambíguo ou sem espaço");
+            } catch (IOException e) {
+                diagnostic.accept("Patch " + patch + ": " + e.getMessage());
+            }
         }
-        if (applied != 0) System.arraycopy(document.getBytes(StandardCharsets.ISO_8859_1), 0, pack, start, length);
+        if (applied != 0) System.arraycopy(document.getBytes(StandardCharsets.ISO_8859_1), 0, pack, selected, length);
         return applied;
     }
 }
