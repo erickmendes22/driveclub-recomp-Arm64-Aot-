@@ -100,8 +100,12 @@ void runtime_file_configure(const char *app0,const char *user) {
         runtime_file_mount(guest,path);
     }
 }
-/* A game file that does not exist is looked for again and again: each path is logged once. */
+/* Loose archive probes are ordinary misses. Missing numbered volumes are actionable. */
 static void log_missing(const char *guest) {
+    const int archive = !strncmp(guest,"/app0/game",10) && guest[10]>='0' && guest[10]<='9' && strstr(guest,".dat");
+#ifdef ANDROID_DOCUMENT_FILES
+    if (!archive) return;
+#endif
     static unsigned long long seen[512]; static int count, busy;
     unsigned long long h=1469598103934665603ULL;
     for (const char *p=guest; *p; ++p) h=(h^(unsigned char)*p)*1099511628211ULL;
@@ -109,10 +113,13 @@ static void log_missing(const char *guest) {
     int known=0;
     for (int i=0;i<count;++i) if (seen[i]==h) { known=1; break; }
     if (!known && count<512) seen[count++]=h;
+    else if (count==512) known=1;
     __sync_lock_release(&busy);
+#ifndef ANDROID_DOCUMENT_FILES
     if (!known) printf("Runtime: open(%s) -> not found\n",guest);
+#endif
     /* gameNNN.dat are the archive volumes: a missing one means an incomplete dump and a crash soon after. */
-    if (!known && !strncmp(guest,"/app0/game",10) && guest[10]>='0' && guest[10]<='9' && strstr(guest,".dat"))
+    if (!known && archive)
         printf("Runtime: WARNING archive volume %s is missing from the game folders (incomplete dump?)\n",guest+6);
 }
 /* A file operation that failed for a reason other than "not found" (a locked file, no permission, a full disk). */
@@ -351,6 +358,7 @@ static int64_t open_android_game(const char *guest,int flags) {
     Listing *dir=NULL;
     if (error) {
         if (error==ENOENT) { ++missing; log_missing(guest); }
+        else log_io_error("stat",guest,error);
         return -error;
     }
     if (S_ISDIR(s.st_mode)) {
@@ -359,7 +367,11 @@ static int64_t open_android_game(const char *guest,int flags) {
     } else {
         if (flags&0x20000) return -ENOTDIR;
         host=driveclub_android_open(guest);
-        if (host<0) return host;
+        if (host<0) {
+            if (host==-ENOENT) { ++missing; log_missing(guest); }
+            else log_io_error("open",guest,-host);
+            return host;
+        }
     }
     pthread_mutex_lock(&lock);
     int fd=-1;
@@ -367,9 +379,9 @@ static int64_t open_android_game(const char *guest,int flags) {
     if (fd<0) { pthread_mutex_unlock(&lock); if (host>=0) close(host); free_listing(dir); return -EMFILE; }
     files[fd]=(File){.used=1,.host=host,.dir=dir};
     snprintf(files[fd].path,sizeof(files[fd].path),"%s",guest);
-    ++opens;
+    const size_t opened=++opens;
     pthread_mutex_unlock(&lock);
-    if (opens<=300) printf("Runtime: Android open(%s) -> fd %d, %lld bytes\n",guest,fd,(long long)s.st_size);
+    if (opened<=16) printf("Runtime: Android open(%s) -> fd %d, %lld bytes\n",guest,fd,(long long)s.st_size);
     return fd;
 }
 #endif
@@ -598,8 +610,10 @@ static int64_t do_read(int fd,void *buffer,uint64_t size) {
     if (h<0) return -EBADF;
     touch_for_write(buffer,size);
     ssize_t n=host_read(h,buffer,size);
+#ifndef ANDROID_DOCUMENT_FILES
     { static unsigned dat_reads; if (n>=0 && !strncmp(files[fd].path,"/app0/game",10) && (dat_reads++<60 || dat_reads%2000==0))
         printf("Runtime: read %s size %llu -> %lld (#%u)\n",files[fd].path,(unsigned long long)size,(long long)n,dat_reads); }
+#endif
     if (n==0 && size>0 && !strncmp(files[fd].path,"/app0/game",10)) {
         /* A volume of the game archive that ends early (an incomplete copy of the dump): the game keeps asking. */
         static char warned[4][64]; static unsigned warned_count;
@@ -619,8 +633,10 @@ static int64_t do_pread(int fd,void *buffer,uint64_t size,int64_t offset) {
     if (h<0) return -EBADF;
     touch_for_write(buffer,size);
     ssize_t n=pread(h,buffer,size,offset);
+#ifndef ANDROID_DOCUMENT_FILES
     { static unsigned dat_reads; if (n>=0 && !strncmp(files[fd].path,"/app0/game",10) && (dat_reads++<60 || dat_reads%2000==0))
         printf("Runtime: pread %s @%lld size %llu -> %lld (#%u)\n",files[fd].path,(long long)offset,(unsigned long long)size,(long long)n,dat_reads); }
+#endif
     if (n<0) { if (audio_trace()) printf("Audio trace: pread(fd %d, %llu @%lld) failed, errno %d\n",fd,(unsigned long long)size,(long long)offset,errno); return -errno; }
     __atomic_add_fetch(&reads,1,__ATOMIC_RELAXED); __atomic_add_fetch(&bytes_read,(uint64_t)n,__ATOMIC_RELAXED);
     return n;

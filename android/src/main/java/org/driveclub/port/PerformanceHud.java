@@ -19,7 +19,7 @@ import java.util.function.LongSupplier;
 final class PerformanceHud extends LinearLayout {
     interface Source { double[] sample(); }
     private static final Locale PT = Locale.forLanguageTag("pt-BR");
-    private static final long POLL_MS = 250, STALL_MS = 1000;
+    private static final long POLL_MS = 500, STALL_MS = 1000;
     private static final int WHITE = 0xfffafafa, MUTED = 0xffc9cdd5, RED = 0xffff6272;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Source source;
@@ -55,14 +55,14 @@ final class PerformanceHud extends LinearLayout {
         setPadding(dp(8), dp(5), dp(8), dp(5));
         GradientDrawable background = new GradientDrawable();
         // Same unobtrusive, single-row style as the GoW3/TLOU/Uncharted overlays.
-        background.setColor(0x800f0f0f);
-        background.setCornerRadius(dp(5));
+        background.setColor(0xc013151b);
+        background.setCornerRadius(dp(8));
         setBackground(background);
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
         setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_NONE);
         setFocusable(true);
         setClickable(false);
-        readout = line(14, WHITE, false);
+        readout = line(14, WHITE, true);
         readout.setFontFeatureSettings("tnum");
         readout.setSingleLine(true);
         readout.setAutoSizeTextTypeUniformWithConfiguration(10, 14, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
@@ -107,7 +107,8 @@ final class PerformanceHud extends LinearLayout {
 
     /** Layout against the real pad geometry; the parent already applies cutout insets. */
     void positionBetween(FrameLayout root, View toolbar, RacingControls controls) {
-        android.graphics.Rect buttons = controls.getTopControlsBounds();
+        android.graphics.Rect buttons = controls.getVisibility() == VISIBLE
+                ? controls.getTopControlsBounds() : new android.graphics.Rect();
         int left = toolbar.getRight() + dp(8);
         int right = buttons.isEmpty() ? root.getWidth() - root.getPaddingRight() - dp(12)
                 : controls.getLeft() + buttons.left - dp(8);

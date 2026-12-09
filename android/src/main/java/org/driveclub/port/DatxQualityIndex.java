@@ -8,7 +8,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Locale;
 
-/** Read the real 4300 DATX record, including its compressed path and content digest. */
+/** Look up a DATX v4300 entry and verify its path against the compressed name table. */
 final class DatxQualityIndex {
     private static final String PACK = "global.rpk";
     private static final int MAX_PACK = 64 << 20;
@@ -43,9 +43,9 @@ final class DatxQualityIndex {
         }
         return new String(result);
     }
-    private static int hash(int a, int b) {
+    private static int hash(int a, int b, String path) {
         int r = 0;
-        for (char c : PACK.toUpperCase(Locale.ROOT).toCharArray()) {
+        for (char c : path.toUpperCase(Locale.ROOT).toCharArray()) {
             a = Integer.remainderUnsigned(a * b, 0x7ffffffe);
             r = Integer.remainderUnsigned(r * a + c, 0x7fffffff);
         }
@@ -80,6 +80,12 @@ final class DatxQualityIndex {
         throw bad("nome ausente");
     }
     static Entry read(ByteBuffer source) throws IOException {
+        Entry entry = find(source, PACK);
+        if (entry == null) throw bad("recurso ausente");
+        return entry;
+    }
+
+    static Entry find(ByteBuffer source, String path) throws IOException {
         ByteBuffer index = source.duplicate().order(ByteOrder.LITTLE_ENDIAN);
         int limit = index.limit();
         if (limit < 65 || index.getInt(0) != 0x58544144 || index.getInt(4) != 4300) throw bad("índice ou versão inválida");
@@ -91,7 +97,7 @@ final class DatxQualityIndex {
         if (namesAt > limit - 4) throw bad("nomes truncados");
         long marker = namesAt + 4L + Integer.toUnsignedLong(index.getInt(namesAt));
         if (marker > limit - 4L - records * 32L || index.getInt((int)marker) != 0x12345678) throw bad("registros truncados");
-        int start = (int)marker + 4, want = hash(index.getInt(0x18), index.getInt(0x1c));
+        int start = (int)marker + 4, want = hash(index.getInt(0x18), index.getInt(0x1c), path);
         int lo = 0, hi = records;
         while (lo < hi) {
             int mid = (lo + hi) / 2;
@@ -99,9 +105,9 @@ final class DatxQualityIndex {
             else hi = mid;
         }
         int record = start + 32 * lo;
-        if (lo == records || index.getInt(record + 12) != want) throw bad("recurso ausente");
+        if (lo == records || index.getInt(record + 12) != want) return null;
         if (lo + 1 < records && index.getInt(record + 32 + 12) == want) throw bad("hash ambíguo");
-        if (!PACK.equalsIgnoreCase(nameAt(index, dictSize, namesAt + 4, (int)marker, lo))) throw bad("nome não corresponde ao hash");
+        if (!path.equalsIgnoreCase(nameAt(index, dictSize, namesAt + 4, (int)marker, lo))) throw bad("nome não corresponde ao hash");
         long location = index.getLong(record);
         int size = index.getInt(record + 8);
         if (size <= 0 || size > MAX_PACK) throw bad("tamanho inválido");

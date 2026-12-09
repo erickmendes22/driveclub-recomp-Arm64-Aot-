@@ -65,7 +65,7 @@ final class GameLibrary {
         releaseUnusedGrant(old);
     }
 
-    private void releaseUnusedGrant(Uri old) {
+    void releaseUnusedGrant(Uri old) {
         if (old == null || !"content".equals(old.getScheme()) || old.equals(folder(BASE)) || old.equals(folder(UPDATE))
                 || old.equals(folder(PREVIOUS_BASE)) || old.equals(folder(PREVIOUS_UPDATE))) return;
         try {
@@ -207,26 +207,6 @@ final class GameLibrary {
 
     void discard(PkgInstaller.Result result, PortLog log) {
         if (result != null) removeUnusedInstallation(Uri.fromFile(result.root.toFile()), log);
-    }
-
-    String summary(String key) throws IOException {
-        Uri tree = folder(key);
-        if (tree == null) return BASE.equals(key)
-                ? "Escolha a pasta com game000.dat. Ela pode já conter a atualização 1.28."
-                : "Opcional: use apenas se a atualização estiver em outra pasta.";
-        try (RuntimeFiles source = new RuntimeFiles(context, tree, tree)) {
-            String prefix = "file".equals(tree.getScheme()) ? "Instalado por PKG.\n" : "";
-            if (BASE.equals(key) && !source.hasFile("game000.dat"))
-                return prefix + "game000.dat ausente na pasta selecionada.";
-            String sfo = source.hasFile("sce_sys/param.sfo") ? "sce_sys/param.sfo"
-                    : source.hasFile("param.sfo") ? "param.sfo" : null;
-            if (sfo == null) return prefix + (BASE.equals(key)
-                    ? "game000.dat encontrado. Adicione a atualização 1.28 se ela estiver em outra pasta."
-                    : "param.sfo ausente na atualização selecionada.");
-            try (InputStream input = source.openInput(sfo)) {
-                return prefix + (BASE.equals(key) ? "game000.dat encontrado.\n" : "") + inspectStream(input);
-            }
-        }
     }
 
     String inspectFile(Uri uri) throws IOException {

@@ -25,18 +25,25 @@ final class ArchiveQuality {
             // A normal installation keeps global.rpk inside the DATX volumes.
         }
 
-        ByteBuffer index;
-        try (FileChannel file = files.open("game.ndx")) {
-            index = read(file, 0, bounded(file.size(), MAX_PACK));
-        }
-        DatxQualityIndex.Entry entry = DatxQualityIndex.read(index);
+        DatxQualityIndex.Entry entry = DatxQualityIndex.read(readIndex(files));
         diagnostic.accept(entry.describe());
         try (FileChannel file = files.open(entry.volumeName())) {
-            byte[] pack = extract(file, entry.chunkSize, entry.offset, entry.size);
-            entry.verify(pack);
+            byte[] pack = readEntry(file, entry);
             diagnostic.accept("DATX global.rpk: MD5 original confirmado");
             return pack;
         }
+    }
+
+    static ByteBuffer readIndex(OpenFile files) throws IOException {
+        try (FileChannel file = files.open("game.ndx")) {
+            return read(file, 0, bounded(file.size(), MAX_PACK));
+        }
+    }
+
+    static byte[] readEntry(FileChannel file, DatxQualityIndex.Entry entry) throws IOException {
+        byte[] data = extract(file, entry.chunkSize, entry.offset, entry.size);
+        entry.verify(data);
+        return data;
     }
 
     private static byte[] extract(FileChannel file, int chunkSize, long offset, int size) throws IOException {
@@ -47,7 +54,7 @@ final class ArchiveQuality {
         ByteBuffer table = read(file, 0x24, chunks * 4 + 4);
         if (!magic(table, chunks * 4, "DATA")) throw invalid("tabela DATF");
         long first = offset / chunkSize, last = (offset + size - 1) / chunkSize;
-        if (last >= chunks) throw invalid("posição de global.rpk");
+        if (last >= chunks) throw invalid("posição do recurso");
         long position = 0x28L + chunks * 4L;
         for (int i = 0; i < first; i++) position += Integer.toUnsignedLong(table.getInt(i * 4));
         byte[] result = new byte[size];

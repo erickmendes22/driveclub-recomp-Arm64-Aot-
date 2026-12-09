@@ -29,6 +29,11 @@ final class RuntimeFiles implements Closeable {
     private final Map<String, Map<String, Node>> directories = new LinkedHashMap<>();
     private final Map<String, ParcelFileDescriptor> retained = new LinkedHashMap<>();
     private Path graphicsOverlay;
+    private Runnable overlayOpened;
+
+    synchronized void onGraphicsOverlayOpened(Runnable listener) {
+        overlayOpened = listener;
+    }
 
     private static final class Node {
         final Uri tree, uri;
@@ -210,7 +215,15 @@ final class RuntimeFiles implements Closeable {
     // Called by JNI from guest file threads. Native code owns each detached descriptor.
     synchronized int openFile(String relativePath) throws IOException {
         if (usesGraphicsOverlay(relativePath)) {
-            try (ParcelFileDescriptor fd = openDescriptor(relativePath)) { return fd.detachFd(); }
+            try (ParcelFileDescriptor fd = openDescriptor(relativePath)) {
+                int handle = fd.detachFd();
+                if (overlayOpened != null) {
+                    Runnable listener = overlayOpened;
+                    overlayOpened = null;
+                    listener.run();
+                }
+                return handle;
+            }
         }
         Node node = merged(checked(relativePath));
         if (node == null) return -OsConstants.ENOENT;

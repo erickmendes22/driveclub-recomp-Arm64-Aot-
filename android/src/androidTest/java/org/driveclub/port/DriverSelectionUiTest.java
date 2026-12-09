@@ -19,6 +19,22 @@ import java.util.concurrent.atomic.AtomicReference;
 public final class DriverSelectionUiTest extends ActivityInstrumentationTestCase2<PortActivity> {
     public DriverSelectionUiTest() { super(PortActivity.class); }
 
+    @Override protected void setUp() throws Exception {
+        super.setUp();
+        assertTrue(getInstrumentation().getTargetContext()
+                .getSharedPreferences("PortActivity", android.content.Context.MODE_PRIVATE)
+                .edit().putBoolean("first-run-shown", true).commit());
+    }
+
+    @Override protected void tearDown() throws Exception {
+        try { super.tearDown(); }
+        finally {
+            getInstrumentation().getTargetContext()
+                    .getSharedPreferences("PortActivity", android.content.Context.MODE_PRIVATE)
+                    .edit().remove("first-run-shown").commit();
+        }
+    }
+
     public void testDriverPickerCancelPreservesSelectionAndInstalledListOpens() throws Exception {
         PortActivity activity = getActivity();
         PerformanceTestSupport ui = new PerformanceTestSupport(getInstrumentation());

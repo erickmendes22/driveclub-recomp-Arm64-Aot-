@@ -411,7 +411,7 @@ extern "C" JNIEXPORT jint JNICALL Java_org_driveclub_port_GameActivity_runNative
         jobject provider, jobject surface, jboolean scene_vrs, jint fsr_mode, jboolean alternate_mirror_draws,
         jboolean original_shadow_culling, jboolean original_object_culling,
         jboolean adpf, jboolean recording_affinity,
-        jint hint_fps, jstring profile_path) {
+        jint hint_fps, jint game_language, jstring profile_path) {
     if (started.exchange(true)) return EALREADY;
     const std::string prepared = utf(env, prepared_dir), user = utf(env, user_dir), log = utf(env, log_path);
     if (env->ExceptionCheck()) return ENOMEM;
@@ -433,6 +433,9 @@ extern "C" JNIEXPORT jint JNICALL Java_org_driveclub_port_GameActivity_runNative
         setenv("BB_CULL_SCALE", object_cull_scale, 1) ||
         setenv("BB_CULL_SCALE_SHADOW", original_shadow_culling == JNI_TRUE ? "1" : "0.25", 1)) return errno;
     const auto target_fps = std::to_string(hint_fps > 0 ? hint_fps : 60);
+    if (game_language < 0 || game_language > 20) return EINVAL;
+    const auto language = std::to_string(game_language);
+    if (setenv("BB_LANGUAGE", language.c_str(), 1)) return errno;
     const bool adpf_available = adpf == JNI_TRUE && BbAdpf::Supported();
     const bool fixed_affinity = recording_affinity == JNI_TRUE && !adpf_available;
     if (setenv("BB_ANDROID_ADPF", adpf_available ? "1" : "0", 1) ||

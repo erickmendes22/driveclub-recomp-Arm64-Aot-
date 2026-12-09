@@ -24,7 +24,22 @@ final class LocalGame {
                                                 boolean disablePhotomodeProcessing, boolean freePhotomodeCamera,
                                                 int graphicsPatches, Progress progress);
     static native String sfoTitleNative(String path);
-    static native String ebootBuildNative(String path) throws IOException;
+    private static native String ebootBuildNative(String path) throws IOException;
+
+    static String readEbootBuild(RuntimeFiles files) throws IOException {
+        try (ParcelFileDescriptor fd = files.openDescriptor("eboot.bin")) {
+            return ebootBuildNative("/proc/self/fd/" + fd.getFd());
+        }
+    }
+
+    static boolean isVersion128(String build) {
+        return build != null && build.startsWith("PM.01.28.");
+    }
+
+    static String versionLabel(String build) {
+        if (build == null || build.isEmpty()) return "";
+        return Integer.parseInt(build.substring(3, 5)) + "." + build.substring(6, 8);
+    }
     private static final String[] MODULES = {"sce_module/libc.prx", "sce_module/libSceFios2.prx", "libtbb.prx",
             "libfmod.prx", "libfmodstudio.prx", "iksemelGNMm.prx", "logiWheel.prx", "oskGNMm.prx"};
 

@@ -104,11 +104,10 @@ PY
 scroll_top() {
     for attempt in 1 2 3; do adb shell input swipe 540 500 540 1800 250; done
 }
-node 'Atualização separada (opcional)'
-adb exec-out screencap -p > out/launcher-preview/biblioteca.png
-phase 'Checking the folder picker'
-node 'Escolher pasta  ›' tap
-# Wait for DocumentsUI to become visible after the asynchronous activity transition.
+phase 'Checking the first-run installation flow'
+node 'Adicionar Driveclub'
+adb exec-out screencap -p > out/launcher-preview/primeira-abertura.png
+node 'Instalar jogo base por PKG' tap
 for attempt in 1 2 3 4 5; do
     adb shell uiautomator dump /sdcard/launcher-window.xml >/dev/null
     adb pull /sdcard/launcher-window.xml /tmp/launcher-window.xml >/dev/null
@@ -116,9 +115,12 @@ for attempt in 1 2 3 4 5; do
     sleep 1
 done
 grep -qi 'package="[^"]*documentsui"' /tmp/launcher-window.xml
+grep -qi 'Use this folder' /tmp/launcher-window.xml
 adb shell input keyevent BACK
-phase 'Checking the PKG picker'
-scroll_to 'Instalar / atualizar por PKG' tap
+node 'Jogo base'
+adb exec-out screencap -p > out/launcher-preview/biblioteca.png
+phase 'Checking the extracted-game folder picker'
+node 'Escolher pasta do jogo' tap
 for attempt in 1 2 3 4 5; do
     adb shell uiautomator dump /sdcard/launcher-window.xml >/dev/null
     adb pull /sdcard/launcher-window.xml /tmp/launcher-window.xml >/dev/null

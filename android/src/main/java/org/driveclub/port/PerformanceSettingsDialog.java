@@ -19,13 +19,24 @@ final class PerformanceSettingsDialog {
     interface Apply { void apply(PerformanceSettings settings); }
 
     static AlertDialog create(Activity activity, PerformanceSettings current, Apply apply) {
+        return create(activity, current, apply, 0);
+    }
+
+    static AlertDialog create(Activity activity, PerformanceSettings current, Apply apply, boolean patches) {
+        return create(activity, current, apply, patches ? 2 : 1);
+    }
+
+    private static AlertDialog create(Activity activity, PerformanceSettings current, Apply apply, int section) {
         float density = activity.getResources().getDisplayMetrics().density;
+        LinearLayout sections = new LinearLayout(activity);
+        sections.setOrientation(LinearLayout.VERTICAL);
+        int padding = Math.round(20 * density);
+        sections.setPadding(padding, Math.round(8 * density), padding, Math.round(16 * density));
+        ScrollView scroll = new ScrollView(activity);
+        scroll.addView(sections);
         LinearLayout form = new LinearLayout(activity);
         form.setOrientation(LinearLayout.VERTICAL);
-        int padding = Math.round(20 * density);
-        form.setPadding(padding, Math.round(8 * density), padding, Math.round(16 * density));
-        ScrollView scroll = new ScrollView(activity);
-        scroll.addView(form);
+        if (section != 2) sections.addView(form);
         label(form, "Limite e cadência", true);
         RadioGroup modes = new RadioGroup(activity);
         String[] frames = {"30 FPS · original", "60 FPS · cadência fixa", "Desbloqueado · experimental",
@@ -89,7 +100,10 @@ final class PerformanceSettingsDialog {
         adpf.setOnCheckedChangeListener((button, checked) -> affinity.setEnabled(!checked));
         affinity.setEnabled(!adpf.isChecked());
         label(form, "O ADPF assume o escalonamento dos gravadores quando o aparelho oferece suporte.", false);
-        label(form, "Patches de desempenho", true);
+        form = new LinearLayout(activity);
+        form.setOrientation(LinearLayout.VERTICAL);
+        if (section != 1) sections.addView(form);
+        label(form, "Efeitos do executável", true);
         CheckBox blur = checkbox(form, "Desativar desfoque de movimento e de profundidade", current.disableMotionBlur);
         TextView blurNote = label(form, "Ao aplicar FSR 3.1, o patch de desfoque é desativado para preservar os dados temporais da cena.", false);
         internal.setEnabled(!render.fsrScalesScene());
@@ -109,6 +123,7 @@ final class PerformanceSettingsDialog {
         CheckBox lensDust = checkbox(form, "Desativar poeira na lente", current.hasPatch(PerformanceSettings.PATCH_NO_LENS_DUST));
         CheckBox aoVolumes = checkbox(form, "Desativar volumes de oclusão ambiente",
                 current.hasPatch(PerformanceSettings.PATCH_NO_AO_VOLUMES));
+        label(form, "Renderização da cena", true);
         CheckBox objectCulling = checkbox(form, "Seleção original de objetos distantes",
                 render.originalObjectCulling);
         label(form, "Reduz o trabalho de desenho. Desative para manter mais detalhes à distância.", false);
@@ -116,7 +131,7 @@ final class PerformanceSettingsDialog {
         label(form, "Experimental. Alguns detalhes dos retrovisores e reflexos se atualizam com metade da frequência.", false);
         CheckBox shadows = checkbox(form, "Reduzir sombras de objetos pequenos e distantes", render.originalShadowCulling);
         label(form, "Usa o limiar original do jogo para selecionar quais objetos projetam sombras.", false);
-        label(form, "Patches de corrida", true);
+        label(form, "Perfil local da corrida", true);
         CheckBox distantCasters = checkbox(form, "Menos sombras de objetos pequenos distantes",
                 (render.archivePatches & ArchiveQuality.DISTANT_CASTERS) != 0);
         CheckBox mirrorLod = checkbox(form, "Cenário mais leve no retrovisor",
@@ -125,14 +140,15 @@ final class PerformanceSettingsDialog {
                 (render.archivePatches & ArchiveQuality.DISTANT_FILTER) != 0);
         CheckBox localSpots = checkbox(form, "Limitar sombras de luzes locais",
                 (render.archivePatches & ArchiveQuality.LOCAL_SPOTS) != 0);
+        label(form, "O menu em jogo mostra quais patches da corrida foram carregados.", false);
         label(form, "Modo foto", true);
         label(form, "As duas opções abaixo afetam somente o modo foto.", false);
         CheckBox photoProcessing = checkbox(form, "Modo foto: desativar processamento adicional", current.disablePhotomodeProcessing);
         label(form, "Reduz o processamento do modo foto e pode mudar a aparência da captura.", false);
         CheckBox photoCamera = checkbox(form, "Modo foto: liberar limites da câmera", current.freePhotomodeCamera);
         label(form, "Remove os limites de distância, altura e colisão da câmera do modo foto.", false);
-        label(form, "Os patches do executável são aplicados na preparação local. As demais opções valem na próxima abertura.", false);
-        return new AlertDialog.Builder(activity).setTitle("Gráficos e desempenho").setView(scroll)
+        label(form, "As alterações valem na próxima abertura do jogo.", false);
+        return new AlertDialog.Builder(activity).setTitle(section == 2 ? "Patches" : "Gráficos e desempenho").setView(scroll)
                 .setNegativeButton("Cancelar", null)
                 .setPositiveButton("Aplicar", (dialog, which) -> {
                     int fsrMode = fsr.getSelectedItemPosition();

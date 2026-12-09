@@ -1,6 +1,7 @@
 package org.driveclub.port;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Bundle;
@@ -29,7 +30,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private native int runNative(String preparedDir, String userDir, String logPath, String aotPath,
                                  RuntimeFiles files, Surface surface, boolean sceneVrs, int fsrMode,
                                  boolean alternateMirrorDraws, boolean originalShadowCulling, boolean originalObjectCulling,
-                                 boolean adpf, boolean recordingAffinity, int hintFps, String profilePath);
+                                 boolean adpf, boolean recordingAffinity, int hintFps, int gameLanguage, String profilePath);
     private static native void adpfForegroundNative(boolean active);
     private static native void savePgoNative();
     private static native void inputNative(int buttons, float lx, float ly, float rx, float ry, float l2, float r2);
@@ -42,8 +43,13 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private PortLog log;
     private RuntimeFiles files;
     private RacingControls controls;
+    private TiltSteering tiltSteering;
+    private boolean resumed, useTilt;
     private PerformanceHud performanceHud;
-    private Button hudToggle;
+    private volatile int archiveRequested = -1, archiveApplied;
+    private volatile boolean archiveOpened;
+    private AlertDialog gameMenu;
+    private boolean pendingOptions, pulseOptions;
     private RacingControls.State touch = RacingControls.State.neutral();
     private int keyButtons, hatButtons;
     private float lx, ly, rx, ry, leftTrigger, rightTrigger;
@@ -62,25 +68,22 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         root.addView(surface, new FrameLayout.LayoutParams(-1, -1));
 
         controls = new RacingControls(this);
-        controls.setListener(input -> { touch = input; sendInput(); });
+        tiltSteering = new TiltSteering(this, this::sendInput);
+        controls.setTiltRecenter(tiltSteering::center);
+        controls.setListener(input -> {
+            touch = input;
+            updateTilt();
+            sendInput();
+        });
         root.addView(controls, new FrameLayout.LayoutParams(-1, -1));
+        applyControls();
 
         LinearLayout top = new LinearLayout(this);
         top.setGravity(Gravity.CENTER_VERTICAL);
         top.setBaselineAligned(false);
-        Button close = new OverlayButton(this, "‹", "Voltar à garagem");
-        close.setOnClickListener(v -> endRuntime("Encerrado pelo usuário"));
-        top.addView(close);
-        hudToggle = new OverlayButton(this, "HUD", "Alterar indicador de desempenho");
-        top.addView(hudToggle);
-        Button capture = new OverlayButton(this, "Quadro",
-                "Capturar quadro. Mantenha pressionado para abrir os testes gráficos.");
-        capture.setOnClickListener(v -> captureGraphics(capture));
-        capture.setOnLongClickListener(v -> {
-            if (loaded && started && !ending) showGraphicsTrials(capture);
-            return true;
-        });
-        top.addView(capture);
+        Button menu = new OverlayButton(this, "☰", "Menu do port");
+        menu.setOnClickListener(v -> showGameMenu());
+        top.addView(menu);
         FrameLayout.LayoutParams topParams = new FrameLayout.LayoutParams(-2, dp(48), Gravity.TOP | Gravity.START);
         topParams.topMargin = dp(8); topParams.leftMargin = dp(12);
         root.addView(top, topParams);
@@ -91,18 +94,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         performanceHud = new PerformanceHud(this, () -> loaded && !ending ? performanceNative() : null, selected);
         performanceHud.setDiagnosticListener(message -> log.write("HUD", message));
         performanceHud.setMode(PerformanceSettings.readHudMode(this));
-        log.write("HUD", "Modo inicial: " + PerformanceSettings.hudLabel(performanceHud.getMode()));
         root.addView(performanceHud, new FrameLayout.LayoutParams(dp(152), -2, Gravity.TOP | Gravity.START));
-        updateHudButton();
-        hudToggle.setOnClickListener(v -> {
-            int mode = (performanceHud.getMode() + 1) % 3;
-            performanceHud.setMode(mode);
-            log.write("HUD", "Modo alterado: " + PerformanceSettings.hudLabel(mode));
-            try { PerformanceSettings.saveHudMode(this, mode); }
-            catch (java.io.IOException e) { log.write("HUD", "Não foi possível salvar o modo: " + e.getMessage()); }
-            updateHudButton();
-            hudToggle.announceForAccessibility("Indicador " + PerformanceSettings.hudLabel(mode).toLowerCase(java.util.Locale.ROOT));
-        });
         root.addOnLayoutChangeListener((v, left, topEdge, right, bottom, oldLeft, oldTop, oldRight, oldBottom) ->
                 performanceHud.positionBetween(root, top, controls));
 
@@ -225,24 +217,33 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                     try {
                         int appliedPatches = files.configureArchiveQuality(render.archivePatches,
                                 message -> log.write("Patches", message));
+                        archiveApplied = appliedPatches;
+                        files.onGraphicsOverlayOpened(() -> {
+                            archiveOpened = true;
+                            log.write("Patches", "O jogo abriu /app0/global.rpk ajustado · máscara="
+                                    + Integer.toHexString(appliedPatches));
+                        });
                         log.write("Patches", String.format(java.util.Locale.ROOT,
                                 "Corrida solicitados=%x aplicados=%x ausentes=%x overlay=%s",
                                 render.archivePatches, appliedPatches, render.archivePatches & ~appliedPatches,
-                                files.hasFile(ArchiveQuality.PACK)));
+                                appliedPatches != 0));
                     } catch (java.io.IOException e) {
                         log.write("Patches", "Perfil da corrida original: " + e.toString() +
                                 (e.getCause() == null ? "" : " · causa: " + e.getCause().toString()));
                     }
                 }
+                archiveRequested = render.archivePatches;
                 String profilePath = "";
                 if (BuildConfig.PGO_CAPTURE) {
                     Path directory = Files.createDirectories(getFilesDir().toPath().resolve("pgo"));
                     profilePath = directory.resolve("driveclub-" + System.currentTimeMillis() + "-%m.profraw").toString();
                 }
+                int gameLanguage = GameLanguage.resolve(
+                        getIntent().getIntExtra(GameLanguage.INTENT_KEY, GameLanguage.AUTO), files, log);
                 int result = runNative(prepared.toString(), user.toString(), current.toString(), aot,
                         files, holder.getSurface(), render.sceneVrs, render.fsrMode,
                         render.alternateMirrorDraws, render.originalShadowCulling, render.originalObjectCulling,
-                        render.adpf, render.recordingAffinity, applied.fpsLimit(), profilePath);
+                        render.adpf, render.recordingAffinity, applied.fpsLimit(), gameLanguage, profilePath);
                 runOnUiThread(() -> {
                     Toast.makeText(this, "O jogo encerrou (" + result + "). Consulte os logs.", Toast.LENGTH_LONG).show();
                     endRuntime("Carregador retornou " + result);
@@ -262,26 +263,127 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         if (started) endRuntime("Superfície do jogo encerrada");
     }
 
-    private void updateHudButton() {
-        int mode = performanceHud.getMode();
-        hudToggle.setContentDescription("Indicador " + PerformanceSettings.hudLabel(mode)
-                + "; toque para " + PerformanceSettings.hudLabel((mode + 1) % 3).toLowerCase(java.util.Locale.ROOT));
-        hudToggle.setTooltipText("HUD: " + PerformanceSettings.hudLabel(mode));
+    private void showGameMenu() {
+        if (ending || gameMenu != null) return;
+        clearInput();
+        String[] choices = {"Continuar", "Pausa / Options do jogo", "Controles e HUD",
+                "Patches em uso", "Diagnóstico gráfico", "Voltar à Garagem"};
+        gameMenu = new AlertDialog.Builder(this).setTitle("Driveclub")
+                .setItems(choices, (dialog, index) -> {
+                    switch (index) {
+                        case 1:
+                            pendingOptions = true;
+                            break;
+                        case 2:
+                            PlayOverlaySettings.show(this, () -> {
+                                applyControls();
+                                performanceHud.setMode(PerformanceSettings.readHudMode(this));
+                            });
+                            break;
+                        case 3:
+                            showPatchStatus();
+                            break;
+                        case 4:
+                            showGraphicsTools();
+                            break;
+                        case 5:
+                            new AlertDialog.Builder(this).setTitle("Voltar à Garagem?")
+                                    .setMessage("A sessão atual será encerrada.")
+                                    .setNegativeButton("Continuar no jogo", null)
+                                    .setPositiveButton("Sair", (confirm, which) -> endRuntime("Volta à garagem")).show();
+                            break;
+                        default:
+                            break;
+                    }
+                }).create();
+        gameMenu.setOnDismissListener(dialog -> {
+            gameMenu = null;
+            getWindow().getDecorView().post(this::sendPendingOptions);
+        });
+        gameMenu.show();
+        android.view.Window window = gameMenu.getWindow();
+        if (window != null) {
+            window.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+            int width = Math.min(dp(390), getWindow().getDecorView().getWidth() - dp(24));
+            if (width > 0) window.setLayout(width, WindowManager.LayoutParams.WRAP_CONTENT);
+        }
+    }
+
+    private void sendPendingOptions() {
+        if (!pendingOptions || !hasWindowFocus() || ending) return;
+        pendingOptions = false;
+        pulseOptions = true;
+        sendInput();
+        getWindow().getDecorView().postDelayed(() -> {
+            pulseOptions = false;
+            sendInput();
+        }, 160);
+    }
+
+    private void showPatchStatus() {
+        int requested = archiveRequested, applied = archiveApplied;
+        StringBuilder summary = new StringBuilder();
+        if (requested < 0) summary.append("Verificando o perfil da corrida…");
+        else if (requested == 0) summary.append("Perfil original da corrida.");
+        else {
+            String[] names = {"Sombras de objetos distantes", "Nível de detalhe do retrovisor",
+                    "Filtragem de sombras distantes", "Sombras de luzes locais"};
+            boolean opened = archiveOpened;
+            for (int i = 0; i < names.length; ++i) {
+                int bit = 1 << i;
+                if ((requested & bit) == 0) continue;
+                if (summary.length() > 0) summary.append('\n');
+                summary.append(names[i]).append(" · ").append((applied & bit) == 0 ? "Sem aplicação"
+                        : opened ? "Carregado" : "Pronto para carregar");
+            }
+        }
+        summary.append("\n\nEdite os patches em Garagem → Sistema → Patches.");
+        new AlertDialog.Builder(this).setTitle("Perfil da corrida").setMessage(summary)
+                .setPositiveButton("Fechar", null).show();
+    }
+
+    private void showGraphicsTools() {
+        Button capture = new Button(this);
+        capture.setText("Capturar quadro");
+        capture.setAllCaps(false);
+        AlertDialog tools = new AlertDialog.Builder(this).setTitle("Diagnóstico gráfico")
+                .setView(capture).setPositiveButton("Fechar", null).create();
+        capture.setOnClickListener(view -> captureGraphics(capture));
+        capture.setOnLongClickListener(view -> {
+            if (loaded && started && !ending) showGraphicsTrials(capture);
+            return true;
+        });
+        tools.show();
+    }
+
+    private void applyControls() {
+        PlayOverlaySettings settings = PlayOverlaySettings.read(this);
+        useTilt = settings.visible && settings.method == PlayOverlaySettings.TILT;
+        tiltSteering.setSensitivity(settings.steering);
+        settings.apply(this, controls);
+        updateTilt();
+    }
+
+    private void updateTilt() {
+        tiltSteering.setActive(resumed && useTilt && !ending && hasWindowFocus()
+                && !controls.isMenuControlsVisible());
     }
 
     private void sendInput() {
         if (!loaded || ending) return;
-        int buttons = keyButtons | hatButtons | touch.buttons;
+        int buttons = keyButtons | hatButtons | touch.buttons | (pulseOptions ? 0x8 : 0);
         // Digital trigger keys are a fallback only for pads without trigger axes.
         // Touch trigger bits must never turn a fractional pedal value into full throttle.
         float padL2 = Math.max(leftTrigger, !analogLeftTrigger && (keyButtons & 0x100) != 0 ? 1 : 0);
         float padR2 = Math.max(rightTrigger, !analogRightTrigger && (keyButtons & 0x200) != 0 ? 1 : 0);
-        inputNative(buttons, touch.leftActive ? touch.lx : lx, touch.leftActive ? touch.ly : ly,
+        float steer = touch.leftActive ? touch.lx : lx != 0 || ly != 0 ? lx : tiltSteering.value();
+        inputNative(buttons, steer, touch.leftActive ? touch.ly : ly,
                 touch.rightActive ? touch.rx : rx, touch.rightActive ? touch.ry : ry,
                 Math.max(padL2, touch.l2), Math.max(padR2, touch.r2));
     }
     private void clearInput() {
         keyButtons = hatButtons = 0;
+        pulseOptions = false;
         lx = ly = rx = ry = leftTrigger = rightTrigger = 0;
         touch = RacingControls.State.neutral();
         if (controls != null) controls.releaseAll();
@@ -348,14 +450,21 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         return Math.abs(value) <= flat ? 0 : Math.max(-1, Math.min(1, value));
     }
     @Override public void onWindowFocusChanged(boolean focused) {
-        super.onWindowFocusChanged(focused); if (!focused) clearInput();
+        super.onWindowFocusChanged(focused);
+        if (tiltSteering != null) updateTilt();
+        if (focused) sendPendingOptions();
+        else clearInput();
     }
     @Override protected void onResume() {
         super.onResume();
+        resumed = true;
+        updateTilt();
         if (loaded) adpfForegroundNative(true);
         if (performanceHud != null && !ending) performanceHud.start();
     }
     @Override protected void onPause() {
+        resumed = false;
+        updateTilt();
         clearInput();
         if (performanceHud != null) performanceHud.stop();
         if (loaded) adpfForegroundNative(false);
@@ -365,9 +474,11 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         if (performanceHud != null) performanceHud.stop();
         super.onDestroy();
     }
-    @Override public void onBackPressed() { endRuntime("Volta à garagem"); }
+    @Override public void onBackPressed() { showGameMenu(); }
     private void endRuntime(String reason) {
         if (ending) return;
+        resumed = false;
+        updateTilt();
         clearInput(); ending = true;
         if (performanceHud != null) performanceHud.stop();
         log.write("Runtime", reason);
