@@ -70,7 +70,7 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
         Files.write(context.getNoBackupFilesDir().toPath().resolve("performance-render-options"),
                 "fsr31:0:5".getBytes(StandardCharsets.US_ASCII));
         assertFalse(PerformanceSettings.readRenderOptions(context).sceneVrs);
-        assertEquals(4, PerformanceSettings.readRenderOptions(context).fsrMode);
+        assertEquals(8, PerformanceSettings.readRenderOptions(context).fsrMode);
         assertFalse(PerformanceSettings.readRenderOptions(context).alternateMirrorDraws);
         assertFalse(PerformanceSettings.readRenderOptions(context).originalShadowCulling);
         Files.write(context.getNoBackupFilesDir().toPath().resolve("performance-render-options"),
@@ -79,7 +79,7 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
         assertFalse(PerformanceSettings.readRenderOptions(context).originalShadowCulling);
         PerformanceSettings.saveRenderOptions(context, new PerformanceSettings.RenderOptions(true, 4, true, true));
         assertTrue(PerformanceSettings.readRenderOptions(context).sceneVrs);
-        assertEquals(4, PerformanceSettings.readRenderOptions(context).fsrMode);
+        assertEquals(8, PerformanceSettings.readRenderOptions(context).fsrMode);
         assertTrue(PerformanceSettings.readRenderOptions(context).alternateMirrorDraws);
         assertTrue(PerformanceSettings.readRenderOptions(context).originalShadowCulling);
         assertTrue(PerformanceSettings.readRenderOptions(context).originalObjectCulling);
@@ -100,7 +100,7 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
         assertTrue(comparison.alternateMirrorDraws);
         assertTrue(comparison.adpf);
         assertFalse(comparison.recordingAffinity);
-        assertEquals(4, comparison.fsrMode);
+        assertEquals(8, comparison.fsrMode);
         assertEquals(ArchiveQuality.MIRROR_LOD | ArchiveQuality.LOCAL_SPOTS, comparison.archivePatches);
         PerformanceSettings.saveRenderOptions(context, new PerformanceSettings.RenderOptions(true, 5, true, true));
         assertEquals(5, PerformanceSettings.readRenderOptions(context).fsrMode);
@@ -134,6 +134,28 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
         assertEquals("The HUD file is re-read by another context/process", PerformanceSettings.HUD_HIDDEN,
                 PerformanceSettings.readHudMode(freshReader));
         assertTrue("Changing only the HUD does not require recompiling game patches", LocalGame.complete(generation, selected));
+    }
+
+    public void testRetiredTemporalPresetsMigrateToFsrWithoutChangingOtherOptions() throws Exception {
+        Path file = context.getNoBackupFilesDir().toPath().resolve("performance-render-options");
+        for (int old = 0; old <= 8; ++old) {
+            Files.write(file, ("temp2:0:" + old + ":1:1:1:0:0:a").getBytes(StandardCharsets.US_ASCII));
+            PerformanceSettings.RenderOptions options = PerformanceSettings.readRenderOptions(context);
+            int expected = old > 0 && old < 5 ? old + 4 : old;
+            assertEquals(expected, options.fsrMode);
+            int position = PerformanceSettings.RenderOptions.fsrSelection(options.fsrMode);
+            assertEquals(expected, PerformanceSettings.RenderOptions.fsrModeForSelection(position));
+            assertEquals(expected > 5, options.fsrScalesScene());
+            assertFalse(options.sceneVrs);
+            assertTrue(options.alternateMirrorDraws);
+            assertTrue(options.originalShadowCulling);
+            assertTrue(options.adpf);
+            assertFalse(options.recordingAffinity);
+            assertFalse(options.originalObjectCulling);
+            assertEquals(10, options.archivePatches);
+            PerformanceSettings.saveRenderOptions(context, options);
+            assertEquals(expected, PerformanceSettings.readRenderOptions(context).fsrMode);
+        }
     }
 
     public void testLegacyPreferencesAndV1MarkersMigrateWithoutChangingSelectedPatches() throws Exception {
@@ -254,16 +276,12 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
             Spinner gsr = findDescription(root, activity.getString(R.string.select_fsr));
             assertNotNull("The temporal reconstruction selector must be present", gsr);
             assertEquals("Selecionar reconstrução temporal", gsr.getContentDescription().toString());
-            assertEquals(9, gsr.getCount());
+            assertEquals(5, gsr.getCount());
             assertEquals("Desativado", gsr.getItemAtPosition(0).toString());
-            assertEquals("GSR 2 · AA nativo", gsr.getItemAtPosition(1).toString());
-            assertEquals("GSR 2 · Qualidade", gsr.getItemAtPosition(2).toString());
-            assertEquals("GSR 2 · Equilibrado", gsr.getItemAtPosition(3).toString());
-            assertEquals("GSR 2 · Desempenho", gsr.getItemAtPosition(4).toString());
-            assertEquals("FSR 3.1 · AA nativo", gsr.getItemAtPosition(5).toString());
-            assertEquals("FSR 3.1 · Qualidade", gsr.getItemAtPosition(6).toString());
-            assertEquals("FSR 3.1 · Equilibrado", gsr.getItemAtPosition(7).toString());
-            assertEquals("FSR 3.1 · Desempenho", gsr.getItemAtPosition(8).toString());
+            assertEquals("FSR 3.1 · AA nativo", gsr.getItemAtPosition(1).toString());
+            assertEquals("FSR 3.1 · Qualidade", gsr.getItemAtPosition(2).toString());
+            assertEquals("FSR 3.1 · Equilibrado", gsr.getItemAtPosition(3).toString());
+            assertEquals("FSR 3.1 · Desempenho", gsr.getItemAtPosition(4).toString());
             gsr.setSelection(0);
             formScroll.set(scrollAncestor(gsr));
             assertNotNull(formScroll.get());

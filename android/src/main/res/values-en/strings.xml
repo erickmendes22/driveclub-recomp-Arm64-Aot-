@@ -181,7 +181,7 @@
     <string name="output_hint">Image produced by the game. The screen surface may have a different size.</string>
     <string name="vrs_hint">Reduces shading on opaque track and reflection surfaces. Requires driver support.</string>
     <string name="disable_blur">Disable motion blur and depth of field</string>
-    <string name="fsr_blur">Enabling GSR 2 disables the blur patch to retain the scene’s temporal data.</string>
+    <string name="fsr_blur">Enabling FSR 3.1 disables the blur patch to retain the scene’s temporal data.</string>
     <string name="disable_haze">Disable heat haze</string>
     <string name="disable_fxaa">Disable the extra FXAA pass</string>
     <string name="disable_dust">Disable lens dust</string>
@@ -249,7 +249,7 @@
     <string name="group_geometry">Distant geometry</string>
     <string name="group_geometry_hint">Uses the original distant object culling to reduce rendering work.</string>
     <string name="group_photo_hint">Reduces photo mode processing and removes camera limits.</string>
-    <string name="group_fsr_hint">GSR 2 and FSR 3.1 keep the motion blur and depth of field passes.</string>
+    <string name="group_fsr_hint">FSR 3.1 keep the motion blur and depth of field passes.</string>
     <string name="screen_framing">Display framing</string>
     <string name="keep_aspect">Keep aspect ratio</string>
     <string name="keep_aspect_hint">Preserves the original image proportions.</string>
@@ -286,7 +286,7 @@
     <string name="open_github">Project GitHub</string>
     <string name="open_issues">Report an issue</string>
     <string name="about_licenses">Licenses</string>
-    <string name="about_license_details">GPL-2.0 or later. GSR 2: BSD-3-Clause. Unofficial project, not affiliated with the game owners.</string>
+    <string name="about_license_details">GPL-2.0 or later. Unofficial project, not affiliated with the game owners.</string>
     <string name="open_license">Project license</string>
     <string name="open_third_party">Third-party notices</string>
     <string name="open_link">Open link</string>

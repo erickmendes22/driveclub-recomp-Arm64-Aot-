@@ -52,6 +52,8 @@ int configure_performance(const std::string& prepared, jint fsr_mode) {
     static constexpr jint fsr_native_aa = 5;
     static constexpr const char* scales[] = {"native", "native", "quality", "balanced", "performance"};
     if (fsr_mode < 0 || fsr_mode > 8) return EINVAL;
+    // Map retired GSR mode IDs before configuring the native renderer.
+    if (fsr_mode > 0 && fsr_mode < fsr_native_aa) fsr_mode += fsr_native_aa - 1;
     const std::string path = prepared + "/work/prep/android-options.txt";
     FILE* file = std::fopen(path.c_str(), "rb");
     if (!file) return errno;
@@ -66,8 +68,8 @@ int configure_performance(const std::string& prepared, jint fsr_mode) {
         std::puts("GPU_TEMPORAL disabled: prepared profile removes motion blur and depth of field");
         fsr_mode = 0;
     }
-    const char* temporal = fsr_mode == 0 ? "off" : fsr_mode >= fsr_native_aa ? "fsr3" : "gsr2";
-    const int scale = fsr_mode >= fsr_native_aa ? fsr_mode - fsr_native_aa + 1 : fsr_mode;
+    const char* temporal = fsr_mode == 0 ? "off" : "fsr3";
+    const int scale = fsr_mode == 0 ? 0 : fsr_mode - fsr_native_aa + 1;
     if (setenv("BB_AA", temporal, 1) ||
         setenv("BB_AA_SCALE", scales[scale], 1) ||
         setenv("BB_UPSCALER", "none", 1) || setenv("BB_FRAME_GEN", "off", 1)) return errno;

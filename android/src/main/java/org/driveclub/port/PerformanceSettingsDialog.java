@@ -75,7 +75,7 @@ final class PerformanceSettingsDialog {
 
         PerformanceSettings.RenderOptions render = PerformanceSettings.readRenderOptions(activity);
         label(form, activity.getString(R.string.temporal_reconstruction), true);
-        Spinner fsr = spinner(form, PerformanceSettings.RenderOptions.fsrLabels(activity), render.fsrMode,
+        Spinner fsr = spinner(form, PerformanceSettings.RenderOptions.fsrLabels(activity), PerformanceSettings.RenderOptions.fsrSelection(render.fsrMode),
                 activity.getString(R.string.select_fsr));
         label(form, activity.getString(R.string.fsr_hint), false);
 
@@ -100,14 +100,14 @@ final class PerformanceSettingsDialog {
         internal.setEnabled(!render.fsrScalesScene());
         fsr.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
-                internal.setEnabled(!PerformanceSettings.RenderOptions.fsrScalesScene(position));
+                internal.setEnabled(!PerformanceSettings.RenderOptions.fsrScalesScene(PerformanceSettings.RenderOptions.fsrModeForSelection(position)));
             }
             @Override public void onNothingSelected(AdapterView<?> parent) {}
         });
         return new AlertDialog.Builder(activity).setTitle(R.string.graphics).setView(scroll)
                 .setNegativeButton(R.string.cancel, null)
                 .setPositiveButton(R.string.apply, (dialog, which) -> {
-                    int fsrMode = fsr.getSelectedItemPosition();
+                    int fsrMode = PerformanceSettings.RenderOptions.fsrModeForSelection(fsr.getSelectedItemPosition());
                     try {
                         PerformanceSettings.saveRenderOptions(activity,
                                 new PerformanceSettings.RenderOptions(vrs.isChecked(), fsrMode,

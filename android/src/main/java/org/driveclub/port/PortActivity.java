@@ -297,18 +297,6 @@ public final class PortActivity extends Activity {
         licenses.addView(text(getString(R.string.about_license_details), 14, MUTED, false));
         action(licenses, getString(R.string.open_license), () -> openProjectLink(PROJECT_URL + "/blob/android-balanced-perf/LICENSE"));
         action(licenses, getString(R.string.open_third_party), () -> openProjectLink(PROJECT_URL + "/blob/android-balanced-perf/packaging/release/THIRD_PARTY_NOTICES.txt"));
-        action(licenses, "Snapdragon GSR 2 · BSD-3-Clause", () -> {
-            try (java.io.InputStream input = getAssets().open("licenses/Snapdragon-GSR2.txt")) {
-                java.io.ByteArrayOutputStream buffer = new java.io.ByteArrayOutputStream();
-                byte[] block = new byte[4096]; int n;
-                while ((n = input.read(block)) != -1) buffer.write(block, 0, n);
-                TextView license = text(new String(buffer.toByteArray(), java.nio.charset.StandardCharsets.UTF_8), 13, WHITE, false);
-                license.setTextIsSelectable(true); inset(license, 16, 10);
-                ScrollView scroll = new ScrollView(this); scroll.addView(license);
-                new AlertDialog.Builder(this).setTitle("Snapdragon GSR 2").setView(scroll)
-                        .setPositiveButton(R.string.close, null).show();
-            } catch (IOException e) { notice(getString(R.string.about_licenses), e.getMessage()); }
-        });
     }
 
     private void body() {
@@ -353,7 +341,7 @@ public final class PortActivity extends Activity {
                     ? getString(R.string.fsr_frame_sizes, options.outputLabel())
                     : getString(R.string.frame_sizes, options.internalLabel(), options.outputLabel());
             performance.addView(text(options.frameLabel(this) + "\n" + resolution, 16, WHITE, true));
-            performance.addView(text(PerformanceSettings.RenderOptions.fsrLabels(this)[render.fsrMode], 14, MUTED, false));
+            performance.addView(text(PerformanceSettings.RenderOptions.fsrLabels(this)[PerformanceSettings.RenderOptions.fsrSelection(render.fsrMode)], 14, MUTED, false));
             Button configure = action(performance, getString(R.string.performance_options), () -> choosePerformance(false));
             configure.setContentDescription(getString(R.string.configure_graphics));
             sourceActions.add(configure);

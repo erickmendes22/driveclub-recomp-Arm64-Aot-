@@ -31,9 +31,6 @@ class Instance;
 class Scheduler;
 class Runtime;
 class DriveMotion;
-#ifdef __ANDROID__
-class DriveGsr2;
-#endif
 class CameraMotion;
 
 class DriveAA {
@@ -162,9 +159,6 @@ private:
     std::chrono::steady_clock::time_point last_frame{};
 
     FfxVkPortableUpscaleContext* context = nullptr;
-#ifdef __ANDROID__
-    std::unique_ptr<DriveGsr2> gsr2;
-#endif
     VideoCore::UniqueImage motion_image, result_image;
     vk::UniqueImageView motion_view, result_view;
     /// DLSS writes here when the result is sharpened into result_image afterwards.

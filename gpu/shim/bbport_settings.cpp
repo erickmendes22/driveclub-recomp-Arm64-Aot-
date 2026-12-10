@@ -69,10 +69,12 @@ void Set(Values& v, const std::string& key, const std::string& value) {
             }
         }
     } else if (key == "aa") {
-        for (int a = 0; a < AaCount; ++a) {
-#ifndef __ANDROID__
-            if (a == AaGsr2) continue;
+#ifdef __ANDROID__
+        // Accept legacy configs but never select the retired GSR backend.
+        if (value == "gsr2") { v.aa_mode = AaFsr3; return; }
 #endif
+        for (int a = 0; a < AaCount; ++a) {
+            if (a == AaGsr2) continue;
             if (value == AaName(a)) {
                 v.aa_mode = a;
             }
