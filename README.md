@@ -2,7 +2,7 @@
 
 Android port of **Driveclub (PS4), version 1.28**, featuring a **native Android/Bionic runtime**, **local ARM64 AOT recompilation** and **Vulkan rendering**.
 
-**Version 0.1.0 · build 103 (ARM64 AOT)**
+**Version 0.1.0 · ARM64 AOT**
 
 [Downloads / Releases](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/releases) · [Release source](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/tree/1d1ab4c541e59cfedd56e2ebd6ac465c98c41329) · [Android development branch](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/tree/android-balanced-perf) · [Release notes](RELEASE_NOTES.md)
 
@@ -47,7 +47,7 @@ The dimensions above follow the render-size alignment in the [Android FSR tests]
 
 Japanese, English (US and UK), French, Spanish (Spain and Latin America), German, Italian, Dutch, Portuguese (Brazil and Portugal), Russian, Korean, Traditional and Simplified Chinese, Finnish, Swedish, Danish, Norwegian, Polish and Turkish.
 
-**Automatic** follows the Android language, with English as the fallback for unsupported system languages. The same selection applies to the guest game at its next start. Game text availability depends on the installed game data; if the requested language is missing, the runtime tries compatible alternatives. Build 103 expands the main interface translations; some secondary strings still use English or retain their existing translations. Translation coverage is not yet complete in every language.
+**Automatic** follows the Android language, with English as the fallback for unsupported system languages. The same selection applies to the guest game at its next start. Game text availability depends on the installed game data; if the requested language is missing, the runtime tries compatible alternatives. This release expands the main interface translations; some secondary strings still use English or retain their existing translations. Translation coverage is not yet complete in every language.
 
 ## Requirements
 
@@ -95,7 +95,7 @@ See the [AOT source provenance](https://github.com/erickmendes22/driveclub-recom
 
 When reporting an issue, include the Android version, device/GPU, selected driver, game version, build number, graphics settings and exported logs. For a visual defect, also include the graphics diagnostic capture if available.
 
-[Android AOT build documentation](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/blob/1d1ab4c541e59cfedd56e2ebd6ac465c98c41329/docs/android-aot.md) · [Build 103 CI verification](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/actions/runs/48463705531) · [Original desktop documentation](README.pc.md)
+[Android AOT build documentation](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/blob/1d1ab4c541e59cfedd56e2ebd6ac465c98c41329/docs/android-aot.md) · [Android CI verification](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/actions/runs/48463705531) · [Original desktop documentation](README.pc.md)
 
 ## License
 

@@ -1,4 +1,4 @@
-# Driveclub — Daedalus Android v0.1.0 (Build 103)
+# Driveclub — Daedalus Android v0.1.0
 
 This release introduces the Android/Bionic port of Driveclub 1.28 with local ARM64 AOT recompilation and native Vulkan rendering.
 
@@ -17,7 +17,7 @@ This release introduces the Android/Bionic port of Driveclub 1.28 with local ARM
 
 Android 11+, ARM64 (ARMv8.2-compatible), 4 KB memory pages, compatible Vulkan GPU and your own Driveclub 1.28 game files.
 
-**Note:** This is an experimental Android release. Performance and game compatibility vary by device and driver. Some translations are still incomplete. GPU utilization may be estimated when a direct measurement is unavailable. Build 103 reuses the verified native libraries and assets from build 102 without rebuilding the runtime; on-device validation remains necessary.
+**Note:** This is an experimental Android release. Performance and game compatibility vary by device and driver. Some translations are still incomplete. GPU utilization may be estimated when a direct measurement is unavailable. This release reuses the previously verified native libraries and assets without rebuilding the runtime; on-device validation remains necessary.
 
 ### Credits & References
 

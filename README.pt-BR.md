@@ -2,7 +2,7 @@
 
 Port Android de **Driveclub (PS4), versão 1.28**, com **runtime Android/Bionic nativo**, **recompilação ARM64 AOT local** e **renderização Vulkan**.
 
-**Versão 0.1.0 · build 103 (ARM64 AOT)**
+**Versão 0.1.0 · ARM64 AOT**
 
 [Downloads / Releases](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/releases) · [Código-fonte da versão](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/tree/1d1ab4c541e59cfedd56e2ebd6ac465c98c41329) · [Branch Android](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/tree/android-balanced-perf) · [Notas da versão](RELEASE_NOTES.md)
 
@@ -47,7 +47,7 @@ As dimensões seguem o alinhamento validado nos [testes de resolução do FSR](h
 
 Japonês, inglês (EUA e Reino Unido), francês, espanhol (Espanha e América Latina), alemão, italiano, neerlandês, português (Brasil e Portugal), russo, coreano, chinês tradicional e simplificado, finlandês, sueco, dinamarquês, norueguês, polonês e turco.
 
-O modo automático acompanha o idioma do Android e utiliza inglês para idiomas não suportados. A mesma seleção vale para o jogo na próxima abertura; os textos dependem dos arquivos instalados, com alternativas caso o idioma escolhido não esteja disponível. A build 103 amplia a tradução dos menus principais, mas textos secundários ainda podem permanecer em inglês ou na tradução anterior.
+O modo automático acompanha o idioma do Android e utiliza inglês para idiomas não suportados. A mesma seleção vale para o jogo na próxima abertura; os textos dependem dos arquivos instalados, com alternativas caso o idioma escolhido não esteja disponível. Esta versão amplia a tradução dos menus principais, mas textos secundários ainda podem permanecer em inglês ou na tradução anterior.
 
 ## Requisitos
 
@@ -95,7 +95,7 @@ Consulte a [documentação AOT](https://github.com/erickmendes22/driveclub-recom
 
 Informe aparelho, Android, GPU, driver, versão do jogo, número da build, opções gráficas e logs exportados. Em caso de defeito visual, envie também o diagnóstico gráfico, quando disponível.
 
-[Instruções de build Android](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/blob/1d1ab4c541e59cfedd56e2ebd6ac465c98c41329/docs/android-aot.md) · [Validação CI da build 103](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/actions/runs/48463705531) · [Documentação original de PC](README.pc.md)
+[Instruções de build Android](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/blob/1d1ab4c541e59cfedd56e2ebd6ac465c98c41329/docs/android-aot.md) · [Validação CI do Android](https://github.com/erickmendes22/driveclub-recomp-Arm64-Aot-/actions/runs/48463705531) · [Documentação original de PC](README.pc.md)
 
 ## Licença
 
