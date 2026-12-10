@@ -2897,9 +2897,9 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
 
 #ifdef __ANDROID__
     // Only the two observed variants whose sole effect is a write to the
-    // color image can be replaced by the upscale path's full-color copy.
+    // color image can be replaced by the FSR experiment's full-color copy.
+    // The normal GSR 2 path still runs the guest dispatch before forwarding color.
     const bool replaceable_temporal = upscaler_temporal && main_temporal &&
-        // GSR 2 uses the game's TAA as its reference during composition.
         BbSettings::Get().aa_mode != BbSettings::AaGsr2 &&
         BbSettings::Get().upscaler.load(std::memory_order_relaxed) == BbSettings::UpscalerFsr3 &&
         !trace_temporal && !temporal_test && !FrameCapture::Active() &&

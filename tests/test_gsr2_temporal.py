@@ -28,19 +28,25 @@ for w,h,ow,oh in ((640,360,1280,720),(856,480,1280,720),
         prev = (x-.5*mv[0],y+.5*mv[1])
         assert math.isclose(prev[0],x+8/w,abs_tol=1e-9)
         assert math.isclose(prev[1],y-3/h,abs_tol=1e-9)
-# The Android path must preserve the game's TAA and not inject jitter by default.
-assert "if (copy_only && preserve_guest_temporal)" in cpp
-assert "if (!preserve_guest_temporal)" in cpp
-assert "Reconstruct(preserve_guest_temporal ? output_id : color_id," in cpp
-assert "? 0.0f : 1.0f / factor;" in cpp
+# Scaled GSR 2 takes the same pre-TAA color and jitter as FSR 3.1.
+# Native AA retains the guest-filtered color and no extra jitter.
+on_taa = cpp.split("bool DriveAA::OnTaa(", 1)[1].split("bool DriveAA::WantsComposite", 1)[0]
+assert "Reconstruct(use_gsr2 ? output_id : color_id," in on_taa
+copy_begin = on_taa.index("scheduler.EndRendering();")
+copy_end = on_taa.index("late_pending = true;")
+assert "if (!use_gsr2)" not in on_taa
+assert "cmdbuf.copyImage(source" in on_taa[copy_begin:copy_end]
+assert "late_forwarded_color = output_id;" in on_taa[copy_end:]
+assert "mode == BbSettings::AaGsr2 && !Upscaling()" in cpp
+assert "native_gsr2 ? 0.0f : 1.0f / factor;" in cpp
 assert "texelFetch(InputVelocity, nearestPixel, 0)" in convert
 assert "if (d > maxC)" in convert
 assert "sameCamera" not in up.replace("bSameCamera", "")
 assert "smoothstep(0.005, 0.08, disagreement)" in up
 assert "reconstructionWeight > 1e-4" in up
 assert "shader_hash != 0xcf007151" in cpp
-assert "TryGetImage(late_temporal_color, late_temporal_uid)" in cpp
-assert "if (preserve_guest_temporal && late_pending) reset = true" in cpp
+assert "TryGetImage(late_forwarded_color, late_forwarded_uid)" in cpp
+assert "if (use_gsr2 && late_pending) reset = true" in cpp
 assert "texelFetch(TemporalReference, pixel, 0)" in convert
 assert "depthclip = max(depthclip, reactive)" in convert
 assert "if (useHistory) History = FetchHistory(PrevUV, depthfactor)" in up

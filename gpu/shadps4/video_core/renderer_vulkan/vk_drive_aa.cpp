@@ -637,14 +637,11 @@ void DriveAA::NextFrame() {
         }
         return env && *env ? float(std::atof(env)) : -1.0f;
     }();
-    // Android GSR2 consumes the game's own temporally filtered scene. Its
-    // lighting/depth reconstruction does not know about a host viewport shift.
-    // A second, host-only Halton offset moves silhouettes and screen-space
-    // effects without moving their sampling positions. Keep the original
-    // game's sampling grid by default; the debug override remains available.
+    // Scaled GSR 2 uses the same scene sampling grid as FSR 3.1. The native
+    // AA mode still consumes the already filtered color at the original size.
 #ifdef __ANDROID__
-    const float default_jitter = BbSettings::Get().aa_mode == BbSettings::AaGsr2
-                                     ? 0.0f : 1.0f / factor;
+    const bool native_gsr2 = mode == BbSettings::AaGsr2 && !Upscaling();
+    const float default_jitter = native_gsr2 ? 0.0f : 1.0f / factor;
 #else
     const float default_jitter = 1.0f / factor;
 #endif
@@ -997,15 +994,10 @@ bool DriveAA::OnTaa(VideoCore::ImageId color_id, VideoCore::ImageId depth_id,
                    const DcInputs* dc_inputs, bool copy_only) {
     static int reported = 0;
 #ifdef __ANDROID__
-    const bool preserve_guest_temporal = BbSettings::Get().aa_mode == BbSettings::AaGsr2;
+    const bool use_gsr2 = BbSettings::Get().aa_mode == BbSettings::AaGsr2;
 #else
-    constexpr bool preserve_guest_temporal = false;
+    constexpr bool use_gsr2 = false;
 #endif
-    // GSR2 is an additional temporal reconstruction, not a replacement for
-    // the game's TAA and associated lighting history.
-    if (copy_only && preserve_guest_temporal) {
-        return false;
-    }
     const auto skip = [&](const char* why) {
         if (!copy_only) {
             reset = true;
@@ -1017,7 +1009,7 @@ bool DriveAA::OnTaa(VideoCore::ImageId color_id, VideoCore::ImageId depth_id,
     };
     const auto begin_temporal = [&] {
 #ifdef __ANDROID__
-        if (preserve_guest_temporal && late_pending) reset = true;
+        if (use_gsr2 && late_pending) reset = true;
 #endif
         late_pending = false;
         redirect_valid = false;
@@ -1049,20 +1041,25 @@ bool DriveAA::OnTaa(VideoCore::ImageId color_id, VideoCore::ImageId depth_id,
     const u32 display_w = BbFrame::output_w.load(std::memory_order_relaxed);
     const u32 display_h = BbFrame::output_h.load(std::memory_order_relaxed);
     const bool forward = Upscaling() && display_w > w && display_h > h;
-    if (copy_only) {
+    if (copy_only && (!forward || !dc_inputs)) {
+        return false;
+    }
+    if (forward && (copy_only || use_gsr2)) {
         const auto single_plane = [](const auto& image) {
             return image.info.size.depth == 1 && image.info.num_samples == 1 &&
                    image.info.resources.levels == 1 && image.info.resources.layers == 1 &&
                    image.aspect_mask == vk::ImageAspectFlagBits::eColor &&
                    image.backing->image.image_ci.imageType == vk::ImageType::e2D;
         };
-        if (!forward || !dc_inputs || !w || !h || color.GetImage() == output.GetImage() ||
+        if (!w || !h || color.GetImage() == output.GetImage() ||
             !single_plane(color) || !single_plane(output) ||
             color.backing->image.image_ci.format != output.backing->image.image_ci.format ||
             !(color.usage_flags & vk::ImageUsageFlagBits::eTransferSrc) ||
             !(output.usage_flags & vk::ImageUsageFlagBits::eTransferDst)) {
-            return false;
+            return skip("incompatible color images for temporal forwarding");
         }
+    }
+    if (copy_only) {
         begin_temporal();
     }
     if (dc_inputs) {
@@ -1076,52 +1073,44 @@ bool DriveAA::OnTaa(VideoCore::ImageId color_id, VideoCore::ImageId depth_id,
     }
     if (!forward) {
         // At the render size: the reconstructed picture replaces the pass's result.
-        Reconstruct(preserve_guest_temporal ? output_id : color_id,
-                    depth_id, output_id, jitter, false);
+        Reconstruct(use_gsr2 ? output_id : color_id, depth_id, output_id, jitter, false);
         return false;
     }
-    // Preserve the original game TAA output on Android. Later passes and
-    // the final GSR2 composite must read that filtered result, not a copy of
-    // the unresolved input. Other upscalers retain their existing path.
-    if (!preserve_guest_temporal) {
-        // Upscaling: the passes after this one (transparents, bloom, motion blur and depth of field)
-        // draw at the render size, and the picture only reaches the output size when the game scales
-        // it into its display buffer. Leave its auxiliary temporal outputs in place and forward
-        // the jittered scene color through the main output to the later passes.
-        scheduler.EndRendering();
-        runtime.Transit(&color, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eCopy,
-                        vk::AccessFlagBits2::eTransferRead);
-        runtime.Transit(&output, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eCopy,
-                        vk::AccessFlagBits2::eTransferWrite);
-        runtime.FlushImageBarriers();
-        scheduler.Record([source = color.GetImage(), destination = output.GetImage(), w, h](
-                             vk::CommandBuffer cmdbuf) {
-            const vk::ImageCopy region{
-                .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-                .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-                .extent = {w, h, 1},
-            };
-            cmdbuf.copyImage(source, vk::ImageLayout::eGeneral, destination,
-                             vk::ImageLayout::eGeneral, region);
-            const vk::ImageMemoryBarrier2 copied{
-                .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
-                .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
-                .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-                .dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
-                .oldLayout = vk::ImageLayout::eGeneral,
-                .newLayout = vk::ImageLayout::eGeneral,
-                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .image = destination,
-                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
-            };
-            cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &copied});
-        });
-    }
+    // Forward jittered pre-TAA color through the game's primary temporal output.
+    // The following effects then feed 0x9eff1777 from the same path for both upscalers.
+    scheduler.EndRendering();
+    runtime.Transit(&color, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eCopy,
+                    vk::AccessFlagBits2::eTransferRead);
+    runtime.Transit(&output, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eCopy,
+                    vk::AccessFlagBits2::eTransferWrite);
+    runtime.FlushImageBarriers();
+    scheduler.Record([source = color.GetImage(), destination = output.GetImage(), w, h](
+                         vk::CommandBuffer cmdbuf) {
+        const vk::ImageCopy region{
+            .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+            .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+            .extent = {w, h, 1},
+        };
+        cmdbuf.copyImage(source, vk::ImageLayout::eGeneral, destination,
+                         vk::ImageLayout::eGeneral, region);
+        const vk::ImageMemoryBarrier2 copied{
+            .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
+            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
+            .oldLayout = vk::ImageLayout::eGeneral,
+            .newLayout = vk::ImageLayout::eGeneral,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = destination,
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+        };
+        cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &copied});
+    });
     late_pending = true;
 #ifdef __ANDROID__
-    late_temporal_color = output_id;
-    late_temporal_uid = output.image_uid;
+    late_forwarded_color = output_id;
+    late_forwarded_uid = output.image_uid;
 #endif
     late_depth = depth_id;
     late_jitter = jitter;  // the jitter the scene was drawn with (NextFrame moves on before the composite)
@@ -1238,8 +1227,8 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
     runtime.Transit(&color, vk::ImageLayout::eGeneral, color_stages, color_access);
 #ifdef __ANDROID__
     vk::ImageView reference_view = color_view;
-    if (upscale && late_temporal_color) {
-        auto* reference = texture_cache.TryGetImage(late_temporal_color, late_temporal_uid);
+    if (upscale && gsr2 && late_forwarded_color) {
+        auto* reference = texture_cache.TryGetImage(late_forwarded_color, late_forwarded_uid);
         if (reference && reference->GetImage() != color.GetImage() &&
             reference->info.size == color.info.size && reference->info.num_samples == 1 &&
             reference->info.pixel_format == color_format &&
@@ -1605,7 +1594,8 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
             if (can_read_color) {
                 fsr_capture->Read(CaptureStage::FsrInput, instance, scheduler, cmdbuf, color.GetImage(),
                                   vk::ImageLayout::eGeneral, color_format, {w, h},
-                                  "GSR 2 color before reconstruction");
+                                  upscale ? "GSR 2 scene after effects (pre-TAA color forwarded)"
+                                          : "GSR 2 native AA input (guest TAA color)");
                 barrier(color.GetImage(), vk::ImageLayout::eGeneral,
                         vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead,
                         vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
@@ -1635,10 +1625,12 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
                     vk::AccessFlagBits2::eTransferRead, all, rw);
         }
         if (upscale_frame_id == 0) {
-            std::printf("GPU_GSR2 recorded render=%ux%u output=%ux%u motion=%s stage=%s reference=%s\n",
+            std::printf("GPU_GSR2 recorded render=%ux%u output=%ux%u motion=%s stage=%s "
+                        "post_input=%s reference=%s jitter=(%.4f,%.4f)\n",
                         w, h, ow, oh, has_dc_inputs ? "game-temporal" : "camera",
-                        upscale ? "scene-composite" : "native-aa",
-                        reference_view != color_view ? "guest-taa" : "same-scene");
+                        upscale ? "scene-composite" : "native-aa", upscale ? "pre-taa" : "guest-taa",
+                        reference_view != color_view ? "forwarded-color" : "same-scene",
+                        frame_jitter[0], frame_jitter[1]);
         }
         dispatched = true;
 #endif
