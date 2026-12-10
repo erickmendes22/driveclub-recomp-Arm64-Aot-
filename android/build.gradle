@@ -9,6 +9,10 @@ if (!(cpuBackend in ['fex', 'aot', 'launcher'])) throw new GradleException("Unkn
 if (cpuBackend == 'launcher' && targetAbi == 'arm64-v8a')
     throw new GradleException('Launcher-only mode is for the x86_64 emulator')
 def aotEnabled = cpuBackend == 'aot'
+def reusePath = providers.gradleProperty('driveclubReuseDir').orNull
+def reused = reusePath == null ? null : file(reusePath)
+if (reused != null && (!aotEnabled || !new File(reused, 'lib/arm64-v8a/libdriveclub_game.so').isFile()))
+    throw new GradleException('Invalid prebuilt ARM64 runtime directory')
 if (aotEnabled && targetAbi != 'arm64-v8a')
     throw new GradleException("Driveclub AOT requires arm64-v8a")
 
@@ -35,13 +39,13 @@ android {
         manifestPlaceholders = [driveclubLabel: 'Daedalus Driveclub']
         minSdk 30
         targetSdk 35
-        versionCode 102
+        versionCode 103
         versionName '0.1.0'
         testInstrumentationRunner 'android.test.InstrumentationTestRunner'
         buildConfigField 'boolean', 'GAME_RUNTIME', (targetAbi == 'arm64-v8a').toString()
         buildConfigField 'boolean', 'CPU_AOT', aotEnabled.toString()
         buildConfigField 'boolean', 'PGO_CAPTURE', (pgoMode == 'generate').toString()
-        externalNativeBuild { cmake {
+        if (reused == null) externalNativeBuild { cmake {
             arguments '-DANDROID_STL=c++_shared', '-DCMAKE_BUILD_TYPE=Release',
                       "-DDRIVECLUB_ANDROID_AOT=${aotEnabled ? 'ON' : 'OFF'}",
                       "-DDRIVECLUB_ANDROID_PGO=${pgoMode}",
@@ -49,7 +53,7 @@ android {
         } }
         ndk { abiFilters targetAbi }
     }
-    externalNativeBuild {
+    if (reused == null) externalNativeBuild {
         cmake {
             path file('CMakeLists.txt')
             version '3.31.6'
@@ -67,6 +71,11 @@ def artwork = tasks.register('prepareLauncherArtwork', Sync) {
 android.sourceSets.main.res.srcDir(layout.buildDirectory.dir('generated/launcherArt'))
 tasks.named('preBuild').configure { dependsOn artwork }
 
+if (reused != null) {
+    android.sourceSets.main.assets.setSrcDirs([new File(reused, 'assets')])
+    android.sourceSets.main.jniLibs.setSrcDirs([new File(reused, 'lib')])
+    android.packaging.jniLibs.keepDebugSymbols.add('**/*.so')
+} else {
 android.sourceSets.main.assets.srcDir('../patches')
 android.sourceSets.main.assets.srcDir('../out/android-driver/assets')
 android.sourceSets.androidTest.assets.srcDir('../out/pkg-fixtures')
@@ -80,4 +89,6 @@ if (aotEnabled) {
                 throw new GradleException('Run android/tools/stage-aot-compiler.sh before assembling Driveclub AOT')
         }
     }
+}
+
 }

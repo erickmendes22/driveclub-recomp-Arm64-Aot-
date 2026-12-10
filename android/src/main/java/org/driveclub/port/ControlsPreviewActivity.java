@@ -118,8 +118,7 @@ public final class ControlsPreviewActivity extends Activity {
 
     private void updateHudButton() {
         int mode = performanceHud.getMode();
-        hudToggle.setContentDescription("Indicador " + PerformanceSettings.hudLabel(mode)
-                + "; toque para " + PerformanceSettings.hudLabel((mode + 1) % 3).toLowerCase(Locale.ROOT));
+        hudToggle.setContentDescription(getString(R.string.hud_change_accessibility, getString(mode == 0 ? R.string.compact : mode == 1 ? R.string.detailed : R.string.hidden), getString(mode == 0 ? R.string.detailed : mode == 1 ? R.string.hidden : R.string.compact).toLowerCase(getResources().getConfiguration().getLocales().get(0))));
     }
 
     private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }

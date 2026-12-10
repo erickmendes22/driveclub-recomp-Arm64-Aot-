@@ -93,7 +93,7 @@ public final class RacingControls extends View {
         super(context);
         setFocusable(true);
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
-        setContentDescription("Controles de Driveclub na tela");
+        setContentDescription(getContext().getString(R.string.touch_accessibility));
         accessibility=(AccessibilityManager)context.getSystemService(Context.ACCESSIBILITY_SERVICE);
     }
     public void setListener(Listener listener) { this.listener=listener; if (listener!=null) listener.onInput(state); }
@@ -112,7 +112,7 @@ public final class RacingControls extends View {
         if (menu==visible) return;
         menu=visible; releaseAll(); rebuild();
         sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED);
-        announceForAccessibility(menu ? "Botões de menu" : "Controles de corrida");
+        announceForAccessibility(menu ? getContext().getString(R.string.touch_menu) : getContext().getString(R.string.touch_race));
     }
     public void releaseAll() {
         wheelPointer = -1;
@@ -181,52 +181,52 @@ public final class RacingControls extends View {
         // The hit targets are deliberately larger than the visible icons. A light
         // control on an edge must still be easy to find with a thumb while driving.
         add(MODE,0,
-                menu?"Mostrar controles de corrida":"Mostrar botões de menu",w-m-48*u,m,48*u,48*u,false);
-        add(PAUSE,0x8,"Pausar (Options)",w-m-104*u,m,48*u,48*u,false);
+                menu?getContext().getString(R.string.touch_show_race):getContext().getString(R.string.touch_show_menu),w-m-48*u,m,48*u,48*u,false);
+        add(PAUSE,0x8,getContext().getString(R.string.touch_pause),w-m-104*u,m,48*u,48*u,false);
         if (menu || editingWheel || drivingMethod == PlayOverlaySettings.WHEEL) {
             PointF center = wheelCenter();
             float radius = 52 * u;
             float x = clamp(center.x*w, m+radius, w*.46f-radius) - radius;
             float y = clamp(center.y*h, 53*u+radius, h-m-radius) - radius;
-            add(LEFT,0,"Direção analógica; deslize o volante para virar",
+            add(LEFT,0,getContext().getString(R.string.touch_steer),
                     menu ? m : x,menu ? h-m-104*u : y,104*u,104*u,true);
         } else if (drivingMethod == PlayOverlaySettings.ARROWS) {
-            add(TURN_LEFT,0,"Virar à esquerda",m+8*u,h-m-64*u,60*u,58*u,false);
-            add(TURN_RIGHT,0,"Virar à direita",m+76*u,h-m-64*u,60*u,58*u,false);
+            add(TURN_LEFT,0,getContext().getString(R.string.touch_left),m+8*u,h-m-64*u,60*u,58*u,false);
+            add(TURN_RIGHT,0,getContext().getString(R.string.touch_right),m+76*u,h-m-64*u,60*u,58*u,false);
         } else {
-            add(CENTER_TILT,0,"Recentrar direção por inclinação",m+4*u,h-m-54*u,54*u,48*u,false);
+            add(CENTER_TILT,0,getContext().getString(R.string.touch_center),m+4*u,h-m-54*u,54*u,48*u,false);
         }
         if (!menu) {
             // Reserve the bottom of the game image for its speedometer. Only the
             // pedal itself is painted; there is no large panel behind these targets.
-            add(GAS,0x200,"Acelerar (R2); segure e deslize para baixo para dosar",
+            add(GAS,0x200,getContext().getString(R.string.touch_gas),
                     w-m-68*u,h-m-116*u,68*u,104*u,false);
-            add(BRAKE,0x100,"Frear (L2); segure e deslize para baixo para dosar",
+            add(BRAKE,0x100,getContext().getString(R.string.touch_brake),
                     w-m-128*u,h-m-91*u,52*u,79*u,false);
             float row=h-m-180*u;
             // Use the same left touchpad press as the desktop R key.
             add(RESET_TRACK,0x100000,getContext().getString(R.string.reset_track),
                     w-m-160*u,row-43*u,48*u,48*u,false);
-            add(HANDBRAKE,0x2000,"Freio de mão (Círculo)",
+            add(HANDBRAKE,0x2000,getContext().getString(R.string.touch_handbrake),
                     w-m-162*u,row+15*u,48*u,48*u,false);
-            add(CAMERA,0x800,"Trocar câmera (R1)",
+            add(CAMERA,0x800,getContext().getString(R.string.touch_camera),
                     w-m-106*u,row,48*u,48*u,false);
-            add(RIGHT,0,"Olhar ao redor; segure e arraste",
+            add(RIGHT,0,getContext().getString(R.string.touch_look),
                     w-m-48*u,row,48*u,48*u,false);
         } else {
             float x=m+198*u,y=h-m-112*u,s=42*u,g=4*u;
-            add(UP,0x10,"Direcional para cima",x,y-s-g,s,s,false);
-            add(DOWN,0x40,"Direcional para baixo",x,y+s+g,s,s,false);
-            add(DPAD_LEFT,0x80,"Direcional esquerdo",x-s-g,y,s,s,false);
-            add(DPAD_RIGHT,0x20,"Direcional direito",x+s+g,y,s,s,false);
+            add(UP,0x10,getContext().getString(R.string.touch_up),x,y-s-g,s,s,false);
+            add(DOWN,0x40,getContext().getString(R.string.touch_down),x,y+s+g,s,s,false);
+            add(DPAD_LEFT,0x80,getContext().getString(R.string.touch_dpad_left),x-s-g,y,s,s,false);
+            add(DPAD_RIGHT,0x20,getContext().getString(R.string.touch_dpad_right),x+s+g,y,s,s,false);
             float cx=w-m-94*u,cy=h-m-100*u,r=27*u,d=60*u;
-            add(CROSS,0x4000,"Confirmar (Cruz)",cx-r,cy+d-r,2*r,2*r,true);
-            add(CIRCLE,0x2000,"Voltar (Círculo)",cx+d-r,cy-r,2*r,2*r,true);
-            add(SQUARE,0x8000,"Quadrado",cx-d-r,cy-r,2*r,2*r,true);
-            add(TRIANGLE,0x1000,"Triângulo",cx-r,cy-d-r,2*r,2*r,true);
+            add(CROSS,0x4000,getContext().getString(R.string.touch_confirm),cx-r,cy+d-r,2*r,2*r,true);
+            add(CIRCLE,0x2000,getContext().getString(R.string.touch_back),cx+d-r,cy-r,2*r,2*r,true);
+            add(SQUARE,0x8000,getContext().getString(R.string.touch_square),cx-d-r,cy-r,2*r,2*r,true);
+            add(TRIANGLE,0x1000,getContext().getString(R.string.touch_triangle),cx-r,cy-d-r,2*r,2*r,true);
             add(L1,0x400,"L1",w/2-76*u,h-m-66*u,60*u,42*u,false);
             add(R1,0x800,"R1",w/2+16*u,h-m-66*u,60*u,42*u,false);
-            add(TOUCHPAD,0x100000,"Pressionar touchpad",w/2-62*u,h-m-120*u,124*u,40*u,false);
+            add(TOUCHPAD,0x100000,getContext().getString(R.string.touch_touchpad),w/2-62*u,h-m-120*u,124*u,40*u,false);
         }
         invalidate();
     }

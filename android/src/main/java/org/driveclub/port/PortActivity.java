@@ -364,8 +364,7 @@ public final class PortActivity extends Activity {
                 directLaunchPending = false;
                 AppLanguage.show(this);
             }));
-            language.addView(text(GameLanguage.label(this, GameLanguage.preference(this)), 14, MUTED, false));
-            sourceActions.add(action(language, getString(R.string.choose_language), this::chooseGameLanguage));
+            language.addView(text(getString(R.string.unified_language_hint), 14, MUTED, false));
             LinearLayout saves = card(getString(R.string.saves));
             sourceActions.add(action(saves, getString(R.string.export_saves), () -> chooseSaveBackup(false)));
             sourceActions.add(action(saves, getString(R.string.import_saves), () -> chooseSaveBackup(true)));
@@ -639,7 +638,7 @@ public final class PortActivity extends Activity {
                 log.write("Vulkan", "Consultando dispositivos com " + label);
                 result = probeGraphics();
             } catch (IOException | RuntimeException | LinkageError e) {
-                result = "Não foi possível iniciar o driver selecionado: " + e.getMessage();
+                result = getString(R.string.driver_start_failure, e.getMessage());
             }
             log.write("Vulkan", label + ": " + result);
             String value = result;
@@ -697,49 +696,49 @@ public final class PortActivity extends Activity {
                     .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
                     .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), IMPORT_DRIVER);
         } catch (RuntimeException error) {
-            String message = "Não foi possível abrir o seletor de arquivos: " + error.getMessage();
+            String message = getString(R.string.picker_failure, error.getMessage());
             log.write("Driver", message);
             showDriverError(message);
         }
     }
 
     private void importDriver(Uri uri) {
-        driverTask("Importando e verificando o pacote do driver…",
+        driverTask(getString(R.string.driver_importing),
                 () -> DriverManager.importDriver(this, uri, log), driver -> showDriver(driver, true));
     }
 
     private void showDriver(DriverManager.Driver driver, boolean importedNow) {
         StringBuilder description = new StringBuilder(driver.name);
-        if (driver.version != null && !driver.version.isEmpty()) description.append("\nVersão: ").append(driver.version);
-        if (driver.author != null && !driver.author.isEmpty()) description.append("\nAutor: ").append(driver.author);
+        if (driver.version != null && !driver.version.isEmpty()) description.append("\n").append(getString(R.string.driver_version, driver.version));
+        if (driver.author != null && !driver.author.isEmpty()) description.append("\n").append(getString(R.string.driver_author, driver.author));
         if (driver.description != null && !driver.description.isEmpty()) description.append("\n\n").append(driver.description);
         if (!driver.available) description.append("\n\n").append(driver.unavailableReason);
-        else description.append(importedNow ? "\n\nDriver adicionado. Selecione Usar driver para ativá-lo."
-                : "\n\nA seleção será usada na próxima abertura do jogo.");
+        else description.append(importedNow ? "\n\n" + getString(R.string.driver_added_hint)
+                : "\n\n" + getString(R.string.driver_next));
         AlertDialog.Builder dialog = new AlertDialog.Builder(this)
-                .setTitle(importedNow ? getString(R.string.driver_added) : "Driver Vulkan")
+                .setTitle(importedNow ? getString(R.string.driver_added) : getString(R.string.driver_list))
                 .setMessage(description.toString()).setNegativeButton(getString(R.string.close), null);
         if (driver.available) dialog.setPositiveButton(getString(R.string.use_driver), (value, which) ->
-                driverTask("Validando o driver neste aparelho…", () -> {
+                driverTask(getString(R.string.driver_validating), () -> {
                     DriverManager.activate(this, driver.id, log);
                     return driver;
                 }, activated -> {
                     selectedDriverName = activated.name;
                     queryGraphics();
                     if (system) body();
-                    Toast.makeText(this, "Driver selecionado: " + activated.name, Toast.LENGTH_LONG).show();
+                    Toast.makeText(this, getString(R.string.selected_driver, activated.name), Toast.LENGTH_LONG).show();
                 }));
         if (driver.imported) dialog.setNeutralButton(getString(R.string.remove), (value, which) ->
-                new AlertDialog.Builder(this).setTitle("Remover driver?")
-                        .setMessage("Remover " + driver.name + " do aplicativo? Se estiver selecionado, o driver padrão será restaurado.")
+                new AlertDialog.Builder(this).setTitle(getString(R.string.driver_remove_question))
+                        .setMessage(getString(R.string.driver_remove_message, driver.name))
                         .setNegativeButton(getString(R.string.cancel), null).setPositiveButton(getString(R.string.remove), (confirm, button) ->
-                                driverTask("Removendo o driver…", () -> {
+                                driverTask(getString(R.string.driver_removing), () -> {
                                     DriverManager.remove(this, driver.id, log);
                                     return driver.name;
                                 }, name -> {
                                     queryGraphics();
                                     if (system) body();
-                                    Toast.makeText(this, "Driver removido: " + name, Toast.LENGTH_LONG).show();
+                                    Toast.makeText(this, getString(R.string.driver_removed, name), Toast.LENGTH_LONG).show();
                                 })).show());
         dialog.show();
     }
@@ -759,7 +758,7 @@ public final class PortActivity extends Activity {
             String failure = null;
             try { result = task.run(); }
             catch (IOException | RuntimeException | LinkageError error) {
-                failure = error.getMessage() == null ? "Não foi possível concluir a operação do driver." : error.getMessage();
+                failure = error.getMessage() == null ? getString(R.string.driver_operation_failure) : error.getMessage();
                 log.write("Driver", failure);
             }
             T value = result;
@@ -805,35 +804,12 @@ public final class PortActivity extends Activity {
                 });
     }
 
-    private void chooseGameLanguage() {
-        Uri base = library.folder(GameLibrary.BASE);
-        if (base == null) {
-            GameLanguage.show(this, null, this::body);
-            return;
-        }
-        Uri update = library.effectiveUpdate();
-        worker.execute(() -> {
-            java.util.List<Integer> options = null;
-            try (RuntimeFiles content = new RuntimeFiles(this, base, update)) {
-                options = GameLanguage.installed(content);
-            } catch (IOException | RuntimeException e) {
-                log.write("Idioma", "Lista da instalação indisponível: " + e.getMessage());
-            }
-            java.util.List<Integer> installed = options;
-            runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed() || !system || !library.matches(base, update)) return;
-                if (installed == null)
-                    Toast.makeText(this, getString(R.string.languages_next), Toast.LENGTH_LONG).show();
-                GameLanguage.show(this, installed, this::body);
-            });
-        });
-    }
 
     private void choosePerformance(boolean patches) {
         if (preparing || packageBusy) return;
         PerformanceSettings current = PerformanceSettings.read(this);
         PerformanceSettingsDialog.Apply apply = selected -> {
-            if (preparing || packageBusy) { notice(getString(R.string.available_fsr_performance), "Aguarde a operação atual terminar."); return; }
+            if (preparing || packageBusy) { notice(getString(R.string.available_fsr_performance), getString(R.string.operation_busy)); return; }
             if (current.samePatches(selected)) { body(); return; }
             try {
                 selected.save(this);
@@ -1035,7 +1011,7 @@ public final class PortActivity extends Activity {
     }
 
     private void notice(String tag, String message) {
-        String text = message == null ? "Não foi possível concluir a operação." : message;
+        String text = message == null ? getString(R.string.operation_failure) : message;
         log.write(tag, text);
         Toast.makeText(this, text, Toast.LENGTH_LONG).show();
     }
@@ -1046,7 +1022,7 @@ public final class PortActivity extends Activity {
         float steer = event.getAxisValue(MotionEvent.AXIS_X);
         float gas = Math.max(event.getAxisValue(MotionEvent.AXIS_RTRIGGER), event.getAxisValue(MotionEvent.AXIS_GAS));
         float brake = Math.max(event.getAxisValue(MotionEvent.AXIS_LTRIGGER), event.getAxisValue(MotionEvent.AXIS_BRAKE));
-        controller = String.format(Locale.getDefault(), "Direção %+.0f%%   ·   R2 %.0f%%   ·   L2 %.0f%%",
+        controller = getString(R.string.controller_readout,
                 steer * 100, gas * 100, brake * 100);
         pad.setText(controller);
         return true;
@@ -1245,9 +1221,9 @@ public final class PortActivity extends Activity {
                     }
                 }
             }
-            message = "Perfil PGO exportado.";
+            message = getString(R.string.pgo_exported);
         } catch (IOException | RuntimeException e) {
-            message = "Perfil PGO indisponível. Jogue uma corrida e volte à garagem.";
+            message = getString(R.string.pgo_unavailable);
         }
         log.write("PGO", message);
         final String result = message;
@@ -1274,9 +1250,9 @@ public final class PortActivity extends Activity {
                 archive.write(log.snapshot());
                 archive.closeEntry();
             }
-            message = "Diagnóstico gráfico exportado.";
+            message = getString(R.string.graphics_exported);
         } catch (IOException | RuntimeException e) {
-            message = "Falha ao exportar o diagnóstico gráfico (" + e.getClass().getSimpleName() + ").";
+            message = getString(R.string.graphics_export_failed, e.getClass().getSimpleName());
         }
         log.write("Exportação", message);
         String notice = message;

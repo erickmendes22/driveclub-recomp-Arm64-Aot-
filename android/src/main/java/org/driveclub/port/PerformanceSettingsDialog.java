@@ -51,24 +51,24 @@ final class PerformanceSettingsDialog {
         int selectedLimit = 0;
         for (int i = 0; i < limits.length; ++i) {
             int fps = PerformanceSettings.VARIABLE_FPS_LIMITS[i];
-            limits[i] = fps + " FPS" + (fps >= 90 ? " · experimental" : "");
+            limits[i] = fps + " FPS" + (fps >= 90 ? " · " + activity.getString(R.string.experimental) : "");
             if (fps == current.variableFpsLimit) selectedLimit = i;
         }
         Spinner limit = spinner(form, limits, selectedLimit, activity.getString(R.string.select_variable_limit));
         limit.setEnabled(current.frameMode == PerformanceSettings.VARIABLE);
-        TextView timing = label(form, timingNote(current.frameMode, current.variableFpsLimit), false);
+        TextView timing = label(form, timingNote(activity, current.frameMode, current.variableFpsLimit), false);
         modes.setOnCheckedChangeListener((group, id) -> {
             for (int i = 0; i < group.getChildCount(); ++i)
                 group.getChildAt(i).setBackground(GarageChoices.panel(activity, ids[i] == id));
             for (int i = 0; i < ids.length; ++i) if (ids[i] == id) {
                 limit.setEnabled(i == PerformanceSettings.VARIABLE);
-                timing.setText(timingNote(i, PerformanceSettings.VARIABLE_FPS_LIMITS[limit.getSelectedItemPosition()]));
+                timing.setText(timingNote(activity, i, PerformanceSettings.VARIABLE_FPS_LIMITS[limit.getSelectedItemPosition()]));
             }
         });
         limit.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
                 for (int i = 0; i < ids.length; ++i) if (modes.getCheckedRadioButtonId() == ids[i])
-                    timing.setText(timingNote(i, PerformanceSettings.VARIABLE_FPS_LIMITS[position]));
+                    timing.setText(timingNote(activity, i, PerformanceSettings.VARIABLE_FPS_LIMITS[position]));
             }
             @Override public void onNothingSelected(AdapterView<?> parent) {}
         });
@@ -91,12 +91,12 @@ final class PerformanceSettingsDialog {
         CheckBox vrs = checkbox(form, activity.getString(R.string.vrs_geometry),
                 render.sceneVrs);
         label(form, activity.getString(R.string.vrs_hint), false);
-        CheckBox adpf = checkbox(form, "ADPF · dicas de desempenho ao Android", render.adpf);
+        CheckBox adpf = checkbox(form, activity.getString(R.string.adpf_label), render.adpf);
         adpf.setEnabled(android.os.Build.VERSION.SDK_INT >= 31);
-        CheckBox affinity = checkbox(form, "Afinidade dos gravadores (Adreno)", render.recordingAffinity);
+        CheckBox affinity = checkbox(form, activity.getString(R.string.recording_affinity), render.recordingAffinity);
         adpf.setOnCheckedChangeListener((button, checked) -> affinity.setEnabled(!checked));
         affinity.setEnabled(!adpf.isChecked());
-        label(form, "O ADPF assume o escalonamento dos gravadores quando o aparelho oferece suporte.", false);
+        label(form, activity.getString(R.string.adpf_hint), false);
         internal.setEnabled(!render.fsrScalesScene());
         fsr.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
@@ -130,15 +130,15 @@ final class PerformanceSettingsDialog {
                 }).create();
     }
 
-    private static String timingNote(int mode, int limit) {
+    private static String timingNote(Activity activity, int mode, int limit) {
         return mode == PerformanceSettings.FIXED_60
-                ? "Cadência de simulação fixa em 60. Se o aparelho não acompanhar, o jogo pode ficar lento."
+                ? activity.getString(R.string.timing_fixed)
                 : mode == PerformanceSettings.UNLOCKED
-                ? "Experimental: pode afetar câmera, replays e temporização, sobretudo acima de 120 FPS."
+                ? activity.getString(R.string.timing_unlocked)
                 : mode == PerformanceSettings.VARIABLE
-                ? (limit >= 90 ? "Experimental: 90 e 120 FPS podem afetar câmera, replays e temporização. " : "")
-                        + "A simulação acompanha o tempo dos quadros até o limite escolhido. Quedas prolongadas abaixo de 30 FPS ainda podem deixar o jogo lento."
-                : "Preserva a cadência original do jogo. O limite não garante que o aparelho atinja 30 FPS.";
+                ? (limit >= 90 ? activity.getString(R.string.timing_high_warning) + " " : "")
+                        + activity.getString(R.string.timing_variable)
+                : activity.getString(R.string.timing_original);
     }
 
     private static CheckBox checkbox(LinearLayout parent, String text, boolean checked) {

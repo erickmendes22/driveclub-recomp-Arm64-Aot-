@@ -95,19 +95,20 @@ final class DriverManager {
         return SYSTEM.equals(choice) ? "Driver do sistema" : TURNIP.equals(choice) ? TURNIP_LABEL : "Driver importado";
     }
     static String label(Context context, String choice) {
+        if (SYSTEM.equals(choice)) return context.getString(R.string.system_driver);
         if (!DriverStorage.imported(choice)) return label(choice);
         try { return storage(context, false).read(choice).metadata.name; }
-        catch (IOException error) { return "Driver importado indisponível"; }
+        catch (IOException error) { return context.getString(R.string.driver_imported_unavailable); }
     }
     static List<Driver> list(Context context) throws IOException {
         List<Driver> result = new ArrayList<>();
-        result.add(new Driver(TURNIP, TURNIP_LABEL, "Incluído no aplicativo", "StevenMXZ", "V39-patched",
+        result.add(new Driver(TURNIP, TURNIP_LABEL, context.getString(R.string.driver_bundled), "StevenMXZ", "V39-patched",
                 LIBRARY, ZIP_SHA, LIBRARY_SHA, 28, false, ""));
-        result.add(new Driver(SYSTEM, "Driver do sistema", "Fornecido pelo Android do aparelho", "", "", "", "", "", 0, false, ""));
+        result.add(new Driver(SYSTEM, context.getString(R.string.system_driver), context.getString(R.string.driver_device), "", "", "", "", "", 0, false, ""));
         List<Driver> imported = new ArrayList<>();
         for (DriverStorage.Installed item : storage(context, false).list()) {
             imported.add(item.info != null ? new Driver(item.info)
-                    : new Driver(item.id, "Driver importado incompleto", "", "", "", "", "", "", 0, true, item.error));
+                    : new Driver(item.id, context.getString(R.string.driver_imported_incomplete), "", "", "", "", "", "", 0, true, item.error));
         }
         imported.sort((a, b) -> a.name.compareToIgnoreCase(b.name)); result.addAll(imported);
         return Collections.unmodifiableList(result);

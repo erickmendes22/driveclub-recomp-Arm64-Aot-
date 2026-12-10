@@ -134,16 +134,16 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }
     private void showGraphicsTrials(Button capture) {
         PopupMenu menu = new PopupMenu(this, capture);
-        menu.getMenu().add(0, 0, 0, "Correção automática");
-        menu.getMenu().add(0, 3, 1, "Comparar com shader original");
-        menu.getMenu().add(0, 4, 2, "Forçar correção dos blocos");
-        menu.getMenu().add(0, 2, 3, "Testar sem AA temporal");
-        menu.getMenu().add(0, 1, 4, "Testar sem luzes locais");
-        menu.getMenu().add(0, 5, 5, "Comparar sem otimizações");
-        menu.getMenu().add(0, 6, 6, "Comparar apresentação da 0.29");
-        menu.getMenu().add(0, 7, 7, "Comparar lotes de 96 draws");
-        String[] labels = {"Quadro", "Quadro luzes", "Quadro TAA", "Quadro original", "Quadro corrigido",
-                "Quadro de referência", "Quadro 0.29", "Quadro 96 draws"};
+        menu.getMenu().add(0, 0, 0, getString(R.string.trial_auto));
+        menu.getMenu().add(0, 3, 1, getString(R.string.trial_original));
+        menu.getMenu().add(0, 4, 2, getString(R.string.trial_blocks));
+        menu.getMenu().add(0, 2, 3, getString(R.string.trial_no_taa));
+        menu.getMenu().add(0, 1, 4, getString(R.string.trial_no_lights));
+        menu.getMenu().add(0, 5, 5, getString(R.string.trial_no_opts));
+        menu.getMenu().add(0, 6, 6, getString(R.string.trial_029));
+        menu.getMenu().add(0, 7, 7, getString(R.string.trial_96));
+        String[] labels = {getString(R.string.frame_basic), getString(R.string.frame_lights), getString(R.string.frame_taa), getString(R.string.frame_original), getString(R.string.frame_corrected),
+                getString(R.string.frame_reference), getString(R.string.frame_029), getString(R.string.frame_96)};
         menu.setOnMenuItemClickListener(item -> {
             int mode = item.getItemId();
             graphicsTrialNative(mode);
