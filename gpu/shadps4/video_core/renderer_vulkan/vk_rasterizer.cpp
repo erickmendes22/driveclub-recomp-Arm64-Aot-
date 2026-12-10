@@ -2857,6 +2857,15 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
 #endif
 
     const auto run_temporal_upscaler = [&](bool copy_only) {
+        const auto binds_base_color = [&](u32 slot) {
+            if (image_bindings.size() != cs.images.size() ||
+                cs.images[slot].mip_fallback_mode != Shader::MipStorageFallbackMode::None) {
+                return false;
+            }
+            const auto& [id, desc] = image_bindings[slot];
+            return id == bound_images[slot] && desc->view_info.type == AmdGpu::ImageType::Color2D &&
+                   desc->view_info.range.base == VideoCore::SubresourceBase{};
+        };
         DriveAA::DcInputs dc_inputs{};
         bool dc_ok = false;
         if (cs.buffers.size() >= 3 &&
@@ -2891,7 +2900,8 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
             }
         }
         return drive_aa->OnTaa(bound_images[0], fg_depth, bound_images[aa_out], bound_images[1],
-                               dc_ok ? &dc_inputs : nullptr, copy_only);
+                               dc_ok ? &dc_inputs : nullptr,
+                               binds_base_color(0) && binds_base_color(aa_out), copy_only);
     };
     FlushDrawBarriers();
 

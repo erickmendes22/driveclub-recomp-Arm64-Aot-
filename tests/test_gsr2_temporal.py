@@ -10,6 +10,7 @@ shader = root / "gpu/shadps4/video_core/host_shaders"
 up = (shader / "dc_gsr2_upscale.comp").read_text()
 convert = (shader / "dc_gsr2_convert.comp").read_text()
 cpp = (root / "gpu/shadps4/video_core/renderer_vulkan/vk_drive_aa.cpp").read_text()
+rasterizer = (root / "gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp").read_text()
 assert "frame_jitter, std::max(tangent" in cpp
 assert "reset || !initialized || previous_game_motion != game_motion" in cpp
 assert "vec2 PrevUV = Hruv + vec2(-0.5, 0.5) * Motion" in up
@@ -34,9 +35,20 @@ on_taa = cpp.split("bool DriveAA::OnTaa(", 1)[1].split("bool DriveAA::WantsCompo
 assert "Reconstruct(use_gsr2 ? output_id : color_id," in on_taa
 copy_begin = on_taa.index("scheduler.EndRendering();")
 copy_end = on_taa.index("late_pending = true;")
-assert "if (!use_gsr2)" not in on_taa
+copy_guard = on_taa[on_taa.index("const auto supports_hdr_copy"):on_taa.index("if (copy_only &&")]
+assert "base_color_bound" in copy_guard
+assert "image.samples == vk::SampleCountFlagBits::e1" in copy_guard
+assert "mipLevels" not in copy_guard and "arrayLayers" not in copy_guard
+assert "binds_base_color(0) && binds_base_color(aa_out)" in rasterizer
+assert "desc->view_info.range.base == VideoCore::SubresourceBase{}" in rasterizer
+assert "if (copy_only && (!copy_color || !dc_inputs || src.mipLevels != 1" in on_taa
+assert "constexpr VideoCore::SubresourceRange base_color{};" in on_taa
+assert ".srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1}" in on_taa
+assert ".dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1}" in on_taa
 assert "cmdbuf.copyImage(source" in on_taa[copy_begin:copy_end]
-assert "late_forwarded_color = output_id;" in on_taa[copy_end:]
+assert "late_temporal_color = base_color_bound ? output_id" in on_taa[copy_end:]
+assert "if (use_gsr2 && late_color_forwarded != copy_color)" in on_taa[copy_end:]
+assert 'uses_pre_taa_color ? "pre-taa" : "guest-taa"' in cpp
 assert "mode == BbSettings::AaGsr2 && !Upscaling()" in cpp
 assert "native_gsr2 ? 0.0f : 1.0f / factor;" in cpp
 assert "texelFetch(InputVelocity, nearestPixel, 0)" in convert
@@ -45,7 +57,7 @@ assert "sameCamera" not in up.replace("bSameCamera", "")
 assert "smoothstep(0.005, 0.08, disagreement)" in up
 assert "reconstructionWeight > 1e-4" in up
 assert "shader_hash != 0xcf007151" in cpp
-assert "TryGetImage(late_forwarded_color, late_forwarded_uid)" in cpp
+assert "TryGetImage(late_temporal_color, late_temporal_uid)" in cpp
 assert "if (use_gsr2 && late_pending) reset = true" in cpp
 assert "texelFetch(TemporalReference, pixel, 0)" in convert
 assert "depthclip = max(depthclip, reactive)" in convert

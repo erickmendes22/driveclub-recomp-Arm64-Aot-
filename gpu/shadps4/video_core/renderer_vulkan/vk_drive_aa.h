@@ -82,8 +82,8 @@ public:
     /// Returns true when the color copy for a late upscale was recorded. A
     /// copy-only attempt leaves the temporal state alone if it cannot record it.
     bool OnTaa(VideoCore::ImageId color, VideoCore::ImageId depth, VideoCore::ImageId output,
-               VideoCore::ImageId gbuffer = {}, const DcInputs* dc_inputs = nullptr,
-               bool copy_only = false);
+               VideoCore::ImageId gbuffer, const DcInputs* dc_inputs,
+               bool base_color_bound, bool copy_only);
 
     /// Upscaling: OnTaa left the picture for the pass that scales it into the display buffer, and
     /// `image` (sampled by the first draw into the display buffer) is that picture.
@@ -147,8 +147,9 @@ private:
     /// Upscaling: the scene of this frame waits for its composite (OnTaa to OnComposite).
     bool late_pending = false;
 #ifdef __ANDROID__
-    VideoCore::ImageId late_forwarded_color{};
-    u64 late_forwarded_uid = 0;
+    VideoCore::ImageId late_temporal_color{};
+    u64 late_temporal_uid = 0;
+    bool late_color_forwarded = false;
 #endif
     VideoCore::ImageId late_depth{};
     std::array<float, 2> late_jitter{};
