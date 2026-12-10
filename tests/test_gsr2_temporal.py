@@ -51,6 +51,10 @@ assert "late_depth = depth_id" in on_taa[copy_end:]
 assert "mode == BbSettings::AaGsr2 ? 0.0f : 1.0f / factor" in cpp
 assert "gsr2->Record(cmdbuf, color_view, color_view, depth_view" in cpp
 assert "post_input=guest-taa reactive=off" in cpp
+assert "2.0f * (factor - 1.0f) * sharpness" in cpp
+assert "offsetof(Parameters, detail_strength) == 56" in cpp
+assert up.index("imageStore(HistoryOutput") < up.index("if (params.detailStrength > 0.0)")
+assert up.index("if (ColorMax > 4000.0f) scale = ColorMax;") < up.index("if (params.detailStrength > 0.0)")
 assert "texelFetch(InputVelocity, nearestPixel, 0)" in convert
 assert "if (d > maxC)" in convert
 assert "sameCamera" not in up.replace("bSameCamera", "")

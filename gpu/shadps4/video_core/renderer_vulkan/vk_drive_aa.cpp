@@ -460,7 +460,7 @@ public:
 
     void Record(vk::CommandBuffer command, vk::ImageView color, vk::ImageView reference, vk::ImageView depth,
                 vk::ImageView motion, vk::ImageView result, std::array<float, 2> jitter,
-                float horizontal_fov, bool reset, bool game_motion) {
+                float horizontal_fov, bool reset, bool game_motion, float detail_strength) {
         using Access = vk::AccessFlagBits2;
         const bool reset_history = reset || !initialized || previous_game_motion != game_motion;
         if (reset_history && reset_reports++ < 12) {
@@ -484,6 +484,7 @@ public:
             render_size, output_size, {1.0f / render_size[0], 1.0f / render_size[1]},
             {1.0f / output_size[0], 1.0f / output_size[1]}, jitter, 1.0f,
             horizontal_fov, reset_history ? 1u : 0u, reference != color ? 1u : 0u,
+            detail_strength,
         };
         const auto dispatch = [&](vk::Pipeline pipeline, std::span<const vk::DescriptorImageInfo> images,
                                   const std::array<u32, 2>& size) {
@@ -532,8 +533,10 @@ private:
         std::array<float, 2> render_inverse, output_inverse, jitter;
         float pre_exposure, horizontal_fov;
         u32 reset, has_reference;
+        float detail_strength;
     };
-    static_assert(offsetof(Parameters, reset) == 48 && sizeof(Parameters) == 56);
+    static_assert(offsetof(Parameters, reset) == 48 && offsetof(Parameters, detail_strength) == 56 &&
+                  sizeof(Parameters) == 60);
     struct Image {
         VideoCore::UniqueImage storage;
         vk::UniqueImageView view;
@@ -1579,6 +1582,9 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
         const float tangent = (has_dc_inputs && current_dc_inputs.tan_half_fov_y != 0.0f)
                                   ? std::abs(current_dc_inputs.tan_half_fov_y)
                                   : std::tan(motion.VerticalFov() * 0.5f);
+        const float detail_strength = upscale
+                                          ? std::clamp(2.0f * (factor - 1.0f) * sharpness, 0.0f, 0.65f)
+                                          : 0.0f;
         const auto timing = scheduler.BeginTemporalTiming(Scheduler::SampledWork::Gsr2Dispatch);
         // Glass, bloom and reflections legitimately change color between the
         // game's temporal resolve and this composite. Comparing those passes
@@ -1586,7 +1592,7 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
         // neighborhood constrain history when there is no matched reference.
         gsr2->Record(cmdbuf, color_view, color_view, depth_view, *motion_view, *result_view,
                      frame_jitter, std::max(tangent, 0.01f) * float(w) / float(h),
-                     reset, has_dc_inputs);
+                     reset, has_dc_inputs, detail_strength);
         if (timing) scheduler.EndTemporalTiming(*timing);
         if (fsr_capture && fsr_capture->Reserve(CaptureStage::FsrOutput)) {
             const vk::Image result{result_image};
@@ -1595,15 +1601,17 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
                     vk::AccessFlagBits2::eTransferRead);
             fsr_capture->Read(CaptureStage::FsrOutput, instance, scheduler, cmdbuf, result,
                               vk::ImageLayout::eGeneral, vk::Format::eR16G16B16A16Sfloat, {ow, oh},
-                              "GSR 2 reconstructed color before HUD");
+                              detail_strength > 0.0f ? "GSR 2 reconstructed and sharpened color before HUD"
+                                                     : "GSR 2 reconstructed color before HUD");
             barrier(result, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eTransfer,
                     vk::AccessFlagBits2::eTransferRead, all, rw);
         }
         if (upscale_frame_id == 0) {
             std::printf("GPU_GSR2 recorded render=%ux%u output=%ux%u motion=%s stage=%s "
-                        "post_input=guest-taa reactive=off jitter=(%.4f,%.4f)\n",
+                        "post_input=guest-taa reactive=off jitter=(%.4f,%.4f) detail=%.3f\n",
                         w, h, ow, oh, has_dc_inputs ? "game-temporal" : "camera",
-                        upscale ? "scene-composite" : "native-aa", frame_jitter[0], frame_jitter[1]);
+                        upscale ? "scene-composite" : "native-aa", frame_jitter[0], frame_jitter[1],
+                        detail_strength);
         }
         dispatched = true;
 #endif

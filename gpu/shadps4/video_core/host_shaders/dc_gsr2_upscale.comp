@@ -49,6 +49,7 @@ layout(push_constant, std430) uniform Params {
     float cameraFovAngleHor;
     uint reset;
     uint hasReference;
+    float detailStrength;
 } params;
 
 // Like the Uncharted Android integration, collapse the bicubic history
@@ -307,6 +308,7 @@ void main()
                        ? Upsampledcw.xyz / reconstructionWeight : rectboxcenter;
     Upsampledcw.xyz = clamp(reconstructed, rectboxmin, rectboxmax);
     Upsampledcw.w = max(reconstructionWeight, 1e-4) * (1.0 / 3.0);
+    vec2 lumaBounds = vec2(rectboxmin.x, rectboxmax.x);
 
 	float OneMinusWfactor = 1.0f - Wfactor;
 
@@ -340,6 +342,7 @@ void main()
     // Confidence grows on valid, agreeing samples and drops at disocclusion.
     float nextConfidence = min(1.0, confidence * agreement + 0.125 * (1.0 - depthfactor));
     imageStore(HistoryOutput, ivec2(gl_GlobalInvocationID.xy), vec4(Upsampledcw.xyz, nextConfidence));
+    float resolvedLuma = Upsampledcw.x;
 
     ////ycocg to rgb
     float x_z = Upsampledcw.x - Upsampledcw.z;
@@ -353,6 +356,20 @@ void main()
     float scale = params.preExposure /  ((1.0f + 600.0f / 65504.0f) - compMax);
 
     if (ColorMax > 4000.0f) scale = ColorMax;
+    if (params.detailStrength > 0.0) {
+        // Enhance local luma contrast after storing history and choosing the
+        // HDR scale. Limit the correction to source detail and fade it out
+        // on disocclusions, fast motion, highlights and flat neighborhoods.
+        float contrast = smoothstep(0.0075, 0.035, lumaBounds.y - lumaBounds.x);
+        float stability = (1.0 - smoothstep(0.05, 0.65, depthfactor)) *
+                          (1.0 - smoothstep(2.0, 8.0, motion_viewport_len));
+        float highlight = 1.0 - smoothstep(0.48, 0.75, compMax);
+        float detail = (resolvedLuma - rectboxcenter.x) * params.detailStrength *
+                       contrast * stability * highlight;
+        float delta = clamp(detail, max(-0.025, min(0.0, lumaBounds.x - resolvedLuma)),
+                                    min(0.025, max(0.0, lumaBounds.y - resolvedLuma)));
+        Upsampledcw.xyz = clamp(Upsampledcw.xyz + vec3(delta), 0.0, 1.0);
+    }
     Upsampledcw.xyz = Upsampledcw.xyz * scale;
     imageStore(SceneColorOutput, ivec2(gl_GlobalInvocationID.xy), vec4(Upsampledcw.xyz, 1.0));
 
