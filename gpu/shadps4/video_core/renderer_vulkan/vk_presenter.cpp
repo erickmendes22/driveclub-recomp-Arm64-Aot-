@@ -6,8 +6,10 @@
 #include <windows.h>
 #include <psapi.h>
 #endif
+#include "bbport_android_perf.h"
 #include "bbport_frame_info.h"
 #include "bbport_launch_ready.h"
+#include "bbport_performance.h"
 #include "bbport_frametrace.h"
 #include "common/debug.h"
 #include "common/elf_info.h"
@@ -19,10 +21,13 @@
 #include "core/emulator_settings.h"
 #include "sdl_window.h"
 #include "video_core/buffer_cache/buffer.h"
+#include "shader_recompiler/ir/passes/srt.h"
 #include "video_core/renderdoc.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/vk_anti_lag.h"
+#include "video_core/renderer_vulkan/vk_android_graphics_capture.h"
 #include "video_core/renderer_vulkan/vk_frame_generation.h"
+#include "video_core/renderer_vulkan/vk_graphics_forensics.h"
 #include "bbport_overlay.h"
 #include "bbport_neural_settings.h"
 #include "bbport_settings.h"
@@ -54,6 +59,12 @@
 #include <thread>
 #include <vector>
 #include <vk_mem_alloc.h>
+#ifdef __ANDROID__
+#include <android/thermal.h>
+#include <dirent.h>
+#include <ranges>
+#include <unordered_map>
+#endif
 #ifdef MemoryBarrier
 #undef MemoryBarrier // bbport: winnt.h macro (through fmt), clashes with vk::MemoryBarrier
 #endif
@@ -65,6 +76,530 @@ namespace Vulkan {
 namespace {
 // When the last image (generated or the game's) went to the display.
 std::chrono::steady_clock::time_point g_last_shown{};
+
+#ifdef __ANDROID__
+using FrameClock = std::chrono::steady_clock;
+
+double CpuClockMs() {
+    const auto clock = BbStats::gpu_thread_clock.load(std::memory_order_relaxed);
+    timespec time{};
+    if (clock == -1 || clock_gettime(static_cast<clockid_t>(clock), &time) != 0) {
+        return -1.0;
+    }
+    return double(time.tv_sec) * 1000.0 + double(time.tv_nsec) / 1e6;
+}
+
+struct ThreadCpu {
+    std::string name;
+    unsigned long long running_ns{};
+    unsigned long long runnable_ns{};
+};
+using ThreadSnapshot = std::unordered_map<std::string, ThreadCpu>;
+
+void AppendDeviceSample(fmt::memory_buffer& log) {
+    static constexpr char cpu_root[] = "/sys/devices/system/cpu/cpufreq";
+    static const auto policies = [] {
+        std::vector<std::string> result;
+        if (DIR* directory = opendir(cpu_root)) {
+            while (const auto* entry = readdir(directory)) {
+                if (std::string_view name{entry->d_name}; name.starts_with("policy")) {
+                    result.emplace_back(name);
+                }
+            }
+            closedir(directory);
+        }
+        std::ranges::sort(result);
+        return result;
+    }();
+    auto out = std::back_inserter(log);
+    fmt::format_to(out, "\nPERF_DEVICE cpu_current_khz");
+    bool cpu_available = false;
+    for (const auto& name : policies) {
+        u64 khz{};
+        if (std::ifstream(std::string{cpu_root} + "/" + name + "/scaling_cur_freq") >> khz) {
+            fmt::format_to(out, " {}={}", name, khz);
+            cpu_available = true;
+        }
+    }
+    if (!cpu_available) {
+        fmt::format_to(out, "=unavailable");
+    }
+    u64 gpu_hz{};
+    if (!(std::ifstream("/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq") >> gpu_hz)) {
+        std::ifstream("/sys/class/kgsl/kgsl-3d0/gpuclk") >> gpu_hz;
+    }
+    if (gpu_hz) {
+        fmt::format_to(out, " gpu_current_hz={}", gpu_hz);
+    } else {
+        fmt::format_to(out, " gpu_current_hz=unavailable");
+    }
+    static const std::unique_ptr<AThermalManager, decltype(&AThermal_releaseManager)> thermal{
+        AThermal_acquireManager(), &AThermal_releaseManager};
+    fmt::format_to(out, " thermal_status={}",
+                   thermal ? int(AThermal_getCurrentThermalStatus(thermal.get())) : -1);
+}
+
+ThreadSnapshot ReadThreadCpu() {
+    ThreadSnapshot result;
+    DIR* tasks = opendir("/proc/self/task");
+    if (!tasks) {
+        return result;
+    }
+    while (const auto* entry = readdir(tasks)) {
+        if (entry->d_name[0] < '0' || entry->d_name[0] > '9') {
+            continue;
+        }
+        const std::string directory = std::string("/proc/self/task/") + entry->d_name;
+        ThreadCpu time;
+        if (FILE* stats = std::fopen((directory + "/schedstat").c_str(), "r")) {
+            const int fields =
+                std::fscanf(stats, "%llu %llu", &time.running_ns, &time.runnable_ns);
+            std::fclose(stats);
+            if (fields != 2) {
+                continue;
+            }
+        } else {
+            continue;
+        }
+        char name[32]{};
+        if (FILE* comm = std::fopen((directory + "/comm").c_str(), "r")) {
+            const bool read = std::fgets(name, sizeof(name), comm) != nullptr;
+            std::fclose(comm);
+            if (!read) {
+                continue;
+            }
+        } else {
+            continue;
+        }
+        time.name = name;
+        if (!time.name.empty() && time.name.back() == '\n') {
+            time.name.pop_back();
+        }
+        for (char& character : time.name) {
+            if (!std::isalnum(static_cast<unsigned char>(character)) &&
+                character != ':' && character != '_' && character != '-') {
+                character = '_';
+            }
+        }
+        result.emplace(entry->d_name, std::move(time));
+    }
+    closedir(tasks);
+    return result;
+}
+
+class CriticalPathBudget {
+public:
+    CriticalPathBudget() {
+        Reset();
+    }
+
+    void Reset() {
+        ReadCounters(phase_previous, BbAndroidPerf::phases);
+        ReadCounters(wait_previous, BbAndroidPerf::timeline_waits);
+        ReadCounters(pipe_previous, BbAndroidPerf::pipe_waits);
+        ReadCounters(pm4_previous, BbAndroidPerf::pm4_drains);
+        label_previous = Read(BbAndroidPerf::pm4_label_producer_waits);
+        label_yields = BbAndroidPerf::label_producer_yields.load(std::memory_order_relaxed);
+        compute_fence_skips = BbAndroidPerf::compute_fence_waits_avoided.load(std::memory_order_relaxed);
+        ReadCounters(memory_previous, BbAndroidPerf::memory_waits);
+        direct_reads = ReadVolume(BbAndroidPerf::sync_readback_direct);
+        staged_reads = ReadVolume(BbAndroidPerf::sync_readback_staging);
+        prefetch = ReadVolume(BbAndroidPerf::prefetched_readback);
+        prefetch_hits = BbAndroidPerf::prefetched_readback_hits.load(std::memory_order_relaxed);
+        prefetch_waits = BbAndroidPerf::prefetched_readback_waits.load(std::memory_order_relaxed);
+        deferred_compute = BbAndroidPerf::deferred_compute.load(std::memory_order_relaxed);
+        range_scopes = BbAndroidPerf::range_order_scopes.load(std::memory_order_relaxed);
+        pm4_stores = BbAndroidPerf::pm4_write_faults_avoided.load(std::memory_order_relaxed);
+        spill_bytes = BbAndroidPerf::stream_spill_bytes.load(std::memory_order_relaxed);
+        spills = BbAndroidPerf::stream_spills.load(std::memory_order_relaxed);
+        threads = ReadThreadCpu();
+    }
+
+    void Report(u32 frames) {
+        constexpr std::array phase_labels{
+            "graphics_lookup", "compute_lookup", "draw_packet", "targets", "resources",
+            "rendering", "draw_pipe_drain", "draw_pipe_park", "recorder_join", "guest_upload_wait",
+            "stencil_transfer_cpu", "depth_transfer_cpu", "shader_metadata", "shader_specialization",
+        };
+        constexpr std::array wait_labels{
+            "other", "guest_buffer_read", "guest_fault_read", "ahead", "finish",
+            "submitted", "image_download", "gds_store", "present_source", "stream_recycle",
+        };
+        constexpr std::array pipe_labels{
+            "const_ram", "commands", "compute", "submit", "draw", "rasterizer",
+            "pm4", "memory_order", "ring_space",
+        };
+        fmt::memory_buffer log;
+        auto out = std::back_inserter(log);
+        fmt::format_to(out, "PERF_PHASE frames={} sampled_wall_ms/frame", frames);
+        AppendCounters(log, phase_previous, BbAndroidPerf::phases, phase_labels, frames);
+        fmt::format_to(out, "\nPERF_TIMELINE frames={} wait_wall_ms/frame", frames);
+        AppendCounters(log, wait_previous, BbAndroidPerf::timeline_waits, wait_labels, frames);
+        fmt::format_to(out, "\nPERF_PIPE frames={} wait_wall_ms/frame", frames);
+        AppendCounters(log, pipe_previous, BbAndroidPerf::pipe_waits, pipe_labels, frames);
+        const u64 current_spills = BbAndroidPerf::stream_spills.load(std::memory_order_relaxed);
+        const u64 current_bytes = BbAndroidPerf::stream_spill_bytes.load(std::memory_order_relaxed);
+        fmt::format_to(out, " stream_spills={} stream_spill_bytes={}",
+                       current_spills - spills, current_bytes - spill_bytes);
+        spills = current_spills;
+        spill_bytes = current_bytes;
+        ReportPm4(log, frames);
+
+        constexpr std::array memory_labels{"graphics", "compute", "constant_dump"};
+        fmt::format_to(out, "\nPERF_MEMORY_ORDER frames={} wait_wall_ms/frame", frames);
+        AppendCounters(log, memory_previous, BbAndroidPerf::memory_waits, memory_labels, frames);
+        const u64 deferred = BbAndroidPerf::deferred_compute.load(std::memory_order_relaxed);
+        const u64 scopes = BbAndroidPerf::range_order_scopes.load(std::memory_order_relaxed);
+        fmt::format_to(out, " deferred_compute_jobs={} range_order_scopes={}",
+                       deferred - deferred_compute, scopes - range_scopes);
+        deferred_compute = deferred;
+        range_scopes = scopes;
+        const auto direct = ReadVolume(BbAndroidPerf::sync_readback_direct);
+        const auto staged = ReadVolume(BbAndroidPerf::sync_readback_staging);
+        const auto copied = ReadVolume(BbAndroidPerf::prefetched_readback);
+        const u64 hits = BbAndroidPerf::prefetched_readback_hits.load(std::memory_order_relaxed);
+        const u64 waits = BbAndroidPerf::prefetched_readback_waits.load(std::memory_order_relaxed);
+        const u64 stores = BbAndroidPerf::pm4_write_faults_avoided.load(std::memory_order_relaxed);
+        fmt::format_to(out, "\nPERF_READBACK frames={} direct_jobs={} direct_bytes={} "
+                            "staged_jobs={} staged_bytes={} pm4_write_faults_avoided={} "
+                            "prefetch_jobs={} prefetch_bytes={} prefetch_hits={} prefetch_owner_waits={}",
+                       frames, direct.jobs - direct_reads.jobs, direct.bytes - direct_reads.bytes,
+                       staged.jobs - staged_reads.jobs, staged.bytes - staged_reads.bytes,
+                       stores - pm4_stores, copied.jobs - prefetch.jobs, copied.bytes - prefetch.bytes,
+                       hits - prefetch_hits, waits - prefetch_waits);
+        direct_reads = direct;
+        staged_reads = staged;
+        pm4_stores = stores;
+        prefetch = copied;
+        prefetch_hits = hits;
+        prefetch_waits = waits;
+
+        auto current = ReadThreadCpu();
+        std::vector<ThreadCpu> deltas;
+        bool runnable_available = false;
+        for (const auto& [tid, now] : current) {
+            if (const auto previous = threads.find(tid);
+                previous != threads.end() && previous->second.name == now.name &&
+                now.running_ns >= previous->second.running_ns &&
+                now.runnable_ns >= previous->second.runnable_ns) {
+                const u64 running = now.running_ns - previous->second.running_ns;
+                const u64 runnable = now.runnable_ns - previous->second.runnable_ns;
+                if (running || runnable) {
+                    deltas.push_back({now.name, running, runnable});
+                    runnable_available |= runnable != 0;
+                }
+            }
+        }
+        threads = std::move(current);
+        std::ranges::sort(deltas, std::greater{}, [](const auto& task) {
+            return task.running_ns + task.runnable_ns;
+        });
+        fmt::format_to(out, "\nPERF_THREADS frames={} runnable_available={} cpu_ms/frame+runnable_ms/frame",
+                       frames, runnable_available);
+        for (const auto& task : deltas | std::views::take(10)) {
+            fmt::format_to(out, " {}={:.2f}+{:.2f}", task.name,
+                           PerFrame(task.running_ns, frames), PerFrame(task.runnable_ns, frames));
+        }
+        AppendDeviceSample(log);
+        fmt::format_to(out, "\n");
+        std::fwrite(log.data(), 1, log.size(), stdout);
+    }
+
+private:
+    struct Volume {
+        u64 jobs{};
+        u64 bytes{};
+    };
+
+    static Volume ReadVolume(const BbAndroidPerf::ReadbackVolume& volume) {
+        return {volume.jobs.load(std::memory_order_relaxed),
+                volume.bytes.load(std::memory_order_relaxed)};
+    }
+
+    struct Value {
+        u64 ns{};
+        u64 samples{};
+    };
+
+    static Value Read(const BbAndroidPerf::Counter& counter) {
+        const u64 samples = counter.samples.load(std::memory_order_acquire);
+        return {counter.ns.load(std::memory_order_relaxed), samples};
+    }
+
+    static double PerFrame(u64 ns, u32 frames) {
+        return double(ns) / (frames * 1e6);
+    }
+
+    void ReportPm4(fmt::memory_buffer& log, u32 frames) {
+        struct OpcodeWait {
+            u32 opcode;
+            Value delta;
+        };
+        std::vector<OpcodeWait> waits;
+        for (u32 i = 0; i < pm4_previous.size(); ++i) {
+            const auto now = Read(BbAndroidPerf::pm4_drains[i]);
+            if (now.samples != pm4_previous[i].samples) {
+                waits.push_back({i, {now.ns - pm4_previous[i].ns,
+                                     now.samples - pm4_previous[i].samples}});
+            }
+            pm4_previous[i] = now;
+        }
+        std::ranges::sort(waits, [](const auto& a, const auto& b) { return a.delta.ns > b.delta.ns; });
+        const u64 skipped = BbAndroidPerf::compute_fence_waits_avoided.load(std::memory_order_relaxed);
+        auto out = std::back_inserter(log);
+        const auto label = Read(BbAndroidPerf::pm4_label_producer_waits);
+        const u64 yields = BbAndroidPerf::label_producer_yields.load(std::memory_order_relaxed);
+        fmt::format_to(out, "\nPERF_PM4_DRAIN frames={} compute_pending_fence_hits={} "
+                            "producer_yields={} wait_wall_ms/frame label_producer={:.3f}/{}",
+                       frames, skipped - compute_fence_skips, yields - label_yields,
+                       PerFrame(label.ns - label_previous.ns, frames),
+                       label.samples - label_previous.samples);
+        label_previous = label;
+        label_yields = yields;
+        compute_fence_skips = skipped;
+        for (const auto& op : waits | std::views::take(8)) {
+            fmt::format_to(out, " op_{:02x}={:.3f}/{}", op.opcode, PerFrame(op.delta.ns, frames),
+                           op.delta.samples);
+        }
+    }
+
+    template<size_t Size>
+    static void ReadCounters(std::array<Value, Size>& previous,
+                             const std::array<BbAndroidPerf::Counter, Size>& counters) {
+        for (size_t i = 0; i < Size; ++i) {
+            previous[i] = Read(counters[i]);
+        }
+    }
+
+    template<size_t Size>
+    static void AppendCounters(fmt::memory_buffer& log, std::array<Value, Size>& previous,
+                               const std::array<BbAndroidPerf::Counter, Size>& counters,
+                               const std::array<const char*, Size>& labels, u32 frames) {
+        for (size_t i = 0; i < Size; ++i) {
+            const auto now = Read(counters[i]);
+            const u64 samples = now.samples - previous[i].samples;
+            fmt::format_to(std::back_inserter(log), " {}={:.3f}/{}", labels[i],
+                           PerFrame(now.ns - previous[i].ns, frames), samples);
+            previous[i] = now;
+        }
+    }
+
+    std::array<Value, BbAndroidPerf::PhaseCount> phase_previous{};
+    std::array<Value, BbAndroidPerf::timeline_waits.size()> wait_previous{};
+    std::array<Value, BbAndroidPerf::PipeReasonCount> pipe_previous{};
+    std::array<Value, BbAndroidPerf::pm4_drains.size()> pm4_previous{};
+    Value label_previous{};
+    u64 label_yields{};
+    std::array<Value, BbAndroidPerf::memory_waits.size()> memory_previous{};
+    Volume direct_reads{}, staged_reads{}, prefetch{};
+    u64 prefetch_hits{}, prefetch_waits{}, deferred_compute{}, range_scopes{};
+    u64 pm4_stores{}, compute_fence_skips{};
+    u64 spill_bytes{};
+    u64 spills{};
+    ThreadSnapshot threads;
+};
+
+void ReportDrawBudget(Scheduler& scheduler, u32 batch_limit,
+                      vk::Extent2D input, vk::Extent2D composed,
+                      double prepare_ms, double lease_ms, double ahead_ms) {
+    const auto now = FrameClock::now();
+    const auto timing = scheduler.ReadQueueTiming();
+    const auto driver = scheduler.GetWorkSemaphore()->ReadDriverStats();
+    const auto submit_tick = scheduler.CurrentTick();
+    const u64 idle_ns = BbStats::gpu_idle_ns.load(std::memory_order_relaxed);
+    const u64 draw_calls = BbStats::draws.load(std::memory_order_relaxed);
+    using GraphicsForensics::Event;
+    const u64 forced_flushes = GraphicsForensics::Read(Event::DrawBatchFlush);
+    const u64 pass_splits = GraphicsForensics::Read(Event::DrawBatchPassSplit);
+    const u64 boundary_flushes = GraphicsForensics::Read(Event::DrawBatchBoundaryFlush);
+    static auto started = now;
+    static auto previous = timing;
+    static auto previous_driver = driver;
+    static auto previous_idle_ns = idle_ns;
+    static auto previous_draw_calls = draw_calls;
+    static auto previous_submit_tick = submit_tick;
+    static auto previous_forced_flushes = forced_flushes;
+    static auto previous_pass_splits = pass_splits;
+    static auto previous_boundary_flushes = boundary_flushes;
+    const u64 vrs_draws = GraphicsForensics::Read(Event::SceneVrsDraw);
+    const u64 vrs_scaled_draws = GraphicsForensics::Read(Event::SceneVrsScaledDraw);
+    const u64 vrs_scaled_candidates = GraphicsForensics::Read(Event::SceneVrsScaledCandidate);
+    static auto previous_vrs_draws = vrs_draws;
+    static auto previous_vrs_scaled_draws = vrs_scaled_draws;
+    static auto previous_vrs_scaled_candidates = vrs_scaled_candidates;
+    const u64 depth_copies = GraphicsForensics::Read(Event::Depth32Copy);
+    const u64 depth_reuses = GraphicsForensics::Read(Event::Depth32LinearReuse);
+    const u64 depth_visible = GraphicsForensics::Read(Event::Depth32VisibleTiling);
+    const u64 alias_copies = BbAndroidPerf::ordered_alias_copies.load(std::memory_order_relaxed);
+    const u64 alias_bytes = BbAndroidPerf::alias_scratch_bytes_avoided.load(std::memory_order_relaxed);
+    static auto previous_depth_copies = depth_copies;
+    static auto previous_depth_reuses = depth_reuses;
+    static auto previous_depth_visible = depth_visible;
+    static auto previous_alias_copies = alias_copies;
+    static auto previous_alias_bytes = alias_bytes;
+    const u64 disjoint_boundaries =
+        BbAndroidPerf::disjoint_render_boundaries.load(std::memory_order_relaxed);
+    const u64 continued_clears = BbAndroidPerf::contiguous_clear_passes.load(std::memory_order_relaxed);
+    static auto previous_disjoint_boundaries = disjoint_boundaries;
+    static auto previous_continued_clears = continued_clears;
+    static auto previous_batch_limit = batch_limit;
+    static CriticalPathBudget critical_path;
+#if defined(ARCH_ARM64)
+    static auto previous_srt = Shader::ReadSrtWalkerStats();
+#endif
+    static double previous_cpu_ms = CpuClockMs();
+    static u32 frames = 0;
+    static double prepare_total = 0.0, lease_total = 0.0, ahead_total = 0.0;
+    const auto start_window = [&](double cpu_ms) {
+        started = now;
+        previous = timing;
+        previous_driver = driver;
+        previous_idle_ns = idle_ns;
+        previous_draw_calls = draw_calls;
+        previous_submit_tick = submit_tick;
+        previous_forced_flushes = forced_flushes;
+        previous_pass_splits = pass_splits;
+        previous_boundary_flushes = boundary_flushes;
+        previous_alias_copies = alias_copies;
+        previous_alias_bytes = alias_bytes;
+        previous_depth_copies = depth_copies;
+        previous_depth_reuses = depth_reuses;
+        previous_depth_visible = depth_visible;
+        previous_disjoint_boundaries = disjoint_boundaries;
+        previous_continued_clears = continued_clears;
+        previous_batch_limit = batch_limit;
+        previous_cpu_ms = cpu_ms;
+        frames = 0;
+        prepare_total = lease_total = ahead_total = 0.0;
+    };
+    if (batch_limit != previous_batch_limit) {
+        critical_path.Reset();
+        scheduler.ReportSampledRenderPasses(0);
+#if defined(ARCH_ARM64)
+        previous_srt = Shader::ReadSrtWalkerStats();
+#endif
+        start_window(CpuClockMs());
+        return;
+    }
+    ++frames;
+    prepare_total += prepare_ms;
+    lease_total += lease_ms;
+    ahead_total += ahead_ms;
+    const double seconds = std::chrono::duration<double>(now - started).count();
+    if (seconds < 5.0) {
+        return;
+    }
+    const double cpu_ms = CpuClockMs();
+    const double thread_delta = cpu_ms >= 0 && previous_cpu_ms >= 0 ? cpu_ms - previous_cpu_ms : -1;
+    const double gpu_ms = timing.available ? timing.gpu_span_ms - previous.gpu_span_ms : -1;
+    std::printf("PERF_DRAW frames=%u interval=%.2f s source=%ux%u composed=%ux%u "
+                "pm4_cpu_ms/frame=%.2f pm4_submit_idle_ms/frame=%.2f "
+                "prepare_ms/frame=%.2f frame_lease_ms/frame=%.2f frames_ahead_ms/frame=%.2f "
+                "draw_timeline_wait_ms/frame=%.2f draw_submit_lock_ms/frame=%.2f gpu_draw_span_ms/frame=%.2f "
+                "gpu_queries=%llu gpu_pending=%u gpu_skipped=%llu query_read_ms/frame=%.3f "
+                "batch_limit=%u draw_submits/frame=%.2f forced_batches/frame=%.2f "
+                "batch_pass_splits/frame=%.2f boundary_batches/frame=%.2f guest_draw_calls/frame=%.2f\n",
+                frames, seconds, input.width, input.height, composed.width, composed.height,
+                thread_delta >= 0 ? thread_delta / frames : -1.0,
+                double(idle_ns - previous_idle_ns) / 1e6 / frames, prepare_total / frames,
+                lease_total / frames, ahead_total / frames,
+                (timing.waiting_ms - previous.waiting_ms) / frames,
+                (timing.submit_lock_ms - previous.submit_lock_ms) / frames,
+                gpu_ms >= 0 ? gpu_ms / frames : -1.0,
+                static_cast<unsigned long long>(timing.completed - previous.completed), timing.pending,
+                static_cast<unsigned long long>(timing.skipped - previous.skipped),
+                (timing.query_cpu_ms - previous.query_cpu_ms) / frames, batch_limit,
+                double(submit_tick - previous_submit_tick) / frames,
+                double(forced_flushes - previous_forced_flushes) / frames,
+                double(pass_splits - previous_pass_splits) / frames,
+                double(boundary_flushes - previous_boundary_flushes) / frames,
+                double(draw_calls - previous_draw_calls) / frames);
+    std::printf("PERF_GPU_DRIVER frames=%u draw_submit_ms/frame=%.3f "
+                "timeline_query_ms/frame=%.3f timeline_queries=%llu "
+                "timeline_refreshes_skipped=%llu command_pool_growths=%llu\n",
+                frames, (timing.submit_driver_ms - previous.submit_driver_ms) / frames,
+                double(driver.query_ns - previous_driver.query_ns) / 1e6 / frames,
+                static_cast<unsigned long long>(driver.queries - previous_driver.queries),
+                static_cast<unsigned long long>(driver.refreshes_skipped -
+                                                previous_driver.refreshes_skipped),
+                static_cast<unsigned long long>(driver.pool_growths - previous_driver.pool_growths));
+    using Work = Scheduler::SampledWork;
+    const auto samples = [&](Work work) {
+        return timing.work_samples[u32(work)] - previous.work_samples[u32(work)];
+    };
+    const auto sample_ms = [&](Work work) {
+        const u64 count = samples(work);
+        return count ? (timing.work_ms[u32(work)] - previous.work_ms[u32(work)]) / count : -1.0;
+    };
+    std::printf("PERF_DEPTH32 frames=%u copies=%llu linear_reused=%llu visible_tiled=%llu "
+                "gpu_ms_per_sample full=%.3f/%llu reuse=%.3f/%llu visible=%.3f/%llu\n",
+                frames, static_cast<unsigned long long>(depth_copies - previous_depth_copies),
+                static_cast<unsigned long long>(depth_reuses - previous_depth_reuses),
+                static_cast<unsigned long long>(depth_visible - previous_depth_visible),
+                sample_ms(Work::DepthCopy), static_cast<unsigned long long>(samples(Work::DepthCopy)),
+                sample_ms(Work::ReusedDepthCopy),
+                static_cast<unsigned long long>(samples(Work::ReusedDepthCopy)),
+                sample_ms(Work::VisibleDepthCopy),
+                static_cast<unsigned long long>(samples(Work::VisibleDepthCopy)));
+    std::printf("PERF_GPU_COPY frames=%u ordered_alias_copies=%llu scratch_bytes_avoided=%llu\n",
+                frames, static_cast<unsigned long long>(alias_copies - previous_alias_copies),
+                static_cast<unsigned long long>(alias_bytes - previous_alias_bytes));
+    std::printf("PERF_GPU_PASS frames=%u sampling=1/97 gpu_ms_per_sample "
+                "no_color=%.3f/%llu color=%.3f/%llu multi_color=%.3f/%llu\n", frames,
+                sample_ms(Work::NoColorPass),
+                static_cast<unsigned long long>(samples(Work::NoColorPass)),
+                sample_ms(Work::ColorPass), static_cast<unsigned long long>(samples(Work::ColorPass)),
+                sample_ms(Work::MultiColorPass),
+                static_cast<unsigned long long>(samples(Work::MultiColorPass)));
+    std::printf("PERF_GPU_BOUNDARY frames=%u disjoint_skips=%llu continued_after_clear=%llu\n",
+                frames, static_cast<unsigned long long>(disjoint_boundaries - previous_disjoint_boundaries),
+                static_cast<unsigned long long>(continued_clears - previous_continued_clears));
+    const auto take = [](auto& counter) {
+        return static_cast<unsigned long long>(counter.exchange(0, std::memory_order_relaxed));
+    };
+    std::printf("PERF_DEPTH_ATLAS frames=%u candidates=%llu partial_passes=%llu "
+                "full_area_reopens=%llu pixels_excluded=%llu fragment_binds_elided=%llu\n", frames,
+                take(BbAndroidPerf::depth_atlas_area_candidates),
+                take(BbAndroidPerf::depth_atlas_area_passes),
+                take(BbAndroidPerf::depth_atlas_area_reopens),
+                take(BbAndroidPerf::depth_atlas_pixels_excluded),
+                take(BbAndroidPerf::depth_fragment_bindings_elided));
+    std::printf("PERF_VRS frames=%u draws=%llu scaled_draws=%llu scaled_candidates=%llu\n", frames,
+                static_cast<unsigned long long>(vrs_draws - previous_vrs_draws),
+                static_cast<unsigned long long>(vrs_scaled_draws - previous_vrs_scaled_draws),
+                static_cast<unsigned long long>(vrs_scaled_candidates - previous_vrs_scaled_candidates));
+    previous_vrs_draws = vrs_draws;
+    previous_vrs_scaled_draws = vrs_scaled_draws;
+    previous_vrs_scaled_candidates = vrs_scaled_candidates;
+    if (const u64 fsr_samples = samples(Work::Fsr31Dispatch)) {
+        std::printf("PERF_FSR31 frames=%u samples=%llu gpu_ms_per_sample=%.3f\n", frames,
+                    static_cast<unsigned long long>(fsr_samples), sample_ms(Work::Fsr31Dispatch));
+    }
+    if (BbStats::mirror_skipping.load(std::memory_order_relaxed)) {
+        const auto skipped = BbStats::mirror_skipped.exchange(0, std::memory_order_relaxed);
+        std::printf("PERF_MIRROR frames=%u skipped_draws=%llu\n", frames,
+                    static_cast<unsigned long long>(skipped));
+    }
+    scheduler.ReportSampledRenderPasses(frames);
+#if defined(ARCH_ARM64)
+    const auto srt = Shader::ReadSrtWalkerStats();
+    const u64 checks = srt.checks - previous_srt.checks;
+    std::printf("PERF_SRT native/frame=%.2f interpreter/frame=%.2f checks=%llu fallbacks=%llu "
+                "native_us/check=%.3f interpreter_us/check=%.3f\n",
+                double(srt.native_calls - previous_srt.native_calls) / frames,
+                double(srt.interpreted_calls - previous_srt.interpreted_calls) / frames,
+                static_cast<unsigned long long>(checks),
+                static_cast<unsigned long long>(srt.fallbacks - previous_srt.fallbacks),
+                checks ? double(srt.native_check_ns - previous_srt.native_check_ns) /
+                             double(checks) / 1000.0 : -1.0,
+                checks ? double(srt.interpreter_check_ns - previous_srt.interpreter_check_ns) /
+                             double(checks) / 1000.0 : -1.0);
+    previous_srt = srt;
+#endif
+    critical_path.Report(frames);
+    start_window(cpu_ms);
+}
+#endif
 } // namespace
 
 
@@ -203,6 +738,10 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
 
     frame_generator = std::make_unique<FrameGenerator>(instance, draw_scheduler);
     neural = std::make_unique<NeuralRendering>(instance, draw_scheduler);
+#ifdef __ANDROID__
+    draw_scheduler.EnableQueueTiming();
+    present_scheduler.EnableQueueTiming();
+#endif
     swapchain_frame_gen = frame_generator->Wanted();
     rasterizer->GetUpscaler().SetFrameGenerator(frame_generator.get());
     const vk::Extent2D extent = swapchain.GetExtent();
@@ -622,6 +1161,9 @@ static void SaveScreenshot(const Instance& instance, Scheduler& scheduler, vk::C
 Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& attribute,
                                VAddr cpu_address, u64 content_frame_id) {
     const s64 trace_start = BbTrace::enabled ? BbTrace::NowNs() : 0;
+#ifdef __ANDROID__
+    const auto prepare_start = FrameClock::now();
+#endif
 #ifdef _WIN32
     {
         // Neural rendering (off unless nr_enabled is set): F11 switches it off and on, Shift+F11 steps through the
@@ -683,11 +1225,20 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         }
     }
 
+#ifdef __ANDROID__
+    const auto lease_start = FrameClock::now();
+#endif
     Frame* frame = GetRenderFrame();
+#ifdef __ANDROID__
+    const auto lease_end = FrameClock::now();
+#endif
     // bbport: the accepted flip identity is authoritative (zero at startup is intentional);
     // the live counter is what a frame with no accepted flip falls back to.
     frame->content_frame_id = content_frame_id;
     frame->reflex_frame_id = content_frame_id;
+#ifdef __ANDROID__
+    frame->graphics_capture = AndroidGraphicsCapture::Take(content_frame_id, cpu_address);
+#endif
 
     const auto frame_subresources = vk::ImageSubresourceRange{
         .aspectMask = vk::ImageAspectFlagBits::eColor,
@@ -709,6 +1260,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     };
 
     draw_scheduler.EndRendering();
+    draw_scheduler.NoteExternalRendering();
     const auto cmdbuf = draw_scheduler.CommandBuffer();
     cmdbuf.pipelineBarrier2(vk::DependencyInfo{
         .imageMemoryBarrierCount = 1,
@@ -745,8 +1297,48 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
             .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
         };
         cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_read});
+#ifdef __ANDROID__
+        if (auto& capture = frame->graphics_capture) {
+            // The temporal override has already composited the game display.
+            auto to_transfer = to_read;
+            to_transfer.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands;
+            to_transfer.srcAccessMask = vk::AccessFlagBits2::eMemoryWrite;
+            to_transfer.dstStageMask = vk::PipelineStageFlagBits2::eCopy;
+            to_transfer.dstAccessMask = vk::AccessFlagBits2::eTransferRead;
+            to_transfer.oldLayout = vk::ImageLayout::eShaderReadOnlyOptimal;
+            to_transfer.newLayout = vk::ImageLayout::eTransferSrcOptimal;
+            cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_transfer});
+            capture->Read(AndroidGraphicsCapture::Stage::Game, instance, draw_scheduler, cmdbuf,
+                          display.image, vk::ImageLayout::eTransferSrcOptimal, display.format,
+                          image_size, "temporal display override");
+            auto restore = to_read;
+            restore.srcStageMask = vk::PipelineStageFlagBits2::eCopy;
+            restore.srcAccessMask = vk::AccessFlagBits2::eTransferRead;
+            restore.oldLayout = vk::ImageLayout::eTransferSrcOptimal;
+            cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &restore});
+        }
+#endif
     } else {
         auto& image = texture_cache.GetImage(image_id);
+#ifdef __ANDROID__
+        if (auto& capture = frame->graphics_capture) {
+            const auto& backing = image.backing->image.image_ci;
+            if (backing.samples == vk::SampleCountFlagBits::e1 &&
+                (backing.usage & vk::ImageUsageFlagBits::eTransferSrc)) {
+                runtime.Transit(&image, vk::ImageLayout::eTransferSrcOptimal,
+                                vk::PipelineStageFlagBits2::eCopy, vk::AccessFlagBits2::eTransferRead);
+                runtime.FlushBarriers();
+                capture->Read(AndroidGraphicsCapture::Stage::Game, instance, draw_scheduler, cmdbuf,
+                              image.GetImage(), vk::ImageLayout::eTransferSrcOptimal, backing.format,
+                              {image.info.size.width, image.info.size.height},
+                              fmt::format("guest={:#x} image_uid={} draw_tick={} view={}", cpu_address,
+                                          image.image_uid, draw_scheduler.CurrentTick(),
+                                          vk::to_string(view_info.format)));
+            } else {
+                capture->Skip(AndroidGraphicsCapture::Stage::Game, "display image is not copyable");
+            }
+        }
+#endif
         if (frame_dump) {
             runtime.Transit(&image, vk::ImageLayout::eTransferSrcOptimal,
                             vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead);
@@ -963,6 +1555,9 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         return env ? u32(std::max(0, std::atoi(env))) : 1u;
     }();
     s64 ahead_start = 0, ahead_end = 0;
+#ifdef __ANDROID__
+    const auto ahead_begin = FrameClock::now();
+#endif
     if (frames_ahead) {
         recent_frame_ticks.push_back(frame->ready_tick);
         while (recent_frame_ticks.size() > frames_ahead) {
@@ -979,6 +1574,14 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         BbTrace::prep_ns.store(u64(BbTrace::NowNs() - trace_start), std::memory_order_relaxed);
         BbTrace::ahead_wait_ns.store(u64(ahead_end - ahead_start), std::memory_order_relaxed);
     }
+#ifdef __ANDROID__
+    const auto end = FrameClock::now();
+    ReportDrawBudget(draw_scheduler,
+                     rasterizer->DrawBatchLimit(), image_size, {frame->width, frame->height},
+                     std::chrono::duration<double, std::milli>(end - prepare_start).count(),
+                     std::chrono::duration<double, std::milli>(lease_end - lease_start).count(),
+                     std::chrono::duration<double, std::milli>(end - ahead_begin).count());
+#endif
     return frame;
 }
 
@@ -1045,6 +1648,7 @@ Frame* Presenter::PrepareBlankFrame(bool present_thread, u64 content_frame_id) {
         .pImageMemoryBarriers = &pre_barrier,
     });
 
+    scheduler.NoteExternalRendering();
     cmdbuf.beginRendering(rendering_info);
     cmdbuf.endRendering();
 
@@ -1066,6 +1670,13 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     // Free the frame for reuse
     const auto free_frame = [&] {
         if (!is_reusing_frame) {
+#ifdef __ANDROID__
+            if (auto capture = std::exchange(frame->graphics_capture, {})) {
+                capture->Skip(AndroidGraphicsCapture::Stage::Port, "frame was not presented");
+                capture->Skip(AndroidGraphicsCapture::Stage::Swapchain, "frame was not presented");
+                capture->Finish("not submitted");
+            }
+#endif
             last_submit_frame = frame;
             std::scoped_lock fl{free_mutex};
             free_queue.push(frame);
@@ -1140,9 +1751,22 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     // source frame is complete on the GPU, an evenly spaced batch of copies is not an evenly
     // spaced sequence on the panel.
     // The source must be complete on the GPU before its images are spaced out.
+    bool wait_for_source = frame->source_scheduler != nullptr;
+#ifdef __ANDROID__
+    const bool bypass_performance = AndroidGraphicsCapture::BypassPerformanceChanges();
+    const bool recreate_suboptimal = AndroidGraphicsCapture::RepeatSuboptimalRecreation();
+    // PresentImage already submits a GPU wait for the source timeline semaphore.
+    // Only interpolated frames and latency pacing need the CPU completion timestamp.
+    const bool use_gpu_source_wait = instance.GetModelName() == "Adreno (TM) 840" &&
+                                     !bypass_performance && is_game_frame && !is_reusing_frame &&
+                                     !frame_gen && generated == 0 &&
+                                     !Reflex::IsActive() && frame->ready_semaphore &&
+                                     !frame->graphics_capture;
+    wait_for_source &= !use_gpu_source_wait;
+#endif
     const auto source_began = std::chrono::steady_clock::now();
-    if (frame->source_scheduler) {
-        frame->source_scheduler->Wait(frame->ready_tick);
+    if (wait_for_source) {
+        frame->source_scheduler->Wait(frame->ready_tick, 8);
     }
     const auto paced = std::chrono::steady_clock::now();
     const double source_wait_ms = std::chrono::duration<double, std::milli>(paced - source_began).count();
@@ -1152,13 +1776,13 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     static std::chrono::steady_clock::time_point last_completed{}, last_real_shown{};
     static double completion_ms = 16.7;
     if (!is_reusing_frame && is_game_frame) {
-        if (last_completed.time_since_epoch().count() != 0) {
+        if (wait_for_source && last_completed.time_since_epoch().count() != 0) {
             const double ms = std::chrono::duration<double, std::milli>(paced - last_completed).count();
             if (ms > 1.0 && ms < 100.0) {
                 completion_ms += (ms - completion_ms) * 0.1;
             }
         }
-        last_completed = paced;
+        last_completed = wait_for_source ? paced : std::chrono::steady_clock::time_point{};
     }
     const bool gpu_pacing = BbSettings::Get().fg_pacing_gpu.load(std::memory_order_relaxed) && generated &&
                             !is_reusing_frame && is_game_frame;
@@ -1221,6 +1845,12 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
             // blits: they must be done before the frame is drawn again.
             present_scheduler.Finish();
         }
+#ifdef __ANDROID__
+        // No present fence was submitted. The draw GPU still owns the source image.
+        if (use_gpu_source_wait && frame->source_scheduler) {
+            frame->source_scheduler->Wait(frame->ready_tick, 8);
+        }
+#endif
         free_frame();
         return;
     }
@@ -1295,17 +1925,70 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         }
     }
 
+#ifdef __ANDROID__
+    const auto present_timing = present_scheduler.ReadQueueTiming();
+#endif
     // A line every 30 s for support: how the game was running when something went wrong.
     if (is_game_frame && !is_reusing_frame) {
         static auto status_window = std::chrono::steady_clock::now();
         static u32 status_games = 0, status_images = 0, status_hitches = 0;
         static double status_worst_ms = 0.0;
         static auto status_prev = status_window;
+#ifdef __ANDROID__
+        using GraphicsForensics::Event;
+        constexpr u32 max_bucket_ms = 2048;
+        static std::array<u32, max_bucket_ms + 1> frame_times{};
+        static u32 samples = 0, gpu_source_wait_frames = 0;
+        static double source_wait_total = 0.0, present_total = 0.0;
+        static PresentCpuTimes present_parts{};
+        static bool status_bypass = bypass_performance;
+        static bool status_recreate_suboptimal = recreate_suboptimal;
+        static auto last_wsi = swapchain.GetWsiStats();
+        static auto last_present_timing = present_timing;
+        static u64 last_texture_hits = GraphicsForensics::Read(Event::TextureMemoHit);
+        static u64 last_texture_misses = GraphicsForensics::Read(Event::TextureMemoMiss);
+#endif
+        const auto status_now = std::chrono::steady_clock::now();
+#ifdef __ANDROID__
+        if (status_bypass != bypass_performance || status_recreate_suboptimal != recreate_suboptimal) {
+            status_bypass = bypass_performance;
+            status_recreate_suboptimal = recreate_suboptimal;
+            status_window = status_prev = status_now;
+            status_games = status_images = status_hitches = 0;
+            status_worst_ms = 0.0;
+            frame_times.fill(0);
+            samples = gpu_source_wait_frames = 0;
+            source_wait_total = present_total = 0.0;
+            present_parts = {};
+            last_wsi = swapchain.GetWsiStats();
+            last_present_timing = present_timing;
+            last_texture_hits = GraphicsForensics::Read(Event::TextureMemoHit);
+            last_texture_misses = GraphicsForensics::Read(Event::TextureMemoMiss);
+        }
+        source_wait_total += wait_for_source ? source_wait_ms : 0.0;
+        gpu_source_wait_frames += use_gpu_source_wait;
+        present_total +=
+            std::chrono::duration<double, std::milli>(last_real_shown - presented_generated).count();
+        present_parts.acquire_ms += last_present_cpu.acquire_ms;
+        present_parts.submit_ms += last_present_cpu.submit_ms;
+        present_parts.ready_wait_ms += last_present_cpu.ready_wait_ms;
+        present_parts.ready_waits += last_present_cpu.ready_waits;
+        present_parts.ready_timeouts += last_present_cpu.ready_timeouts;
+        present_parts.queue_lock_ms += last_present_cpu.queue_lock_ms;
+        present_parts.queue_present_ms += last_present_cpu.queue_present_ms;
+#endif
         ++status_games;
         status_images += 1 + shown;
-        const auto status_now = std::chrono::steady_clock::now();
         {
             const double frame_ms = std::chrono::duration<double, std::milli>(status_now - status_prev).count();
+#ifdef __ANDROID__
+            if (status_now > status_prev) {
+                const auto bucket =
+                    static_cast<u32>(std::min(std::ceil(frame_ms), double(max_bucket_ms)));
+                ++frame_times[bucket];
+                ++samples;
+            }
+#endif
             status_prev = status_now;
             status_worst_ms = std::max(status_worst_ms, frame_ms);
             status_hitches += frame_ms > 50.0 ? 1 : 0;
@@ -1320,6 +2003,60 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
                                                             : BbSettings::FrameGenName(cfg.frame_gen),
                         BbSettings::AaName(cfg.aa_mode));
             std::printf("; worst frame %.0f ms, %u over 50 ms", status_worst_ms, status_hitches);
+#ifdef __ANDROID__
+            const auto percentile = [&](u32 percent) {
+                const u32 rank = (samples * percent + 99) / 100;
+                u32 total = 0;
+                for (u32 bucket = 0; bucket < frame_times.size(); ++bucket) {
+                    total += frame_times[bucket];
+                    if (total >= rank) {
+                        return bucket;
+                    }
+                }
+                return max_bucket_ms;
+            };
+            const auto hits = GraphicsForensics::Read(Event::TextureMemoHit);
+            const auto misses = GraphicsForensics::Read(Event::TextureMemoMiss);
+            std::printf("; perf=%s p95=%u ms p99=%u ms cpu_source_wait=%.2f ms/frame "
+                        "cpu_present=%.2f ms/frame gpu_source_wait_frames=%u/%u "
+                        "texture_memo_hits=%llu texture_memo_misses=%llu",
+                        status_bypass ? "baseline" : "auto", percentile(95), percentile(99),
+                        source_wait_total / status_games, present_total / status_games,
+                        gpu_source_wait_frames, status_games,
+                        static_cast<unsigned long long>(hits - last_texture_hits),
+                        static_cast<unsigned long long>(misses - last_texture_misses));
+            std::printf("; present_cpu_ms/frame acquire=%.2f submit=%.2f ready_wait=%.2f "
+                        "queue_lock=%.2f queue_present=%.2f ready_wait_frames=%u ready_timeouts=%u",
+                        present_parts.acquire_ms / status_games,
+                        present_parts.submit_ms / status_games,
+                        present_parts.ready_wait_ms / status_games,
+                        present_parts.queue_lock_ms / status_games,
+                        present_parts.queue_present_ms / status_games,
+                        present_parts.ready_waits, present_parts.ready_timeouts);
+            const auto wsi = swapchain.GetWsiStats();
+            std::printf("; wsi=%s suboptimal_acquire=%llu suboptimal_present=%llu "
+                        "swapchain_recreates=%llu swapchain_recreate=%.2f ms/frame",
+                        status_recreate_suboptimal ? "recreate_029" : "auto",
+                        static_cast<unsigned long long>(wsi.suboptimal_acquires - last_wsi.suboptimal_acquires),
+                        static_cast<unsigned long long>(wsi.suboptimal_presents - last_wsi.suboptimal_presents),
+                        static_cast<unsigned long long>(wsi.recreations - last_wsi.recreations),
+                        (wsi.recreation_ms - last_wsi.recreation_ms) / status_games);
+            last_wsi = wsi;
+            const double present_gpu = present_timing.available
+                                           ? (present_timing.gpu_span_ms - last_present_timing.gpu_span_ms) / status_games
+                                           : -1.0;
+            std::printf("; gpu_present_span=%.2f ms/frame gpu_present_queries=%llu gpu_present_skipped=%llu",
+                        present_gpu,
+                        static_cast<unsigned long long>(present_timing.completed - last_present_timing.completed),
+                        static_cast<unsigned long long>(present_timing.skipped - last_present_timing.skipped));
+            last_present_timing = present_timing;
+            last_texture_hits = hits;
+            last_texture_misses = misses;
+            frame_times.fill(0);
+            samples = gpu_source_wait_frames = 0;
+            source_wait_total = present_total = 0.0;
+            present_parts = {};
+#endif
             {
                 // Game files looked for and not found (runtime_file.c): on disk, and answered from memory.
                 static u64 last_slow = 0, last_fast = 0, last_us = 0;
@@ -1498,14 +2235,29 @@ void Presenter::UpdateFrameGenLimit(bool wanted, double work_ms) {
 }
 
 bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool notify_launcher) {
-    if (!swapchain.AcquireNextImage()) {
+#ifdef __ANDROID__
+    using Clock = std::chrono::steady_clock;
+    if (notify_launcher) {
+        last_present_cpu = {};
+    }
+    const auto acquire_start = notify_launcher ? Clock::now() : Clock::time_point{};
+    const auto elapsed_ms = [](Clock::time_point start, Clock::time_point end) {
+        return std::chrono::duration<double, std::milli>(end - start).count();
+    };
+#endif
+    if (!swapchain.AcquireNextImage(present_scheduler)) {
         swapchain.Recreate(window.GetWidth(), window.GetHeight());
-        if (!swapchain.AcquireNextImage()) {
+        if (!swapchain.AcquireNextImage(present_scheduler)) {
             // User resizes the window too fast and GPU can't keep up. Skip this frame.
             LOG_WARNING(Render_Vulkan, "Skipping frame!");
             return false;
         }
     }
+#ifdef __ANDROID__
+    if (notify_launcher) {
+        last_present_cpu.acquire_ms = elapsed_ms(acquire_start, Clock::now());
+    }
+#endif
 
     // Reset fence for queue submission. Do it here instead of GetRenderFrame() because we may
     // skip frame because of slow swapchain recreation. If a frame skip occurs, we skip signal
@@ -1531,6 +2283,15 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool noti
     scheduler.SetFrameId(frame->reflex_frame_id);
     const bool reflex_ordinary = last && !reflex_grouped;
     const auto cmdbuf = scheduler.CommandBuffer();
+#ifdef __ANDROID__
+    auto capture = last && notify_launcher ? std::exchange(frame->graphics_capture, {}) : nullptr;
+#endif
+    const bool capture_swapchain =
+#ifdef __ANDROID__
+        bool(capture);
+#else
+        false;
+#endif
 
     if (EmulatorSettings.IsVkHostMarkersEnabled()) {
         cmdbuf.beginDebugUtilsLabelEXT(vk::DebugUtilsLabelEXT{
@@ -1575,6 +2336,16 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool noti
         cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
                                vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
                                {}, {}, pre_barriers);
+#ifdef __ANDROID__
+        if (capture) {
+            const auto format = hdr_frame ? vk::Format::eA2B10G10R10UnormPack32
+                                          : FrameGenerator::ColorFormat;
+            capture->Read(AndroidGraphicsCapture::Stage::Port, instance, scheduler, cmdbuf,
+                          image, vk::ImageLayout::eTransferSrcOptimal, format,
+                          {frame->width, frame->height},
+                          fmt::format("present_tick={} hdr={}", scheduler.CurrentTick(), hdr_frame));
+        }
+#endif
         const vk::ImageBlit blit =
             MakeImageBlitFit(frame->width, frame->height, extent.width, extent.height);
         // bbport: the clear only fills the bars around a frame of another aspect ratio; a blit covering the
@@ -1603,15 +2374,19 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool noti
         // bbport: the settings menu / FPS counter over the frame, at display resolution.
         BbOverlay::NotePresent();
         const bool overlay = BbOverlay::Visible() && !hdr_output;
+        const auto final_layout = capture_swapchain ? vk::ImageLayout::eTransferSrcOptimal
+                                                   : vk::ImageLayout::ePresentSrcKHR;
+        const auto final_access = capture_swapchain ? vk::AccessFlagBits::eTransferRead
+                                                   : vk::AccessFlagBits::eNone;
         const std::array post_barriers{
             vk::ImageMemoryBarrier{
                 .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
                 .dstAccessMask = overlay ? vk::AccessFlagBits::eColorAttachmentRead |
                                                vk::AccessFlagBits::eColorAttachmentWrite
-                                         : vk::AccessFlagBits::eNone,
+                                         : final_access,
                 .oldLayout = vk::ImageLayout::eTransferDstOptimal,
                 .newLayout = overlay ? vk::ImageLayout::eColorAttachmentOptimal
-                                     : vk::ImageLayout::ePresentSrcKHR,
+                                     : final_layout,
                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                 .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                 .image = swapchain_image,
@@ -1635,18 +2410,39 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool noti
             BbOverlay::Render(cmdbuf, swapchain.ImageView(), extent);
             const vk::ImageMemoryBarrier to_present{
                 .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
-                .dstAccessMask = vk::AccessFlagBits::eNone,
+                .dstAccessMask = final_access,
                 .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
-                .newLayout = vk::ImageLayout::ePresentSrcKHR,
+                .newLayout = final_layout,
                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                 .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                 .image = swapchain_image,
                 .subresourceRange = color_range,
             };
             cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput,
-                                   vk::PipelineStageFlagBits::eBottomOfPipe,
+                                   capture_swapchain ? vk::PipelineStageFlagBits::eTransfer
+                                                     : vk::PipelineStageFlagBits::eBottomOfPipe,
                                    vk::DependencyFlagBits::eByRegion, {}, {}, to_present);
         }
+#ifdef __ANDROID__
+        if (capture) {
+            const auto format = swapchain.GetHDR() ? vk::Format::eA2B10G10R10UnormPack32
+                                                   : swapchain.GetSurfaceFormat().format;
+            capture->Read(AndroidGraphicsCapture::Stage::Swapchain, instance, scheduler, cmdbuf,
+                          swapchain_image, vk::ImageLayout::eTransferSrcOptimal, format, extent,
+                          fmt::format("blit=({},{})->({},{}) port_overlay={} hdr={}",
+                                      blit.dstOffsets[0].x, blit.dstOffsets[0].y, blit.dstOffsets[1].x,
+                                      blit.dstOffsets[1].y, overlay, swapchain.GetHDR()));
+            const vk::ImageMemoryBarrier2 to_present{
+                .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
+                .srcAccessMask = vk::AccessFlagBits2::eTransferRead,
+                .oldLayout = vk::ImageLayout::eTransferSrcOptimal,
+                .newLayout = vk::ImageLayout::ePresentSrcKHR,
+                .image = swapchain_image,
+                .subresourceRange = color_range,
+            };
+            cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_present});
+        }
+#endif
     }
     if (EmulatorSettings.IsVkHostMarkersEnabled()) {
         cmdbuf.endDebugUtilsLabelEXT();
@@ -1656,13 +2452,46 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool noti
 
     SubmitInfo info{};
     info.AddWait(swapchain.GetImageAcquiredSemaphore());
+    // The source is read by a transfer, before any color attachment output.
     info.AddWait(frame->ready_semaphore, frame->ready_tick);
     info.AddSignal(swapchain.GetPresentReadySemaphore());
     if (last) {
         // Also covers the generated frames' submissions before it on this queue.
         info.AddSignal(frame->present_done);
     }
+#ifdef __ANDROID__
+    const auto submit_start = notify_launcher ? Clock::now() : Clock::time_point{};
+#endif
+    const u64 submission_tick = scheduler.CurrentTick();
     scheduler.Flush(info);
+#ifdef __ANDROID__
+    if (notify_launcher) {
+        last_present_cpu.submit_ms = elapsed_ms(submit_start, Clock::now());
+    }
+    static const auto ready_wait_enabled = [] {
+        const char* setting = std::getenv("BB_ANDROID_PRESENT_READY_WAIT");
+        return !setting || setting[0] != '0';
+    }();
+    const bool watch_present = ready_wait_enabled && notify_launcher && !capture &&
+                               !frame_generator->Wanted() && swapchain.UsesMailbox() &&
+                               instance.GetModelName() == "Adreno (TM) 840";
+    const bool wait_ready = watch_present && mailbox_present_wait.UseTimelineWait();
+    if (wait_ready) {
+        const auto start = Clock::now();
+        const auto timeline = scheduler.GetWorkSemaphore()->Handle();
+        const vk::SemaphoreWaitInfo wait{
+            .semaphoreCount = 1,
+            .pSemaphores = &timeline,
+            .pValues = &submission_tick,
+        };
+        // Let graphics submissions proceed while waiting for the copy's timeline. Keep
+        // the binary WSI semaphore in the present call, including on timeout.
+        const auto result = instance.GetDevice().waitSemaphores(wait, 4'000'000);
+        last_present_cpu.ready_wait_ms = elapsed_ms(start, Clock::now());
+        last_present_cpu.ready_waits = 1;
+        last_present_cpu.ready_timeouts = result == vk::Result::eTimeout;
+    }
+#endif
 
     if (last) {
         Reflex::TraceCpuPresent(frame->content_frame_id);
@@ -1670,12 +2499,33 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool noti
     Reflex::OnPresentBegin(frame->reflex_frame_id, reflex_ordinary);
     // Present to swapchain.
     {
+#ifdef __ANDROID__
+        const auto lock_start = notify_launcher ? Clock::now() : Clock::time_point{};
+#endif
         std::scoped_lock submit_lock{Scheduler::submit_mutex};
-        const bool presented = swapchain.Present();
-        if (presented && notify_launcher) {
+#ifdef __ANDROID__
+        const auto present_start = notify_launcher ? Clock::now() : Clock::time_point{};
+#endif
+        const auto presentation = swapchain.Present(submission_tick);
+#ifdef __ANDROID__
+        if (notify_launcher) {
+            last_present_cpu.queue_lock_ms = elapsed_ms(lock_start, present_start);
+            last_present_cpu.queue_present_ms = elapsed_ms(present_start, Clock::now());
+        }
+        if (watch_present && !wait_ready) {
+            mailbox_present_wait.ObserveDriver(last_present_cpu.queue_present_ms);
+        }
+        if (capture) {
+            capture->Finish(presentation.CountsGameFrame(true) ? "queued" : "not queued");
+        }
+#endif
+        if (presentation.CountsGameFrame(notify_launcher)) {
+            const auto output = swapchain.GetExtent();
+            BbPerformance::GameFramePresented(frame->width, frame->height,
+                                              output.width, output.height);
             BbLauncherReady::GameFramePresented(true, false);
         }
-        if (!presented && window.GetWidth() != 0 && window.GetHeight() != 0) {
+        if (presentation.recreate && window.GetWidth() != 0 && window.GetHeight() != 0) {
             swapchain.Recreate(window.GetWidth(), window.GetHeight());
         }
     }

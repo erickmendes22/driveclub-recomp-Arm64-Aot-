@@ -1,0 +1,142 @@
+// Test the AOT runtime from the APK with a deliberately small ABI-v2 unit library.
+// The units below stand in for compiler output: no JIT and no game files.
+#include "../cpu/aot/guest_state.h"
+#include "../src/guest_cpu.h"
+#include <bit>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <sys/mman.h>
+#include <thread>
+#include <unistd.h>
+
+namespace {
+constexpr unsigned char guest_code[] = {0x48, 0x89, 0xf8, 0x48, 0x01, 0xf0, 0xc3};
+constexpr unsigned char guest_return_test[] = {0xc3};
+[[maybe_unused]] constexpr uint64_t hash_code(const auto& code) {
+    uint64_t h = 1469598103934665603ull;
+    for (auto b : code) {
+        h ^= b == 0x65 ? 0x64 : b;
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+}
+
+#ifdef DRIVECLUB_AOT_TEST_UNIT
+extern "C" void bbr_dispatch(GuestState* s, uint64_t address);
+#endif
+
+namespace {
+#ifdef DRIVECLUB_AOT_TEST_UNIT
+void add(GuestState* s) {
+    s->gregs[bbaot::RAX] = s->gregs[bbaot::RDI] + s->gregs[bbaot::RSI];
+    s->rip = *reinterpret_cast<uint64_t*>(s->gregs[bbaot::RSP]);
+    s->gregs[bbaot::RSP] += 8;
+}
+void check_returns(GuestState* s) {
+    const auto host = s->gregs[bbaot::RDI];
+    const bool floating = s->gregs[bbaot::RSI] != 0;
+    s->gregs[bbaot::RDI] = 21;
+    s->gregs[bbaot::RSI] = 34;
+    bbr_dispatch(s, host);
+    bool matched;
+    if (floating) {
+        matched = std::bit_cast<double>(s->xmm.sse.data[0][0]) == 22.5 &&
+                  std::bit_cast<double>(s->xmm.sse.data[1][0]) == 36.5;
+    } else {
+        matched = s->gregs[bbaot::RAX] == 22 && s->gregs[bbaot::RDX] == 36;
+    }
+    s->gregs[bbaot::RAX] = matched;
+}
+struct UnitEntry { uint64_t vaddr; void (*fn)(GuestState*); };
+#else
+extern "C" void* runtime_low_map(size_t, int);
+uint64_t host_add(uint64_t a, uint64_t b) { return a + b + 1; }
+uint64_t host_many(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f,
+                   uint64_t g, uint64_t h, uint64_t i, uint64_t j, uint64_t k, uint64_t l,
+                   uint64_t m, uint64_t n, uint64_t o, uint64_t p) {
+    return a + 2*b + 3*c + 4*d + 5*e + 6*f + 7*g + 8*h + 9*i + 10*j + 11*k + 12*l +
+           13*m + 14*n + 15*o + 16*p;
+}
+uint64_t host_fp(uint64_t integer, double a, double b, double c, double d, double e,
+                 double f, double g, double h) {
+    return integer + uint64_t(a + 2*b + 3*c + 4*d + 5*e + 6*f + 7*g + 8*h);
+}
+struct Words { uint64_t first, second; };
+struct Doubles { double first, second; };
+struct Large { uint64_t first, second, third; };
+Words host_words(uint64_t a, uint64_t b) { return {a + 1, b + 2}; }
+Doubles host_doubles(uint64_t a, uint64_t b) { return {a + 1.5, b + 2.5}; }
+Large host_large(uint64_t output, uint64_t value) { return {value, value + 1, output ^ value}; }
+uint64_t host_reentry(uint64_t entry) {
+    const uint64_t args[] = {17, 25};
+    return guest_cpu_call(entry, 2, args) + 1;
+}
+#endif
+}
+#ifdef DRIVECLUB_AOT_TEST_UNIT
+extern "C" {
+extern const uint32_t bbr_abi_version = 2;
+extern const uint64_t bbr_unit_count = 2;
+extern const UnitEntry bbr_units[] = {{0, add}, {sizeof(guest_code), check_returns}};
+extern const uint64_t bbr_unit_hash[] = {hash_code(guest_code), hash_code(guest_return_test)};
+extern const uint8_t bbr_unit_extra[] = {0, 0};
+extern const uint64_t bbr_text_end = sizeof(guest_code) + sizeof(guest_return_test);
+uint64_t bbr_image_base = 0;
+extern const uint64_t bbr_image_hash = 0;
+extern const uint64_t bbr_abi_flags = 0;
+}
+#else
+int main(int argc, char** argv) {
+    if (argc != 2 || setenv("BB_AOT", argv[1], 1) != 0) return 1;
+    unsetenv("BB_AOT_ELF");
+    const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    void* image = runtime_low_map(page, PROT_READ | PROT_WRITE);
+    if (!image) return 2;
+    std::memcpy(image, guest_code, sizeof(guest_code));
+    std::memcpy(static_cast<unsigned char*>(image) + sizeof(guest_code),
+                guest_return_test, sizeof(guest_return_test));
+    // No executable guest mapping is necessary: only native units can execute.
+    guest_cpu_init(runtime_low_map);
+    const uintptr_t base = reinterpret_cast<uintptr_t>(image);
+    guest_cpu_code(base, page);
+    const uint64_t args[] = {17, 25};
+    if (guest_cpu_call(base, 2, args) != 42) return 3;
+    const auto thunk = guest_cpu_host_function(reinterpret_cast<void*>(host_add));
+    if (guest_cpu_call(thunk, 2, args) != 43) return 4;
+    const auto nested = guest_cpu_host_function(reinterpret_cast<void*>(host_reentry));
+    const uint64_t entry = base;
+    if (guest_cpu_call(nested, 1, &entry) != 43) return 5;
+    uint64_t worker_result = 0;
+    std::thread worker([&] {
+        worker_result = guest_cpu_call(nested, 1, &entry);
+        guest_cpu_thread_end();
+    });
+    worker.join();
+    if (worker_result != 43 || guest_cpu_call(base, 2, args) != 42) return 6;
+    const uint64_t many[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    const auto many_thunk = guest_cpu_host_function(reinterpret_cast<void*>(host_many));
+    if (guest_cpu_call(many_thunk, 16, many) != 1496) return 7;
+    uint64_t xmm[8];
+    for (unsigned i = 0; i < 8; ++i) xmm[i] = std::bit_cast<uint64_t>(double(i + 1));
+    const auto fp_thunk = guest_cpu_host_function(reinterpret_cast<void*>(host_fp));
+    if (guest_cpu_call_xmm(fp_thunk, 1, args, 8, xmm) != 221) return 8;
+    const uint64_t words[] = {guest_cpu_host_function(reinterpret_cast<void*>(host_words)), 0};
+    const uint64_t doubles[] = {guest_cpu_host_function(reinterpret_cast<void*>(host_doubles)), 1};
+    const uintptr_t return_test_entry = base + sizeof(guest_code);
+    if (!guest_cpu_call(return_test_entry, 2, words)) return 9;
+    if (!guest_cpu_call(return_test_entry, 2, doubles)) return 10;
+    Large large{};
+    const uint64_t large_args[] = {reinterpret_cast<uint64_t>(&large), 1234};
+    const auto large_thunk = guest_cpu_host_function(reinterpret_cast<void*>(host_large));
+    guest_cpu_call(large_thunk, 2, large_args);
+    if (large.first != 1234 || large.second != 1235 || large.third != (large_args[0] ^ 1234)) return 11;
+    std::puts("PASS: AOT host bridge passes 16 integers, 8 FP arguments, register pairs and indirect returns");
+    guest_cpu_thread_end();
+    munmap(image, page);
+    std::puts("PASS: AOT dispatch, ARM64 host bridge, nested guest calls and thread isolation");
+    return 0;
+}
+#endif

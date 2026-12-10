@@ -1,0 +1,72 @@
+plugins {
+    id 'com.android.application' version '8.7.3'
+}
+
+def targetAbi = providers.gradleProperty('launcherTestAbi').getOrElse('arm64-v8a')
+// ARM64 game builds default to local AOT; FEX is an explicit compatibility backend.
+def cpuBackend = providers.gradleProperty('driveclubCpu').getOrElse(targetAbi == 'arm64-v8a' ? 'aot' : 'launcher')
+if (!(cpuBackend in ['fex', 'aot', 'launcher'])) throw new GradleException("Unknown Driveclub CPU backend: " + cpuBackend)
+if (cpuBackend == 'launcher' && targetAbi == 'arm64-v8a')
+    throw new GradleException('Launcher-only mode is for the x86_64 emulator')
+def aotEnabled = cpuBackend == 'aot'
+if (aotEnabled && targetAbi != 'arm64-v8a')
+    throw new GradleException("Driveclub AOT requires arm64-v8a")
+
+android {
+    buildFeatures { buildConfig true }
+    namespace 'org.driveclub.port'
+    compileSdk 35
+    buildToolsVersion '35.0.0'
+    ndkVersion '29.0.14206865'
+    useLibrary 'android.test.runner', false
+    useLibrary 'android.test.base', false
+    packaging { jniLibs { useLegacyPackaging true } }
+
+    defaultConfig {
+        applicationId 'org.driveclub.port'
+        manifestPlaceholders = [driveclubLabel: 'Driveclub Android']
+        minSdk 30
+        targetSdk 35
+        versionCode (aotEnabled ? 69 : 48)
+        versionName (aotEnabled ? '0.69-AOT' : '0.48')
+        testInstrumentationRunner 'android.test.InstrumentationTestRunner'
+        buildConfigField 'boolean', 'GAME_RUNTIME', (targetAbi == 'arm64-v8a').toString()
+        buildConfigField 'boolean', 'CPU_AOT', aotEnabled.toString()
+        externalNativeBuild { cmake {
+            arguments '-DANDROID_STL=c++_shared', '-DCMAKE_BUILD_TYPE=Release',
+                      "-DDRIVECLUB_ANDROID_AOT=${aotEnabled ? 'ON' : 'OFF'}"
+        } }
+        ndk { abiFilters targetAbi }
+    }
+    externalNativeBuild {
+        cmake {
+            path file('CMakeLists.txt')
+            version '3.31.6'
+        }
+    }
+}
+
+// Ship the same artwork as the desktop launcher from its original source files.
+def artwork = tasks.register('prepareLauncherArtwork', Sync) {
+    into layout.buildDirectory.dir('generated/launcherArt/drawable-nodpi')
+    from('../launcher/assets/backgrounds/page-2.png') { rename { 'garage_cover.png' } }
+    from('../launcher/assets/brand/logo-red.png') { rename { 'driveclub_wordmark.png' } }
+    from('../packaging/appimage/driveclub-recomp.png') { rename { 'driveclub_icon.png' } }
+}
+android.sourceSets.main.res.srcDir(layout.buildDirectory.dir('generated/launcherArt'))
+tasks.named('preBuild').configure { dependsOn artwork }
+
+android.sourceSets.main.assets.srcDir('../patches')
+android.sourceSets.main.assets.srcDir('../out/android-driver/assets')
+android.sourceSets.androidTest.assets.srcDir('../out/pkg-fixtures')
+if (aotEnabled) {
+    android.sourceSets.main.jniLibs.srcDir('../out/android-aot/jniLibs')
+    android.sourceSets.main.assets.srcDirs('src/aot/assets', '../out/android-aot/assets')
+    android.packaging.jniLibs.keepDebugSymbols.add('**/libbbrecomp.so')
+    tasks.named('preBuild').configure {
+        doFirst {
+            if (!file('../out/android-aot/jniLibs/arm64-v8a/libbbrecomp.so').isFile())
+                throw new GradleException('Run android/tools/stage-aot-compiler.sh before assembling Driveclub AOT')
+        }
+    }
+}

@@ -33,6 +33,10 @@ struct Liverpool;
 
 namespace Vulkan {
 
+#ifdef __ANDROID__
+class AndroidGraphicsCapture;
+#endif
+
 struct Frame {
     u32 width;
     u32 height;
@@ -49,6 +53,9 @@ struct Frame {
     /// The same identity for the CPU-side latency trace, kept separate so a mode change cannot
     /// make a driver report and a local sample disagree about which frame they describe.
     u64 content_frame_id{};
+#ifdef __ANDROID__
+    std::shared_ptr<AndroidGraphicsCapture> graphics_capture;
+#endif
     /// Monotonic accepted-flip ticket the bounded backlog registers and retires by. It is not the
     /// content identity: a content id can repeat across accepted flips, which would make the
     /// backlog undercount its outstanding depth and stall the guest.
@@ -162,6 +169,19 @@ private:
     void SetExpectedGameSize(s32 width, s32 height);
 
 private:
+#ifdef __ANDROID__
+    struct PresentCpuTimes {
+        double acquire_ms{};
+        double submit_ms{};
+        double ready_wait_ms{};
+        double queue_lock_ms{};
+        double queue_present_ms{};
+        unsigned ready_waits{};
+        unsigned ready_timeouts{};
+    };
+    PresentCpuTimes last_present_cpu;
+    MailboxPresentWait mailbox_present_wait;
+#endif
     float expected_ratio{1920.0 / 1080.0f};
     u32 expected_frame_width{1920};
     u32 expected_frame_height{1080};

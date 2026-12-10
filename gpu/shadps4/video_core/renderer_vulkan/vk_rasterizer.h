@@ -3,12 +3,17 @@
 
 #pragma once
 
+#include <array>
+#include <utility>
 #include <unordered_map>
 
+#include "bbport_mapped_ranges.h"
 #include "common/recursive_lock.h"
+#include "common/ordered_guest_reads.h"
 #include "common/shared_first_mutex.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/page_manager.h"
+#include "video_core/renderer_vulkan/vk_android_graphics_capture.h"
 #include "video_core/renderer_vulkan/vk_bind_helper.h"
 #include "video_core/renderer_vulkan/vk_camera_motion.h"
 #include "video_core/renderer_vulkan/vk_drive_aa.h"
@@ -19,6 +24,7 @@
 #include "video_core/renderer_vulkan/vk_draw_prep.h"
 #include "video_core/renderer_vulkan/vk_temporal_upscaler.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
+#include "video_core/renderer_vulkan/lighting_diagnostics.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/texture_cache/texture_cache.h"
 
@@ -107,6 +113,7 @@ public:
 
     void DispatchDirect();
     void DispatchIndirect(VAddr address, u32 offset, u32 size);
+    [[nodiscard]] u32 DrawBatchLimit() const;
 
     void ScopeMarker(fmt::string_view fmt, fmt::format_args args, auto&& func) {
         if (host_markers_enabled) {
@@ -147,15 +154,25 @@ public:
     /// Runs `task(rasterizer, copy of data)` in order with the draws: on the draw recording
     /// thread while the draw pipeline is in use (PipelinedTasks), else here after a drain.
     using OrderedTask = void (*)(Rasterizer& rasterizer, const u8* data);
+    struct GuestWriteRange {
+        VAddr address;
+        u64 bytes;
+    };
     /// Returns true when the task was handed to the recording thread (not run yet).
     /// `writes_guest_memory`: a PipelinedMemoryWrites task that writes guest memory, so the next
     /// pipeline selection waits for it (WaitQueuedMemoryWrites); a flip signal or a DMA into GDS does not.
     bool RunInOrder(OrderedTask task, const void* data, u32 size,
-                    u64 toggle = BbToggle::PipelinedTasks, bool writes_guest_memory = true);
+                    u64 toggle = BbToggle::PipelinedTasks, bool writes_guest_memory = true,
+                    std::optional<GuestWriteRange> write = std::nullopt);
     /// bbport: stage A, before a pipeline selection: WriteData/DMA queued for stage B may write the
     /// descriptor tables the selection walks; wait until stage B has run the last one.
-    void WaitQueuedMemoryWrites();
+    void WaitQueuedMemoryWrites(BbAndroidPerf::MemoryWait source =
+                                    BbAndroidPerf::MemoryWait::Graphics);
+    void OrderConstantDump(VAddr address, u64 bytes);
     u64 last_memory_task = 0;
+    /// A deferred dispatch consumes guest tables on the recording thread.
+    /// Stage A must reach this position before it reads or replaces those tables.
+    u64 last_deferred_compute = 0;
     /// Stage A: the draw pipe position after the last handed-over packet, and whether the
     /// recording thread has run everything before a position.
     [[nodiscard]] u64 DrawPipeHead() const {
@@ -173,7 +190,10 @@ public:
     void RetireSubmission();
     /// Stage A: guest memory the recording thread will write for work handed to it (storage
     /// buffers, DMA, WriteData, fences); constants overlapping it are bound there, not copied here.
+    /// Associate a PM4 write range with the ordered packet just committed.
     void NotePendingGpuWrite(VAddr address, u64 size);
+    u64 LatestDrawWrite(VAddr address, u64 size) const;
+    bool WaitForLabelProducer(u64 position);
     /// Before a guest-visible write: fences deferred earlier are written first.
     void WaitDeferredSignals() {
         scheduler.WaitDeferredSignals();
@@ -214,9 +234,11 @@ public:
     bool IsPageGpuModified(VAddr addr);
     void ProcessDownloadImages();
     bool IsMapped(VAddr addr, u64 size);
+    bool IsPhysicallyMapped(VAddr addr, u64 size);
     void MapMemory(VAddr addr, u64 size);
     void RegisterMemory(VAddr addr, u64 size);
     void UnmapMemory(VAddr addr, u64 size);
+    void SetPrtAperture(unsigned id, VAddr addr, u64 size);
 
     u64 Flush();
     void Finish();
@@ -228,9 +250,9 @@ public:
 
     template <typename Func>
     void ForEachMappedRangeInRange(VAddr addr, u64 size, Func&& func) {
-        const auto range = decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
+        const auto range = BbGpu::MappedMemoryRanges::Set::interval_type::right_open(addr, addr + size);
         Common::RecursiveSharedLock lock{mapped_ranges_mutex};
-        for (const auto& mapped_range : (mapped_ranges & range)) {
+        for (const auto& mapped_range : (memory_ranges.Mapped() & range)) {
             func(mapped_range);
         }
     }
@@ -241,7 +263,10 @@ public:
 #endif
 
 private:
+    template <bool physical>
+    bool IsMappedRange(VAddr addr, u64 size);
     void PrepareRenderState(const GraphicsPipeline* pipeline);
+    void BeginDrawPass(const GraphicsPipeline& pipeline, const RenderState& state);
     RenderState BeginRendering(const GraphicsPipeline* pipeline);
     RenderState BeginRenderingFull(const GraphicsPipeline* pipeline);
     /// bbport: a draw continuing the open render pass with the same inputs gets the same render
@@ -304,9 +329,44 @@ private:
 
     bool FilterDraw();
     bool FilterDrawPasses() const;
+#ifdef __ANDROID__
+    void FlushBatchAtRenderBoundary(const GraphicsPipeline* pipeline);
+#endif
     void FlushLongBatch();
     void CaptureHdrHudless(VideoCore::ImageId display, VAddr address);
     void InvalidateHdrHudless(VAddr address);
+#ifdef __ANDROID__
+    struct SceneCaptureInput {
+        VideoCore::ImageId id{};
+        vk::Format view_format{};
+        u32 binding{};
+        u32 rank{};
+    };
+    void FindSceneCaptureInput(VideoCore::ImageId id, const VideoCore::ImageViewInfo& view,
+                               u32 binding);
+    void CaptureSceneImage(AndroidGraphicsCapture& capture, AndroidGraphicsCapture::Stage stage,
+                           VideoCore::ImageId id, vk::Format view_format, std::string context);
+    void TraceSceneDraw(const GraphicsPipeline* pipeline, const RenderState& state,
+                        u32 vertices);
+    void TraceSceneWrite(VideoCore::ImageId id, vk::Format view, u64 shader, bool compute,
+                         bool snapshot);
+    bool CopyPastTemporal(VideoCore::ImageId input, VideoCore::ImageId output);
+    void CaptureLateScene(const RenderState& state, u64 shader, u32 vertices,
+                          bool writes_color);
+    bool scene_capture_binding{};
+    std::array<SceneCaptureInput, 2> scene_capture_inputs{};
+    SceneCaptureInput scene_storage_output{};
+    u32 light_lists_original{}, light_lists_empty{};
+    u32 temporal_bypass_count{};
+    u32 scene_color_draws{}, scene_color_masked{};
+    int last_scene_color_mask{-1};
+#endif
+    u32 GuestTemporalOutput(const Shader::Info& cs);
+    u32 draw_batch_limit{};
+#ifdef __ANDROID__
+    bool compare_draw_batches{};
+    bool batch_at_render_boundary{};
+#endif
     u32 batch_draws{};
     u64 batch_tick{};
     /// Everything of a direct draw after the pipeline selection (GPU thread or stage B).
@@ -373,13 +433,23 @@ private:
         static constexpr u32 MaxImages = 16; ///< larger sets are not memoized
         std::array<u64, MaxImages> hashes{};
         std::array<TextureSetEntry, MaxImages> entries{};
+#ifdef __ANDROID__
+        u64 mapping_generation{};
+        std::array<AmdGpu::Image, MaxImages> sharps{};
+#endif
     };
+#ifdef __ANDROID__
+    std::array<TextureSet, 8192> texture_sets{};
+    bool android_material_sets{};
+#else
     std::array<TextureSet, 32768> texture_sets{};
+#endif
     u64 texture_set_hits = 0, texture_set_misses = 0;
     std::array<u64, 4> texture_set_why{}; ///< misses: other key, generation, image check, new
     /// Returns true when the stage's images were bound from the memo.
     bool BindTexturesFromSet(const Shader::Info& stage, const PreparedStage* prepared,
                              u32 first_image_idx, bool& barrier, TextureSet*& slot);
+    bool LocalTextureSetsEnabled() const;
     /// The prepared sharps of `stage` in the current prepared draw, if they fit it.
     const PreparedStage* FindPreparedStage(const Shader::Info& stage) const;
     /// Whether the helper may bind textures for this pipeline at all (fixed descriptor layout,
@@ -404,6 +474,11 @@ private:
     void EmitVertexBuffers();
     void ResolveIndexBuffer(u32 index_offset);
     void EmitIndexBuffer();
+    vk::Pipeline SelectGraphicsPipelineBind(vk::Pipeline pipeline);
+#ifdef __ANDROID__
+    void RefreshGraphicsBindingEpoch();
+    void ApplySceneVrs(const GraphicsPipeline& pipeline, const RenderState& state);
+#endif
 
     void ResetBindings(bool is_compute);
 
@@ -422,9 +497,40 @@ private:
     VideoCore::TextureCache texture_cache;
     // Host-only expansion: high-resolution tile lists must not overwrite guest allocations.
     std::unordered_map<VAddr, std::unique_ptr<VideoCore::Buffer>> lighting_lists;
+#ifdef __ANDROID__
+    std::unique_ptr<VideoCore::Buffer> empty_light_tiles;
+#endif
+    struct LightingListBinding {
+        const VideoCore::Buffer* buffer{}; // used only until this dispatch has been recorded
+        VAddr guest{};
+        u64 shader{}, handle{}, offset{}, size{}, guest_size{}, required{}, serial{};
+        u32 slot{}, width{}, height{}, stride{}, records{}, pushed_limit{};
+        u32 frozen_width{}, frozen_height{};
+        bool host{}, frozen_constants{};
+    };
+    LightingDiagnostics::Budget<24> lighting_binding_budget;
+    LightingDiagnostics::Budget<12, true> lighting_capture_budget;
+    std::array<LightingListBinding, 12> lighting_writers{};
+    LightingListBinding pending_lighting_capture{};
+    u64 lighting_writer_serial{};
+    void NoteLightingList(LightingListBinding binding);
+    void CaptureLightingList();
+    bool CopyDepthToColorBuffer(VideoCore::Image& src, VideoCore::Image* dst,
+                               const AmdGpu::Buffer& src_sharp, const AmdGpu::Buffer& dst_sharp);
+    void CaptureDepthCopy(VideoCore::Image& src, VideoCore::Image* dst, VAddr dst_address,
+                          const VideoCore::Buffer* src_buffer, u64 src_offset,
+                          const VideoCore::Buffer* dst_buffer, u64 dst_offset);
+    void NoteDepthCopyTexture(const VideoCore::Image& image, u64 shader, bool proxy);
+    struct DepthCopyDestination {
+        VAddr address{};
+        u64 sample{}, uid{}, tick{};
+        u32 bytes{};
+    };
+    std::array<DepthCopyDestination, 8> depth_copy_destinations{};
+    LightingDiagnostics::Budget<8, true> depth_copy_capture_budget;
     AmdGpu::Liverpool* liverpool;
     Core::MemoryManager* memory;
-    boost::icl::interval_set<VAddr> mapped_ranges;
+    BbGpu::MappedMemoryRanges memory_ranges;
     Common::SharedFirstMutex mapped_ranges_mutex;
     std::atomic<u64> mapped_ranges_generation{0}; ///< bbport: bumped by every map and unmap
     PipelineCache pipeline_cache;
@@ -494,6 +600,7 @@ private:
         bool is_written;
     };
     boost::container::static_vector<BoundBuffer, Shader::NUM_BUFFERS> bound_buffers;
+    bool bound_dma_reads{};
 
     u32 set_write_index{};
     Pipeline::DescriptorWrites set_writes;
@@ -576,7 +683,19 @@ private:
         vk::Buffer handle;
         u64 offset;
         vk::IndexType type;
+        bool operator==(const IndexBind&) const = default;
     } index_bind{};
+#ifdef __ANDROID__
+    bool cache_graphics_bindings{};
+    bool vertex_layout_recorded{}, vertex_streams_recorded{};
+    bool index_buffer_recorded{};
+    u64 graphics_binding_epoch{};
+    u64 fragment_rate_epoch{};
+    u32 recorded_fragment_rate{};
+    vk::Pipeline recorded_graphics_pipeline{};
+    VertexBinds recorded_vertex_binds;
+    IndexBind recorded_index_bind{};
+#endif
     /// The direct draw whose vertex/index buffers BindResources may resolve early.
     struct DrawInputs {
         const GraphicsPipeline* pipeline;
@@ -630,8 +749,15 @@ private:
         u64 position;
     };
     std::vector<PendingWrite> pending_writes;
+    std::vector<PendingWrite> ordered_guest_writes;
+    VAddr ordered_guest_min = ~VAddr{0}, ordered_guest_max = 0;
+    u64 last_unknown_memory_task = 0;
+    BbAndroidPerf::MemoryWait current_guest_read_source{};
+    Common::OrderedGuestReads OrderGuestReads(BbAndroidPerf::MemoryWait source);
+    void WaitGuestRange(VAddr address, u64 bytes, BbAndroidPerf::MemoryWait source);
     /// bbport: position of a write noted for the packet being built (resolved after its Commit).
     static constexpr u64 UnresolvedWrite = ~0ull;
+    void TrackPendingGpuWrite(VAddr address, u64 size, u64 position);
     void ResolvePendingWrites();
     VAddr pending_min = ~VAddr{0}, pending_max = 0; ///< bounds of pending_writes
     u32 pending_checks = 0;

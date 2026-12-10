@@ -45,6 +45,18 @@ public:
     void CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* dst,
                     std::span<const vk::BufferCopy> copies);
 
+    struct BufferCopyHazards {
+        bool source_destination{};
+        bool destinations{};
+    };
+    /// Sparse arenas may be different VkBuffers backed by the same guest bytes.
+    /// Ordinary allocations keep their own identity, including staging/ring buffers.
+    static AddressRange BufferAccessRange(const VideoCore::Buffer* buffer, u64 offset, u64 size);
+    /// Checks every source against every destination, not just corresponding regions.
+    static BufferCopyHazards CheckBufferCopyHazards(const VideoCore::Buffer* src,
+                                                   const VideoCore::Buffer* dst,
+                                                   std::span<const vk::BufferCopy> copies);
+
     void FillBuffer(const VideoCore::Buffer* dst, u64 offset, u64 size, u32 value);
 
     void InlineData(VideoCore::Buffer* dst, u64 offset, u32 value);
@@ -74,7 +86,9 @@ public:
     void DownloadImage(VideoCore::Image* src, const VideoCore::Buffer* dst,
                        std::span<const vk::BufferImageCopy> download_copies);
 
-    void CopyImage(VideoCore::Image* src, VideoCore::Image* dst);
+    /// Copy depth/color. Cache relocation may also preserve a current host stencil plane;
+    /// guest copies of the depth allocation must leave the separate stencil allocation alone.
+    void CopyImage(VideoCore::Image* src, VideoCore::Image* dst, bool preserve_stencil = false);
     void CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,
                              const VideoCore::Buffer* buffer, u64 offset);
     void CopyMip(VideoCore::Image* src, VideoCore::Image* dst, u32 mip, u32 slice);
@@ -84,7 +98,9 @@ public:
     bool CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst);
     /// bbport: BB_FORM_COPY_VERIFY=<n>: compares every n-th depth->R32F draw with the raw depth bits.
     void VerifyFormCopy(VideoCore::Image* src, VideoCore::Image* dst);
-    void SelfTestFormCopy();
+    /// Synthetic bit-exact draw/transfer comparison, cached per actual depth format.
+    /// Android requires a pass before using the depth-to-R32 draw optimization.
+    bool SelfTestFormCopy(vk::Format format);
 
     /// bbport: `aspects` limits the copy to the planes the guest asked for (eDepth, eStencil or both).
     void CopyDepthStencil(VideoCore::Image* src, VideoCore::Image* dst, vk::ImageAspectFlags aspects,
@@ -116,6 +132,10 @@ public:
         image_access_hook = hook;
         image_access_context = context;
     }
+    void SetSparseWriteHook(void (*hook)(void*, VAddr, u64), void* context) {
+        sparse_write_hook = hook;
+        sparse_write_context = context;
+    }
     void BeforeImageAccess() {
         if (image_access_hook) {
             image_access_hook(image_access_context);
@@ -123,8 +143,14 @@ public:
     }
 
 private:
+    enum class FormCopyTestState : u8 { Unchecked, Testing, Passed, Failed };
+    std::array<FormCopyTestState, 2> form_copy_tests{}; // actual D32 and D32S8 backings
+    bool form_copy_test_active = false;
+
     void (*image_access_hook)(void*) = nullptr;
     void* image_access_context = nullptr;
+    void (*sparse_write_hook)(void*, VAddr, u64) = nullptr;
+    void* sparse_write_context = nullptr;
     const Instance& instance;
     Scheduler& scheduler;
     std::unique_ptr<VideoCore::BlitHelper> blit_helper;

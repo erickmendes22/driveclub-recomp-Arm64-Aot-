@@ -49,11 +49,30 @@ public:
     /// bbport: Wait with a timeout; false when the tick was not hit in time (background readers).
     bool WaitFor(u64 tick, u64 timeout_ns);
 
+#ifdef __ANDROID__
+    struct DriverStats {
+        u64 queries{};
+        u64 query_ns{};
+        u64 refreshes_skipped{};
+        u64 pool_growths{};
+    };
+    [[nodiscard]] DriverStats ReadDriverStats() const noexcept;
+    void NotePoolGrowth() noexcept { pool_growths.fetch_add(1, std::memory_order_relaxed); }
+#endif
+
 protected:
     const Instance& instance;
     vk::UniqueSemaphore semaphore;    ///< Timeline semaphore.
     std::atomic<u64> gpu_tick{0};     ///< Current known GPU tick.
     std::atomic<u64> current_tick{1}; ///< Current logical tick.
+
+#ifdef __ANDROID__
+private:
+    std::atomic<u64> driver_queries{0};
+    std::atomic<u64> driver_query_ns{0};
+    std::atomic<u64> refreshes_skipped{0};
+    std::atomic<u64> pool_growths{0};
+#endif
 };
 
 } // namespace Vulkan

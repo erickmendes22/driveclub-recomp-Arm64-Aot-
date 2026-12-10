@@ -6,6 +6,13 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+#ifdef __ANDROID__
+struct ANativeWindow;
+/* Called before bbgpu_init. Takes its own reference to the borrowed Activity
+ * surface. Clear only when ending the isolated runtime process/session. */
+void bbgpu_android_set_window(struct ANativeWindow* window);
+void bbgpu_android_set_refresh_rate(float hz);
+#endif
 typedef struct {
     const char *title;          /* window title */
     const char *serial;         /* CUSA id, names the pipeline cache */
@@ -15,7 +22,11 @@ typedef struct {
     int32_t width, height;      /* initial window size */
     int32_t render_height;      /* the game's 3D render height after patches and upscaling, 0 unknown */
 } BbGpuConfig;
-/* Registers kernel event queues (needed with or without graphics). */
+/* Registers all GPU, media, event-queue and network import symbols exactly once.
+ * Does not create devices, windows or service threads; safe for import preflight. */
+void bbgpu_register_libraries(void);
+/* Registers media/event/network imports and starts kernel/network services.
+ * Does not register GnmDriver/VideoOut, so CPU-only runs retain their traps. */
 void bbgpu_register_kernel(void);
 /* Co-op: the game folder and param.sfo identity for the network and PSN libraries. */
 void bbnet_configure(const char *app0, const char *serial, const char *title, const char *app_ver);
@@ -47,6 +58,16 @@ void bbgpu_overlay_trophy(int id, int grade, const char *title_utf8, const char 
 unsigned bbgpu_symbol_count(void);
 /* Frames presented so far (a freeze watchdog reads it). */
 unsigned long long bbgpu_flip_count(void);
+/* Distinct game frames accepted by the Vulkan swapchain. Repeated/paused and
+ * generated frames are excluded. Dimensions describe the submitted game image
+ * and the output surface, not an inferred internal scene resolution. */
+typedef struct {
+    uint64_t frame_count;
+    double fps, mean_frame_ms, frame_age_ms;
+    int32_t frame_width, frame_height, output_width, output_height;
+    int32_t state; /* 0 awaiting samples, 1 active, 2 no new frame for >= 1 s */
+} BbGpuPerformance;
+void bbgpu_performance_read(BbGpuPerformance *out);
 /* The last draws and dispatches recorded (shader hashes), for crash and freeze reports. */
 void bbgpu_print_recent_passes(void);
 /* BB_SHARED_LOG / BB_SHARED_PAD (gpu/shim/bbport_shared_log.cpp): wrapper for the call sites of the game's SystemShared

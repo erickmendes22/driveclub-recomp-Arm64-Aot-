@@ -16,6 +16,8 @@ struct Runtime;
 }
 
 namespace VideoCore {
+class BufferCache;
+
 
 struct ImageInfo;
 struct Image;
@@ -26,6 +28,7 @@ class TileManager {
         u32 num_bits;
         u32 num_samples;
         bool is_tiler;
+        bool visible_d32;
 
         bool operator==(const TilingKey&) const = default;
 
@@ -36,6 +39,7 @@ class TileManager {
                 boost::hash_combine(hash, key.num_bits);
                 boost::hash_combine(hash, key.num_samples);
                 boost::hash_combine(hash, key.is_tiler);
+                boost::hash_combine(hash, key.visible_d32);
                 return hash;
             }
         };
@@ -43,11 +47,15 @@ class TileManager {
 
 public:
     explicit TileManager(const Vulkan::Instance& instance, Vulkan::Scheduler& scheduler,
-                         Vulkan::Runtime& runtime, StreamBuffer& stream_buffer);
+                         Vulkan::Runtime& runtime, BufferCache& buffer_cache);
     ~TileManager();
 
-    void TileImage(Image& in_image, std::span<vk::BufferImageCopy> buffer_copies,
-                   const VideoCore::Buffer* out_buffer, u64 out_offset);
+    /// Returns the linear data used by the tiler, or the destination for a linear image.
+    std::pair<const Buffer*, u64> TileImage(Image& in_image,
+                                          std::span<vk::BufferImageCopy> buffer_copies,
+                                          const Buffer* out_buffer, u64 out_offset,
+                                          const ImageInfo* guest_layout = nullptr,
+                                          bool visible_d32 = false);
 
     std::pair<const Buffer*, u64> DetileImage(const VideoCore::Buffer* in_buffer, u64 in_offset,
                                               const ImageInfo& info);
@@ -57,13 +65,13 @@ private:
                               const vk::DescriptorBufferInfo& linear,
                               const vk::DescriptorBufferInfo& params, u32 dim_x);
 
-    vk::Pipeline GetTilingPipeline(const ImageInfo& info, bool is_tiler);
+    vk::Pipeline GetTilingPipeline(const ImageInfo& info, bool is_tiler, bool visible_d32 = false);
 
 private:
     const Vulkan::Instance& instance;
     Vulkan::Scheduler& scheduler;
     Vulkan::Runtime& runtime;
-    StreamBuffer& stream_buffer;
+    BufferCache& buffer_cache;
     vk::UniqueDescriptorSetLayout desc_layout;
     vk::UniquePipelineLayout pl_layout;
     std::unordered_map<TilingKey, vk::UniquePipeline, TilingKey::Hash> tiling_pipelines;

@@ -28,6 +28,9 @@ void main() {
     while (word != 0u) {
         const uint store_index = atomicAdd(download_buffer32[0], 1u) + 1u;
         if (store_index >= MAX_PAGE_FAULTS) {
+            // The counter includes attempts that did not fit. Keep every
+            // unqueued page pending for the next fault-buffer drain.
+            fault_buffer[id] = word;
             return;
         }
         const uint bit = findLSB(word);

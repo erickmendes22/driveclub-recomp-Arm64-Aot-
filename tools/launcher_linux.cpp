@@ -730,7 +730,7 @@ std::string UpdateProblem() {
   if (!IsFile(folder / "eboot.bin") || !IsFile(folder / "sce_sys/param.sfo"))
     return "Not the update: no eboot.bin and sce_sys/param.sfo here. If this is a parent folder, open it and choose the folder inside.";
   if (!IsDriveClub(folder)) return "This is another game, not DriveClub (CUSA00093 or CUSA00003).";
-  if (!FolderIsVersion128(folder)) return "This update is not version 1.28 (its sce_sys/param.sfo has another version).";
+  if (!FolderIsVersion128(folder)) return "eboot.bin does not identify itself as Driveclub version 1.28.";
   return {};
 }
 

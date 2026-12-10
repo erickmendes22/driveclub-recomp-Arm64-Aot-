@@ -1,0 +1,41 @@
+# The runtime checks each instruction signature before enabling its handler.
+# Resource-manager cleanup and culling
+hook 0x77e7dc 7 regs skip resume=0x77e8ce
+hook 0x60ffcb 6 regs skip resume=0x60ffee
+hook 0x60ffd8 6 regs skip resume=0x60ffee
+# Shared allocation calls and tail calls
+hook 0x744379 5 regs skip resume=0x74437e
+hook 0x744c8c 5 regs skip resume=0x744c91
+hook 0x75848e 5 regs skip resume=0x758493
+hook 0x7584c4 5 regs skip resume=0x7584c9
+hook 0x100acff 5 regs skip
+hook 0x100ad1c 5 regs skip
+hook 0x7584e1 5 regs skip resume=0x7584e6
+# Readbacks for exposure, clouds, query results and crowds
+hook 0x702ab9 5 regs skip resume=0x702abe
+hook 0x702ae3 5 regs skip resume=0x702ae8
+hook 0x702b0d 5 regs skip resume=0x702b12
+hook 0x60265e 5 regs skip resume=0x602663
+hook 0x1051f3c 5 regs skip resume=0x1051f41
+hook 0x574d79 5 regs skip resume=0x574d7e
+# Shutdown hooks: never patch the compiled image or generate guest trampolines.
+hook 0xea24d0 1 regs
+hook 0x7d6e7b 5 regs skip resume=0x7d6e80
+# ViewportQuality Boolean results, when configured at game launch.
+hook 0x610b35 3 regs
+hook 0x610b88 3 regs
+hook 0x611a1f 3 regs
+hook 0x610dcd 3 regs
+hook 0x610e41 3 regs
+# Runtime graphics profile and original/delta timing variants.
+hook 0x754c25 3 regs
+hook 0xd84728 3 regs
+hook 0xd84805 8 regs
+hook 0x66306e 2 regs resume=0x1551b00
+hook 0x6109f3 3 regs
+hook 0x5bdd65 9 regs resume=0x1551b40
+# Camera-limit hooks jump to instruction starts inside existing guest functions.
+# require-entry 0xce92b2
+# require-entry 0xce8dd5
+hook 0xce9098 6 regs resume=0xce92b2
+hook 0xce8d96 2 regs resume=0xce8dd5

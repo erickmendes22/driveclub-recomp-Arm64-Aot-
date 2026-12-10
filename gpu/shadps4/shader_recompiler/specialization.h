@@ -30,12 +30,18 @@ struct BufferSpecialization {
     u32 num_format : 4;
     u32 index_stride : 2;
     u32 element_size : 2;
+    // Both choices are baked into translated code, independently of format:
+    // lane addressing changes buffer offsets and coherent writes carry a
+    // SPIR-V decoration. They must survive normal permutation lookup too.
+    bool add_tid_enable{};
+    bool is_coherent{};
     AmdGpu::CompMapping dst_select{};
     AmdGpu::NumberConversion num_conversion{};
 
     bool operator==(const BufferSpecialization& other) const {
         return stride == other.stride && is_formatted == other.is_formatted &&
                swizzle_enable == other.swizzle_enable &&
+               add_tid_enable == other.add_tid_enable && is_coherent == other.is_coherent &&
                (!is_formatted ||
                 (data_format == other.data_format && num_format == other.num_format &&
                  dst_select == other.dst_select && num_conversion == other.num_conversion)) &&
@@ -131,6 +137,9 @@ struct StageSpecialization {
                          spec.stride = sharp.GetStride();
                          spec.is_formatted = desc.is_formatted;
                          spec.swizzle_enable = sharp.swizzle_enable;
+                         spec.add_tid_enable = sharp.add_tid_enable;
+                         spec.is_coherent = desc.is_written &&
+                             (desc.buffer_type == BufferType::SharedMemory || sharp.mtype == 3);
                          if (spec.is_formatted) {
                              spec.data_format = static_cast<u32>(sharp.GetDataFmt());
                              spec.num_format = static_cast<u32>(sharp.GetNumberFmt());
@@ -280,9 +289,19 @@ struct StageSpecializationKey {
     RuntimeInfo runtime_info{};
     Backend::Bindings start{};
 
-    bool operator==(const StageSpecializationKey& other) const {
-        return start == other.start && runtime_info == other.runtime_info && bytes.size() == other.bytes.size() &&
-               std::memcmp(bytes.data(), other.bytes.data(), bytes.size()) == 0;
+    bool Matches(const Info& info, const RuntimeInfo& current, Backend::Bindings bindings) const {
+        if (start != bindings || runtime_info != current) {
+            return false;
+        }
+        const auto* fetch = Gcn::ViewFetchShader(info);
+        const size_t size = Size(info, fetch);
+        if (bytes.size() != size) {
+            return false;
+        }
+        thread_local boost::container::small_vector<u8, 1024> scratch;
+        scratch.resize(size, boost::container::default_init);
+        Encode(info, fetch, scratch.data());
+        return std::memcmp(bytes.data(), scratch.data(), size) == 0;
     }
 
     static bool Supported(const Info& info) {
@@ -290,12 +309,34 @@ struct StageSpecializationKey {
     }
 
     void Build(const Info& info, const RuntimeInfo& runtime_info_, Backend::Bindings start_) {
-        bytes.clear();
         runtime_info = runtime_info_;
         start = start_;
-        const auto put = [this](const auto& value) {
-            const auto* raw = reinterpret_cast<const u8*>(&value);
-            bytes.insert(bytes.end(), raw, raw + sizeof(value));
+        const auto* fetch = Gcn::ViewFetchShader(info);
+        bytes.resize(Size(info, fetch), boost::container::default_init);
+        Encode(info, fetch, bytes.data());
+    }
+
+private:
+    static size_t Size(const Info& info, const Gcn::FetchShaderData* fetch) {
+        size_t bytes = sizeof(u8) + info.buffers.size() * sizeof(AmdGpu::Buffer) +
+                       (info.images.size() + info.fmasks.size()) * (sizeof(AmdGpu::Image) + sizeof(u8)) +
+                       info.samplers.size() * sizeof(AmdGpu::Sampler);
+        if (fetch) {
+            bytes += sizeof(fetch->size) + sizeof(fetch->vertex_offset_sgpr) +
+                     sizeof(fetch->instance_offset_sgpr) + sizeof(u32) +
+                     fetch->attributes.size() * sizeof(Gcn::VertexAttribute);
+            if (info.sw_stage == SwStage::Vertex) {
+                bytes += fetch->attributes.size() * sizeof(AmdGpu::Buffer);
+            }
+        }
+        return bytes;
+    }
+
+    // Reserve once, then pack all descriptors contiguously for a bulk comparison.
+    static void Encode(const Info& info, const Gcn::FetchShaderData* fetch, u8* out) {
+        const auto put = [&](const auto& value) {
+            std::memcpy(out, &value, sizeof(value));
+            out += sizeof(value);
         };
         const auto buffer = [&](AmdGpu::Buffer sharp) {
             sharp.base_address = 0;
@@ -308,8 +349,7 @@ struct StageSpecializationKey {
             put(sharp);
             put(valid);
         };
-        const auto fetch = Gcn::ParseFetchShader(info);
-        put(u8(fetch.has_value()));
+        put(u8(fetch != nullptr));
         if (fetch) {
             put(fetch->size);
             put(fetch->vertex_offset_sgpr);

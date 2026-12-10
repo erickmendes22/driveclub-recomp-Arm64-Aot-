@@ -20,12 +20,13 @@ inline const void* SrtWalkerCode(PFN_SrtWalker walker) {
     return reinterpret_cast<const void*>(walker);
 }
 #else
-/// Other hosts: the walker is a program for RunSrtProgram, not machine code.
-void RunSrtProgram(const u32* program, const u32* user_data, u32* flat_dst);
+struct SrtProgramData;
+void RunSrtWalker(const SrtProgramData* program, const u32* user_data, u32* flat_dst);
+const void* SrtProgramCode(const SrtProgramData* program);
 struct SrtWalker {
-    const u32* program{};
+    const SrtProgramData* program{};
     void operator()(const u32* user_data, u32* flat_dst) const {
-        RunSrtProgram(program, user_data, flat_dst);
+        RunSrtWalker(program, user_data, flat_dst);
     }
     explicit operator bool() const {
         return program != nullptr;
@@ -33,11 +34,23 @@ struct SrtWalker {
 };
 using PFN_SrtWalker = SrtWalker;
 inline const void* SrtWalkerCode(PFN_SrtWalker walker) {
-    return walker.program;
+    return SrtProgramCode(walker.program);
 }
 #endif
 /// The walker for code from SrtWalkerCode (the shader cache); empty if it is not usable here.
-PFN_SrtWalker RegisterWalkerCode(const u8* ptr, size_t size);
+PFN_SrtWalker RegisterWalkerCode(const u8* ptr, size_t size, u32 flat_dwords);
+
+#if defined(__ANDROID__) && defined(ARCH_ARM64)
+struct SrtWalkerStats {
+    u64 native_calls{};
+    u64 interpreted_calls{};
+    u64 checks{};
+    u64 fallbacks{};
+    u64 native_check_ns{};
+    u64 interpreter_check_ns{};
+};
+SrtWalkerStats ReadSrtWalkerStats();
+#endif
 
 struct PersistentSrtInfo {
     // Special case when fetch shader uses step rates.

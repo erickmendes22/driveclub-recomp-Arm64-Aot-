@@ -91,7 +91,7 @@ constexpr std::string GetBlobFileExtension(BlobType type) {
     }
 }
 
-void DataBase::Open() {
+void DataBase::Open(const std::string& driver_suffix) {
     if (opened) {
         return;
     }
@@ -102,8 +102,11 @@ void DataBase::Open() {
     if (EmulatorSettings.IsPipelineCacheArchived()) {
         mz_zip_zero_struct(&zip_ar);
 
-        cache_path = GetUserPath(PathType::CacheDir) /
-                     std::filesystem::path{game_info.GameSerial()}.replace_extension(".zip");
+        const auto archive = driver_suffix.empty()
+            ? std::filesystem::path{game_info.GameSerial()}.replace_extension(".zip")
+            : std::filesystem::path{fmt::format("{}-s{}{}.zip", game_info.GameSerial(),
+                               Serialization::ShaderCacheVersion(), driver_suffix)};
+        cache_path = GetUserPath(PathType::CacheDir) / archive;
 
         if (!mz_zip_reader_init_file(&zip_ar, cache_path.string().c_str(),
                                      MZ_ZIP_FLAG_READ_ALLOW_WRITING) ||
@@ -117,7 +120,8 @@ void DataBase::Open() {
         // bbport: one folder per shader binary version, which includes the switches that change translated shaders:
         // with one shared folder, alternating two builds or two switch settings cleared each other's caches.
         cache_path = GetUserPath(PathType::CacheDir) /
-                     fmt::format("{}-s{}", game_info.GameSerial(), Serialization::ShaderCacheVersion());
+                     fmt::format("{}-s{}{}", game_info.GameSerial(),
+                                 Serialization::ShaderCacheVersion(), driver_suffix);
         if (!std::filesystem::exists(cache_path)) {
             std::filesystem::create_directories(cache_path);
         }

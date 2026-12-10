@@ -12,6 +12,7 @@
 #pragma once
 
 #include <cstdlib>
+#include "bbport_android_perf.h"
 #include "bbport_threads.h"
 #include "bbport_copy.h"
 #include "bbport_toggles.h"
@@ -20,6 +21,13 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#ifdef __ANDROID__
+#include "bbport_android_draw_affinity.h"
+#include <cerrno>
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 #include <memory>
 #include <thread>
 #include "bbport_cpu.h"
@@ -35,9 +43,12 @@ public:
     /// Runs a packet on stage B.
     using Handler = void (*)(void* context, const u8* packet, u32 size);
 
-    DrawPipe(Handler handler_, void* context_) : handler{handler_}, context{context_} {
+    DrawPipe(Handler handler_, void* context_, bool prefer_fast_cores)
+        : handler{handler_}, context{context_} {
         ring = std::make_unique<u8[]>(Capacity);
-        thread = std::jthread([this](std::stop_token stop) { Run(stop); });
+        thread = std::jthread([this, prefer_fast_cores](std::stop_token stop) {
+            Run(stop, prefer_fast_cores);
+        });
     }
 
     ~DrawPipe() {
@@ -108,28 +119,45 @@ public:
         if (consumed.load(std::memory_order_acquire) == head) {
             return;
         }
+        [[maybe_unused]] BbAndroidPerf::Scope<BbAndroidPerf::DrawPipeDrain, 1> timing;
         ++drains;
         const u32 slot = reason < NumReasons ? reason : ReasonRasterizer;
         ++drains_by_reason[slot];
         const u64 start = BbCpu::Cycles();
         const auto wall = std::chrono::steady_clock::now();
-        bool reported = false;
-        for (u32 spins = 0; consumed.load(std::memory_order_acquire) != head; ++spins) {
-            if (spins < 4096) {
-                BbCpu::Pause();
-            } else {
-                std::this_thread::yield();
-                // bbport: a recording thread stuck for 2 s (a GPU hang inside it) is reported once, with the
-                // reason of this drain, so a freeze leaves a trace in the log.
-                if (!reported && !(spins & 1023) && std::chrono::steady_clock::now() - wall > std::chrono::seconds(2)) {
-                    reported = true;
-                    std::printf("Draw pipe: the recording thread has not finished its packets for 2 s (drain reason "
-                                "%u, %llu ring bytes queued)\n",
-                                reason, static_cast<unsigned long long>(head - consumed.load()));
-                    std::fflush(stdout);
+#ifdef __ANDROID__
+        if (ParkEnabled()) {
+            WaitForPosition(head, reason);
+        } else
+#endif
+        {
+            bool reported = false;
+            for (u32 spins = 0; consumed.load(std::memory_order_acquire) != head; ++spins) {
+                if (spins < 4096) {
+                    BbCpu::Pause();
+                } else {
+                    std::this_thread::yield();
+                    // bbport: a recording thread stuck for 2 s (a GPU hang inside it) is reported once, with the
+                    // reason of this drain, so a freeze leaves a trace in the log.
+                    if (!reported && !(spins & 1023) && std::chrono::steady_clock::now() - wall > std::chrono::seconds(2)) {
+                        reported = true;
+                        std::printf("Draw pipe: the recording thread has not finished its packets for 2 s (drain reason "
+                                    "%u, %llu ring bytes queued)\n",
+                                    reason, static_cast<unsigned long long>(head - consumed.load()));
+                        std::fflush(stdout);
+                    }
                 }
             }
         }
+#ifdef __ANDROID__
+        const u32 bucket = reason >= ReasonConstRam && reason < NumReasons
+                               ? reason - ReasonConstRam : u32(BbAndroidPerf::PipePm4);
+        const auto elapsed = BbAndroidPerf::Clock::now() - wall;
+        BbAndroidPerf::Add(BbAndroidPerf::pipe_waits[bucket], elapsed);
+        if (reason < BbAndroidPerf::pm4_drains.size()) {
+            BbAndroidPerf::Add(BbAndroidPerf::pm4_drains[reason], elapsed);
+        }
+#endif
         const u64 waited = BbCpu::Cycles() - start;
         drain_cycles += waited;
         cycles_by_reason[slot] += waited;
@@ -144,10 +172,27 @@ public:
     }
 
     /// Stage A: waits until stage B has run everything before `position` (it keeps going after it).
-    void WaitFor(u64 position) {
+    void WaitFor(u64 position, [[maybe_unused]] BbAndroidPerf::MemoryWait source =
+                                   BbAndroidPerf::MemoryWait::Graphics,
+                 [[maybe_unused]] bool label_producer = false) {
         if (Reached(position)) {
             return;
         }
+        [[maybe_unused]] BbAndroidPerf::Scope<BbAndroidPerf::DrawPipeDrain, 1> timing;
+#ifdef __ANDROID__
+        if (ParkEnabled()) {
+            const auto started = BbAndroidPerf::Clock::now();
+            WaitForPosition(position, ReasonRasterizer);
+            const auto elapsed = BbAndroidPerf::Clock::now() - started;
+            if (label_producer) {
+                BbAndroidPerf::Add(BbAndroidPerf::pm4_label_producer_waits, elapsed);
+            } else {
+                BbAndroidPerf::Add(BbAndroidPerf::pipe_waits[BbAndroidPerf::PipeMemory], elapsed);
+                BbAndroidPerf::Add(BbAndroidPerf::memory_waits[static_cast<unsigned>(source)], elapsed);
+            }
+            return;
+        }
+#endif
         for (u32 spins = 1; !Reached(position); ++spins) {
             BbCpu::Pause();
             if (!(spins & 1023)) {
@@ -184,14 +229,82 @@ private:
         return (size + 63) & ~63u;
     }
 
+#ifdef __ANDROID__
+    static bool ParkEnabled() {
+        static const bool enabled = [] {
+            const char* setting = std::getenv("BB_ANDROID_PIPE_PARK");
+            return !(setting && setting[0] == '0');
+        }();
+        return enabled;
+    }
+
+    // A futex epoch closes the race between observing progress and entering
+    // the kernel. The consumer never takes a mutex to hand the queue back.
+    void WaitForPosition(u64 position, u32 reason) {
+        for (u32 spins = 0; spins < 64; ++spins) {
+            if (Reached(position)) {
+                return;
+            }
+            BbCpu::Pause();
+        }
+        BbAndroidPerf::Scope<BbAndroidPerf::DrawPipePark, 1> timing;
+        wait_position.store(position, std::memory_order_seq_cst);
+        bool reported = false;
+        for (;;) {
+            const u32 observed = progress_epoch.load(std::memory_order_seq_cst);
+            if (consumed.load(std::memory_order_seq_cst) >= position) {
+                break;
+            }
+            const timespec timeout{2, 0};
+            if (syscall(SYS_futex, &progress_epoch, FUTEX_WAIT_PRIVATE, observed, &timeout) == -1 &&
+                errno == ETIMEDOUT && !reported) {
+                reported = true;
+                std::printf("Draw pipe: the recording thread has not reached %llu for 2 s "
+                            "(reason %u)\n", static_cast<unsigned long long>(position), reason);
+                std::fflush(stdout);
+            }
+        }
+        wait_position.store(0, std::memory_order_seq_cst);
+    }
+#endif
+
+    void PublishConsumed(u64 at) {
+#ifdef __ANDROID__
+        if (ParkEnabled()) {
+            consumed.store(at, std::memory_order_seq_cst);
+            u64 goal = wait_position.load(std::memory_order_seq_cst);
+            if (goal && at >= goal && wait_position.compare_exchange_strong(goal, 0)) {
+                progress_epoch.fetch_add(1, std::memory_order_seq_cst);
+                syscall(SYS_futex, &progress_epoch, FUTEX_WAKE_PRIVATE, 1);
+            }
+            return;
+        }
+#endif
+        consumed.store(at, std::memory_order_release);
+    }
+
     void WaitForSpace(u64 at, u64 size) {
+#ifdef __ANDROID__
+        if (ParkEnabled() && at + size - consumed.load(std::memory_order_acquire) > Capacity) {
+            const auto started = BbAndroidPerf::Clock::now();
+            WaitForPosition(at + size - Capacity, ReasonDraw);
+            BbAndroidPerf::Add(BbAndroidPerf::pipe_waits[BbAndroidPerf::PipeSpace],
+                               BbAndroidPerf::Clock::now() - started);
+            return;
+        }
+#endif
         while (at + size - consumed.load(std::memory_order_acquire) > Capacity) {
             BbCpu::Pause();
         }
     }
 
-    void Run(std::stop_token stop) {
+    void Run(std::stop_token stop, [[maybe_unused]] bool prefer_fast_cores) {
         Common::SetCurrentThreadName("bb:DrawRec");
+#ifdef __ANDROID__
+        if (prefer_fast_cores) {
+            BbThreads::ApplyAndroidRecordingAffinity("DrawRec");
+        }
+#endif
         // The renderer's bottleneck: a core of its own and the GPU threads' priority (BB_CORE_OWNERS bit 2).
         if (BbThreads::CoreOwners() & BbThreads::kDrawThread) {
             BbThreads::MakeImportant();
@@ -235,7 +348,7 @@ private:
             const auto* header = reinterpret_cast<const Header*>(ring.get() + at % Capacity);
             if (header->size == 0) {
                 at += Capacity - at % Capacity;
-                consumed.store(at, std::memory_order_release);
+                PublishConsumed(at);
                 continue;
             }
             const u64 start = BbCpu::Cycles();
@@ -256,7 +369,7 @@ private:
             if (published.load(std::memory_order_acquire) == at) {
                 BbCopy::FlushBatch();
             }
-            consumed.store(at, std::memory_order_release);
+            PublishConsumed(at);
         }
     }
 
@@ -271,6 +384,11 @@ private:
     alignas(64) std::atomic<u32> wake{0};
     std::atomic<bool> sleeping{false};
     std::atomic<u32> stage_b_tid{0};
+#ifdef __ANDROID__
+    alignas(64) std::atomic<u64> wait_position{};
+    static_assert(std::atomic<u32>::is_always_lock_free && sizeof(std::atomic<u32>) == sizeof(u32));
+    std::atomic<u32> progress_epoch{};
+#endif
     std::jthread thread;
 };
 

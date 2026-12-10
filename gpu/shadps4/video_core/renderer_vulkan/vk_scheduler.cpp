@@ -2,6 +2,10 @@
 // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "bbport_android_perf.h"
+#ifdef __ANDROID__
+#include "bbport_android_draw_affinity.h"
+#endif
 #include "bbport_frame_info.h"
 #include "bbport_cpu.h"
 #include <thread>
@@ -21,6 +25,8 @@
 #include "common/debug.h"
 #include "common/thread.h"
 #include "imgui/renderer/texture_manager.h"
+#include "video_core/renderer_vulkan/rendering_boundary.h"
+#include "video_core/renderer_vulkan/gpu_timestamp_coverage.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_reflex.h"
@@ -35,10 +41,250 @@ bool FewerBarriers(); // texture_cache/image.cpp
 
 namespace Vulkan {
 
+#ifdef __ANDROID__
+class AndroidQueueTiming {
+public:
+    explicit AndroidQueueTiming(const Instance& instance, u32 valid_bits)
+        : device{instance.GetDevice()}, coverage{valid_bits},
+          timestamp_mask{~u64{0} >> (64 - valid_bits)} {
+        const vk::QueryPoolCreateInfo info{
+            .queryType = vk::QueryType::eTimestamp,
+            .queryCount = Slots * 2,
+        };
+        auto [result, query_pool] = device.createQueryPoolUnique(info);
+        if (result == vk::Result::eSuccess) {
+            pool = std::move(query_pool);
+            period_ns = instance.GetPhysicalDevice().getProperties().limits.timestampPeriod;
+            stats.available = period_ns > 0.0;
+        }
+    }
+
+    void Begin(vk::CommandBuffer commands) {
+        recording = stats.available && stats.pending < Slots;
+        if (recording) {
+            const u32 query = ((tail + stats.pending) % Slots) * 2;
+            commands.resetQueryPool(*pool, query, 2);
+            commands.writeTimestamp2(vk::PipelineStageFlagBits2::eTopOfPipe, *pool, query);
+        } else if (stats.available) {
+            ++stats.skipped;
+        }
+    }
+
+    void End(vk::CommandBuffer commands, u64 tick) {
+        if (!recording) {
+            return;
+        }
+        const u32 slot = (tail + stats.pending) % Slots;
+        commands.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, *pool, slot * 2 + 1);
+        ticks[slot] = tick;
+        ++stats.pending;
+    }
+
+    struct PassKey {
+        u64 fragment_hash;
+        u32 width;
+        u32 height;
+        u32 colors;
+        bool partial_area;
+        bool operator==(const PassKey&) const = default;
+    };
+
+    std::optional<u32> BeginSample(Scheduler& scheduler, Scheduler::SampledWork work, u32 interval) {
+        // Sample individual operations without forcing completion of a frame.
+        if (!stats.available || (++sample_sequence[u32(work)] % interval) != 0 ||
+            samples_pending == Slots) {
+            return std::nullopt;
+        }
+        if (!sample_pool) {
+            const vk::QueryPoolCreateInfo info{.queryType = vk::QueryType::eTimestamp,
+                                               .queryCount = Slots * 2};
+            auto [result, created] = device.createQueryPoolUnique(info);
+            if (result != vk::Result::eSuccess) {
+                return std::nullopt;
+            }
+            sample_pool = std::move(created);
+        }
+        const u32 slot = (sample_tail + samples_pending) % Slots;
+        samples[slot] = {~u64{0}, work, {}};
+        ++samples_pending;
+        scheduler.Record([pool = *sample_pool, query = slot * 2](vk::CommandBuffer commands) {
+            commands.resetQueryPool(pool, query, 2);
+            commands.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, pool, query);
+        });
+        return slot;
+    }
+
+    void NamePass(u32 slot, PassKey pass) {
+        samples[slot].pass = pass;
+    }
+
+    void EndSample(Scheduler& scheduler, u32 slot) {
+        scheduler.Record([pool = *sample_pool, query = slot * 2 + 1](vk::CommandBuffer commands) {
+            commands.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, pool, query);
+        });
+        samples[slot].tick = scheduler.CurrentTick();
+    }
+
+    Scheduler::QueueTimingStats Read(const Semaphore& semaphore) {
+        using Clock = std::chrono::steady_clock;
+        const auto start = Clock::now();
+        while (stats.pending) {
+            const u32 contiguous = std::min(stats.pending, Slots - tail);
+            u32 ready = 0;
+            while (ready < contiguous && semaphore.IsFree(ticks[tail + ready])) {
+                ++ready;
+            }
+            if (!ready) {
+                break;
+            }
+            const auto result = device.getQueryPoolResults(*pool, tail * 2, ready * 2,
+                ready * 2 * sizeof(u64), results.data(), sizeof(u64), vk::QueryResultFlagBits::e64);
+            if (result != vk::Result::eSuccess) {
+                break;
+            }
+            for (u32 i = 0; i < ready; ++i) {
+                coverage.Add(results[i * 2], results[i * 2 + 1]);
+            }
+            tail = (tail + ready) % Slots;
+            stats.pending -= ready;
+            stats.completed += ready;
+        }
+        stats.gpu_span_ms = double(coverage.Ticks()) * period_ns / 1e6;
+        while (samples_pending && semaphore.IsFree(samples[sample_tail].tick)) {
+            const auto result = device.getQueryPoolResults(
+                *sample_pool, sample_tail * 2, 2, 2 * sizeof(u64), results.data(), sizeof(u64),
+                vk::QueryResultFlagBits::e64);
+            if (result != vk::Result::eSuccess) {
+                break;
+            }
+            const u32 mode = u32(samples[sample_tail].work);
+            const double duration = double((results[1] - results[0]) & timestamp_mask) *
+                                    period_ns / 1e6;
+            stats.work_ms[mode] += duration;
+            ++stats.work_samples[mode];
+            if (const auto& pass = samples[sample_tail].pass; pass) {
+                const auto it = std::ranges::find(pass_timings, *pass, &PassTiming::pass);
+                if (it != pass_timings.end()) {
+                    it->ms += duration;
+                    ++it->count;
+                } else if (pass_timings.size() < 256) {
+                    pass_timings.push_back({*pass, duration, 1});
+                }
+            }
+            sample_tail = (sample_tail + 1) % Slots;
+            --samples_pending;
+        }
+        stats.waiting_ms = double(waiting_ns.load(std::memory_order_relaxed)) / 1e6;
+        stats.submit_lock_ms = double(submit_lock_ns.load(std::memory_order_relaxed)) / 1e6;
+        stats.submit_driver_ms = double(submit_driver_ns.load(std::memory_order_relaxed)) / 1e6;
+        stats.query_cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        return stats;
+    }
+
+    void ReportPasses(u32 frames) {
+        if (frames == 0) {
+            pass_timings.clear();
+            return;
+        }
+        std::ranges::sort(pass_timings, std::greater{}, &PassTiming::ms);
+        for (const auto& timing : std::span{pass_timings}.first(std::min<size_t>(8, pass_timings.size()))) {
+            const auto& pass = timing.pass;
+            std::printf("PERF_GPU_PASS_DETAIL frames=%u size=%ux%u colors=%u ps=%016llx "
+                        "sample_ms=%.3f samples=%u partial_area=%u\n",
+                        frames, pass.width, pass.height, pass.colors,
+                        static_cast<unsigned long long>(pass.fragment_hash),
+                        timing.ms / timing.count, timing.count, u32(pass.partial_area));
+        }
+        pass_timings.clear();
+    }
+
+    std::atomic<u64> waiting_ns{};
+    std::atomic<u64> submit_lock_ns{};
+    std::atomic<u64> submit_driver_ns{};
+
+private:
+    static constexpr u32 Slots = 128;
+    vk::Device device;
+    vk::UniqueQueryPool pool;
+    Scheduler::QueueTimingStats stats{};
+    GpuTimestampCoverage coverage;
+    const u64 timestamp_mask;
+    double period_ns{};
+    std::array<u64, Slots> ticks{};
+    std::array<u64, Slots * 2> results{};
+    u32 tail{};
+    bool recording{};
+    struct Sample {
+        u64 tick;
+        Scheduler::SampledWork work;
+        std::optional<PassKey> pass;
+    };
+    struct PassTiming {
+        PassKey pass;
+        double ms;
+        u32 count;
+    };
+    vk::UniqueQueryPool sample_pool;
+    std::array<Sample, Slots> samples{};
+    std::array<u32, Scheduler::SampledWorkCount> sample_sequence{};
+    u32 sample_tail{}, samples_pending{};
+    std::vector<PassTiming> pass_timings;
+};
+
+void Scheduler::EnableQueueTiming() {
+    BbAndroidPerf::enabled.store(true, std::memory_order_relaxed);
+    const auto families = instance.GetPhysicalDevice().getQueueFamilyProperties();
+    const auto valid_bits = families[instance.GetGraphicsQueueFamilyIndex()].timestampValidBits;
+    const char* setting = std::getenv("BB_ANDROID_QUEUE_TIMING");
+    if (!queue_timing && valid_bits && !(setting && setting[0] == '0')) {
+        queue_timing = std::make_unique<AndroidQueueTiming>(instance, valid_bits);
+    }
+}
+
+Scheduler::QueueTimingStats Scheduler::ReadQueueTiming() {
+    return queue_timing ? queue_timing->Read(work_semaphore) : QueueTimingStats{};
+}
+
+void Scheduler::ReportSampledRenderPasses(u32 frames) {
+    if (queue_timing) {
+        queue_timing->ReportPasses(frames);
+    }
+}
+
+std::optional<u32> Scheduler::BeginDepthCopyTiming(bool reused_linear, bool visible_coverage) {
+    // Depth copies need an out-of-rendering transfer. Only start a sample
+    // after any natural render-pass sample has closed.
+    EndRendering();
+    const auto kind = visible_coverage ? SampledWork::VisibleDepthCopy :
+                      reused_linear ? SampledWork::ReusedDepthCopy : SampledWork::DepthCopy;
+    return queue_timing ? queue_timing->BeginSample(*this, kind, 17) : std::nullopt;
+}
+
+void Scheduler::EndDepthCopyTiming(u32 slot) {
+    queue_timing->EndSample(*this, slot);
+}
+
+std::optional<u32> Scheduler::BeginFsr31Timing() {
+    return queue_timing ? queue_timing->BeginSample(*this, SampledWork::Fsr31Dispatch, 17) : std::nullopt;
+}
+
+void Scheduler::EndFsr31Timing(u32 slot) {
+    queue_timing->EndSample(*this, slot);
+}
+#endif
+
 std::mutex Scheduler::submit_mutex;
 
 Scheduler::Scheduler(const Instance& instance, bool threaded_recording)
     : instance{instance}, work_semaphore{instance}, command_pool{instance, &work_semaphore} {
+#ifdef __ANDROID__
+    if (threaded_recording && instance.PreferFastRecordingCores() &&
+        BbThreads::AndroidRecordingAffinityEnabled()) {
+        // Start upload workers before a restricted recorder can initialize the
+        // copy pool. New threads inherit the CPU mask of their creator.
+        (void)BbCopy::Enabled();
+    }
+#endif
     // bbport: BB_VK_RECORD_THREAD=0 records on the calling thread.
     const char* env = std::getenv("BB_VK_RECORD_THREAD");
     if (threaded_recording && !(env && env[0] == '0')) {
@@ -66,14 +312,72 @@ Scheduler::~Scheduler() {
 #endif
 }
 
-void Scheduler::BeginRendering(const RenderState& new_state) {
+void Scheduler::BeginRendering(const RenderState& new_state, [[maybe_unused]] u64 fragment_hash,
+                               [[maybe_unused]] const vk::Rect2D* draw_scissor) {
     BB_PIPE_CHECK_OBJ("Scheduler::BeginRendering", static_cast<const void*>(this));
-    if (is_rendering && render_state == new_state) {
+    const bool same_state = is_rendering && render_state == new_state;
+    const vk::Rect2D full_area{{0, 0}, {new_state.width, new_state.height}};
+    auto area = full_area;
+#ifdef __ANDROID__
+    const bool area_compatible = !open_depth_area.extent.width ||
+        (draw_scissor && RenderingAreaContains(open_depth_area, *draw_scissor));
+    if (same_state && !area_compatible) {
+        // This scissor sequence needs the full attachment. Remember the failed
+        // area so it doesn't repeatedly open an extra STORE/LOAD boundary.
+        depth_area_reopens[depth_area_reopen_cursor++ % depth_area_reopens.size()] =
+            {new_state.depth_stencil_attachment.image_view, open_depth_area};
+        BbAndroidPerf::depth_atlas_area_reopens.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (same_state && area_compatible) {
         return;
     }
+    static const bool attachment_order = [] {
+        const char* value = std::getenv("BB_ANDROID_ATTACHMENT_BOUNDARIES");
+        return !value || value[0] != '0';
+    }();
+    if (attachment_order && is_rendering && area_compatible &&
+        render_state.CanContinueAfterClear(new_state)) {
+        render_state = new_state;
+        BbAndroidPerf::contiguous_clear_passes.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    const auto& target = new_state.depth_stencil_attachment;
+    if (draw_scissor && new_state.num_color_attachments == 0 && new_state.num_layers == 1 &&
+        target.image && target.image_view && target.has_depth && !target.depth_clear &&
+        !target.stencil_clear && new_state.width == 2048 && new_state.height == 4096) {
+        BbAndroidPerf::depth_atlas_area_candidates.fetch_add(1, std::memory_order_relaxed);
+        static const bool restrict_atlas = [] {
+            const char* value = std::getenv("BB_ANDROID_DEPTH_ATLAS_AREA");
+            return !value || value[0] != '0';
+        }();
+        if (!same_state && restrict_atlas && !is_out_of_band &&
+            (instance.GetDriverID() == vk::DriverId::eMesaTurnip ||
+             instance.GetDriverID() == vk::DriverId::eQualcommProprietary)) {
+            const auto tile_area = DepthAtlasRenderArea(full_area.extent, *draw_scissor);
+            const auto reopened = [&](const DepthAreaReopen& entry) {
+                return entry.view == target.image_view && entry.area == tile_area;
+            };
+            if (tile_area != full_area && std::ranges::none_of(depth_area_reopens, reopened)) {
+                area = tile_area;
+                BbAndroidPerf::depth_atlas_area_passes.fetch_add(1, std::memory_order_relaxed);
+                BbAndroidPerf::depth_atlas_pixels_excluded.fetch_add(
+                    u64(full_area.extent.width) * full_area.extent.height -
+                        u64(area.extent.width) * area.extent.height,
+                    std::memory_order_relaxed);
+            }
+        }
+    }
+#else
+    if (same_state) {
+        return;
+    }
+#endif
     EndRendering();
     is_rendering = true;
     render_state = new_state;
+#ifdef __ANDROID__
+    open_depth_area = area != full_area ? area : vk::Rect2D{};
+#endif
     if (render_state.num_color_attachments > 0) {
         BbFrame::NoteRender(render_state.width, render_state.height);
     }
@@ -98,9 +402,11 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
                                  (db.image_layout == vk::ImageLayout::eDepthStencilReadOnlyOptimal ||
                                   db.image_layout == vk::ImageLayout::eDepthReadOnlyOptimal ||
                                   db.image_layout == vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal);
-    const bool stencil_read_only = fewer && !db.stencil_clear &&
-                                   (db.image_layout == vk::ImageLayout::eDepthStencilReadOnlyOptimal ||
-                                    db.image_layout == vk::ImageLayout::eStencilReadOnlyOptimal);
+    const bool stencil_read_only =
+        fewer && !db.stencil_clear &&
+        (db.image_layout == vk::ImageLayout::eDepthStencilReadOnlyOptimal ||
+         db.image_layout == vk::ImageLayout::eStencilReadOnlyOptimal ||
+         db.image_layout == vk::ImageLayout::eDepthAttachmentStencilReadOnlyOptimal);
     const vk::RenderingAttachmentInfo depth_attachment = {
         .imageView = db.image_view,
         .imageLayout = db.image_layout,
@@ -119,36 +425,82 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
                                          vk::ClearDepthStencilValue{.stencil = db.clear_value[1]}},
     };
 
-    // bbport: BB_FEWER_BARRIERS: a clearing pass can stay in the writable layout earlier instances wrote it in, so no
-    // image barrier orders its clear after their writes. One memory barrier where the instance
-    // begins covers every subresource whatever ended the previous instance.
-    if (fewer && ((db.has_depth && db.depth_clear) || (db.has_stencil && db.stencil_clear))) {
-        constexpr auto tests = vk::PipelineStageFlagBits2::eEarlyFragmentTests |
-                               vk::PipelineStageFlagBits2::eLateFragmentTests;
-        const vk::MemoryBarrier2 clear_barrier = {
-            .srcStageMask = tests,
-            .srcAccessMask = vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
-            .dstStageMask = tests,
-            .dstAccessMask = vk::AccessFlagBits2::eDepthStencilAttachmentWrite |
-                             vk::AccessFlagBits2::eDepthStencilAttachmentRead,
-        };
+    auto colors = std::span<const vk::RenderingAttachmentInfo>{color_attachments.data(),
+                                                              render_state.num_color_attachments};
+    const auto* depth = db.has_depth ? &depth_attachment : nullptr;
+    const auto* stencil = db.has_stencil ? &stencil_attachment : nullptr;
+#ifdef __ANDROID__
+    bool depth_synchronized = false;
+    if (attachment_order && !is_out_of_band) {
+        std::array<vk::Image, 8> active_colors{};
+        u32 count = 0;
+        for (u32 i = 0; i < colors.size(); ++i) {
+            if (colors[i].imageView) {
+                active_colors[count++] = render_state.color_attachments[i].image;
+            }
+        }
+        const auto color_images = std::span{active_colors}.first(count);
+        const auto depth_images = std::span{&db.image, (depth || stencil) && db.image_view ? 1u : 0u};
+        const bool color_synchronized = color_history.NeedsDependency(color_images);
+        depth_synchronized = depth_stencil_history.NeedsDependency(depth_images);
+        color_history.Record(color_images, color_synchronized);
+        depth_stencil_history.Record(depth_images, depth_synchronized);
+        if (!color_synchronized) {
+            colors = {};
+        }
+        if (!depth_synchronized) {
+            depth = nullptr;
+            stencil = nullptr;
+        }
+        if ((!color_images.empty() || !depth_images.empty()) &&
+            !color_synchronized && !depth_synchronized) {
+            BbAndroidPerf::disjoint_render_boundaries.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+#endif
+    auto boundary_barrier = RenderingBoundaryBarrier(colors, depth, stencil);
+#ifdef __ANDROID__
+    // A dependency retires the entire history of this attachment class.
+    // Cover later writes as well, even if this pass only reads depth/stencil.
+    if (depth_synchronized) {
+        boundary_barrier.dstAccessMask |= vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
+    }
+#endif
+    if (boundary_barrier.dstStageMask) {
+        // The early return above keeps consecutive draws in the same instance.
+        // An overlapping reopening needs ordering even when layout/access
+        // tracking still describes the same target.
         if (!recording_threaded) {
             current_cmdbuf.pipelineBarrier2(
-                vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &clear_barrier});
+                vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &boundary_barrier});
         } else {
-            Record([clear_barrier](vk::CommandBuffer cmdbuf) {
+            Record([boundary_barrier](vk::CommandBuffer cmdbuf) {
                 cmdbuf.pipelineBarrier2(
-                    vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &clear_barrier});
+                    vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &boundary_barrier});
             });
+        }
+        // Boot's color-only passes must not consume the depth/stencil evidence.
+        // Keep two examples and four aggregate milestones per aspect combination.
+        const u32 aspects = u32(render_state.num_color_attachments != 0) |
+                            (u32(db.has_depth) << 1) | (u32(db.has_stencil) << 2);
+        static std::array<std::atomic<unsigned long long>, 8> boundary_reports{};
+        const auto count = boundary_reports[aspects].fetch_add(1, std::memory_order_relaxed) + 1;
+        if (count <= 2 || count == 4096 || count == 65536 || count == 1048576 ||
+            count == 16777216) {
+            std::printf("GPU: rendering boundary dependency: color=%u depth=%u stencil=%u "
+                        "size=%ux%u src_stages=%#llx dst_stages=%#llx aspect_total=%llu "
+                        "(bounded per aspect combination)\n",
+                        u32(render_state.num_color_attachments), u32(db.has_depth), u32(db.has_stencil),
+                        render_state.width, render_state.height,
+                        static_cast<unsigned long long>(
+                            VkPipelineStageFlags2(boundary_barrier.srcStageMask)),
+                        static_cast<unsigned long long>(
+                            VkPipelineStageFlags2(boundary_barrier.dstStageMask)), count);
         }
     }
 
     const vk::RenderingInfo rendering_info = {
-        .renderArea =
-            {
-                .offset = {0, 0},
-                .extent = {render_state.width, render_state.height},
-            },
+        .renderArea = area,
         .layerCount = render_state.num_layers,
         .colorAttachmentCount = render_state.num_color_attachments,
         .pColorAttachments = color_attachments.data(),
@@ -156,6 +508,19 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
         .pStencilAttachment = db.has_stencil ? &stencil_attachment : nullptr,
     };
 
+#ifdef __ANDROID__
+    if (queue_timing && !is_out_of_band) {
+        const u32 color_count = render_state.num_color_attachments;
+        const auto kind = color_count == 0 ? SampledWork::NoColorPass :
+                          color_count == 1 ? SampledWork::ColorPass : SampledWork::MultiColorPass;
+        render_timing_slot = queue_timing->BeginSample(*this, kind, 97);
+        if (render_timing_slot) {
+            queue_timing->NamePass(
+                *render_timing_slot, {fragment_hash, render_state.width, render_state.height,
+                                      color_count, area != full_area});
+        }
+    }
+#endif
     if (!recording_threaded) {
         current_cmdbuf.beginRendering(rendering_info);
         return;
@@ -180,7 +545,22 @@ void Scheduler::EndRendering() {
         return;
     }
     is_rendering = false;
+    ++graphics_binding_epoch;
     Record([](vk::CommandBuffer cmdbuf) { cmdbuf.endRendering(); });
+#ifdef __ANDROID__
+    if (render_timing_slot) {
+        queue_timing->EndSample(*this, *render_timing_slot);
+        render_timing_slot.reset();
+    }
+#endif
+}
+
+void Scheduler::NoteExternalRendering() {
+    ++graphics_binding_epoch;
+#ifdef __ANDROID__
+    color_history.RecordExternal();
+    depth_stencil_history.RecordExternal();
+#endif
 }
 
 void Scheduler::TraceDirectRecording(void* caller) {
@@ -222,6 +602,10 @@ void Scheduler::TraceDirectRecording(void* caller) {
 
 std::unique_ptr<RecordChunk> Scheduler::AcquireChunk() {
     std::scoped_lock lk{recorder_mutex};
+    return AcquireChunkLocked();
+}
+
+std::unique_ptr<RecordChunk> Scheduler::AcquireChunkLocked() {
     if (free_chunks.empty()) {
         return std::make_unique<RecordChunk>();
     }
@@ -263,6 +647,7 @@ void Scheduler::WaitDeferredSignals() {
 }
 
 void Scheduler::WaitHostCopies() {
+    [[maybe_unused]] BbAndroidPerf::Scope<BbAndroidPerf::GuestUploads, 1> timing;
     if (host_copies_done.load(std::memory_order_acquire) < host_copies_issued) {
         BbStats::WaitTimer timer{BbStats::host_copies_wait_ns};
         if constexpr (BB_DIAGNOSTICS) BbStats::host_copy_waits.fetch_add(1, std::memory_order_relaxed);
@@ -288,13 +673,12 @@ void Scheduler::KickRecording(bool force) {
     if (full_chunks.empty() && CurrentChunk().Empty()) {
         return;
     }
-    // The chunk that takes the current one's place, taken first and swapped in below: the
-    // current chunk is never null, not even for a fault handler recording on this thread
-    // meanwhile.
-    std::unique_ptr<RecordChunk> next = record_chunk->Empty() ? nullptr : AcquireChunk();
     bool wake;
     {
         std::scoped_lock lk{recorder_mutex};
+        // Recycle and publish under one lock. Swap in the replacement first so
+        // an inline fault handler always has a live current chunk.
+        auto next = record_chunk->Empty() ? nullptr : AcquireChunkLocked();
         for (auto& chunk : full_chunks) {
             recorder_queue.push_back(std::move(chunk));
         }
@@ -317,6 +701,7 @@ void Scheduler::SyncRecording() {
         return;
     }
     KickRecording(true);
+    [[maybe_unused]] BbAndroidPerf::Scope<BbAndroidPerf::RecorderJoin, 1> timing;
     BbStats::WaitTimer timer{BbStats::sync_recording_ns};
     std::unique_lock lk{recorder_mutex};
     recorder_idle_cv.wait(lk, [this] { return recorder_queue.empty() && !recorder_busy; });
@@ -324,6 +709,11 @@ void Scheduler::SyncRecording() {
 
 void Scheduler::RecorderThread(std::stop_token stoken) {
     Common::SetCurrentThreadName("bb:VkRecorder");
+#ifdef __ANDROID__
+    if (instance.PreferFastRecordingCores()) {
+        BbThreads::ApplyAndroidRecordingAffinity("VkRecorder");
+    }
+#endif
     BbThreads::MakeImportant();
     BbThreads::ReserveCoreForCurrentThread(BbThreads::kRecorderThread);
     while (true) {
@@ -395,6 +785,10 @@ void Scheduler::WaitSubmitted() {
 }
 
 void Scheduler::Wait(u64 tick, u32 site) {
+#ifdef __ANDROID__
+    const auto wait_started = queue_timing ? std::chrono::steady_clock::now()
+                                           : std::chrono::steady_clock::time_point{};
+#endif
     if (tick >= work_semaphore.CurrentTick()) {
         // Make sure we are not waiting for the current tick without signalling
         SubmitInfo info{};
@@ -403,6 +797,15 @@ void Scheduler::Wait(u64 tick, u32 site) {
     BbStats::WaitTimer timer{BbStats::tick_wait_ns};
     BbStats::WaitTimer site_timer{BbStats::wait_site_ns[site & 7]};
     work_semaphore.Wait(tick);
+#ifdef __ANDROID__
+    if (queue_timing) {
+        const auto elapsed = std::chrono::steady_clock::now() - wait_started;
+        queue_timing->waiting_ns.fetch_add(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count(),
+            std::memory_order_relaxed);
+        BbAndroidPerf::AddTimelineWait(site, elapsed);
+    }
+#endif
 }
 
 void Scheduler::PopPendingOperations() {
@@ -417,6 +820,9 @@ void Scheduler::PopPendingOperations() {
         return;
     }
     if (!work_semaphore.IsFree(pending_ops.front().gpu_tick)) {
+        if (pending_ops.front().gpu_tick >= CurrentTick()) {
+            return;
+        }
         if ((++pending_polls & 31) != 0 && !BbToggle::Disabled(BbToggle::PendingPollLimit)) {
             return;
         }
@@ -469,9 +875,15 @@ void Scheduler::AllocateWorkerCommandBuffers() {
 
     current_cmdbuf = command_pool.Commit();
     Check(current_cmdbuf.begin(begin_info));
+#ifdef __ANDROID__
+    if (queue_timing) {
+        queue_timing->Begin(current_cmdbuf);
+    }
+#endif
 
     // Invalidate dynamic state so it gets applied to the new command buffer.
     dynamic_state.Invalidate();
+    ++graphics_binding_epoch;
 
 #if TRACY_GPU_ENABLED
     auto* profiler_ctx = instance.GetProfilerContext();
@@ -485,8 +897,12 @@ void Scheduler::AllocateWorkerCommandBuffers() {
 }
 
 void Scheduler::SubmitExecution(SubmitInfo& info) {
-    std::scoped_lock lk{submit_mutex};
+#ifdef __ANDROID__
+    const u64 signal_value = work_semaphore.CurrentTick();
+#else
+    std::unique_lock lk{submit_mutex};
     const u64 signal_value = work_semaphore.NextTick();
+#endif
 
 #if TRACY_GPU_ENABLED
     auto* profiler_ctx = instance.GetProfilerContext();
@@ -496,9 +912,14 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     }
 #endif
 
+    if (prepare_submit) {
+        prepare_submit(u64{signal_value});
+    }
+#ifndef __ANDROID__
     if (on_submit) {
         on_submit(info);
     }
+#endif
 
     EndRendering();
     if (auto* profiler = GpuProfiler::Get(); profiler && profiler->Records(this)) {
@@ -520,16 +941,36 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
             .pMemoryBarriers = &barrier,
         });
     }
+#ifdef __ANDROID__
+    if (queue_timing) {
+        queue_timing->End(current_cmdbuf, signal_value);
+    }
+#endif
     Check(current_cmdbuf.end());
+
+#ifdef __ANDROID__
+    // Only queue operations share this lock with the presenter. Recorder joins,
+    // guest uploads and Vulkan command-buffer recording are local to this scheduler.
+    std::unique_lock lk{submit_mutex, std::defer_lock};
+    if (!queue_timing) {
+        lk.lock();
+    } else if (!lk.try_lock()) {
+        const auto start = std::chrono::steady_clock::now();
+        lk.lock();
+        queue_timing->submit_lock_ns.fetch_add(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - start).count(),
+            std::memory_order_relaxed);
+    }
+    const u64 reserved_tick = work_semaphore.NextTick();
+    ASSERT(reserved_tick == signal_value);
+    if (on_submit) {
+        on_submit(info);
+    }
+#endif
 
     const vk::Semaphore timeline = work_semaphore.Handle();
     info.AddSignal(timeline, signal_value);
-
-    static constexpr std::array<vk::PipelineStageFlags, 2> wait_stage_masks = {
-        vk::PipelineStageFlagBits::eAllCommands,
-        vk::PipelineStageFlagBits::eColorAttachmentOutput,
-    };
-
 
     const vk::TimelineSemaphoreSubmitInfo timeline_si = {
         .waitSemaphoreValueCount = info.num_wait_semas,
@@ -544,7 +985,7 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
         .pNext = &timeline_si,
         .waitSemaphoreCount = info.num_wait_semas,
         .pWaitSemaphores = info.wait_semas.data(),
-        .pWaitDstStageMask = wait_stage_masks.data(),
+        .pWaitDstStageMask = info.wait_stages.data(),
         .commandBufferCount = 1U,
         .pCommandBuffers = &current_cmdbuf,
         .signalSemaphoreCount = info.num_signal_semas,
@@ -568,7 +1009,19 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     }
 
     ImGui::Core::TextureManager::Submit();
+#ifdef __ANDROID__
+    const auto driver_submit_start = queue_timing ? std::chrono::steady_clock::now()
+                                                  : std::chrono::steady_clock::time_point{};
+#endif
     auto submit_result = queue.submit(submit_info, info.fence);
+#ifdef __ANDROID__
+    if (queue_timing) {
+        queue_timing->submit_driver_ns.fetch_add(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - driver_submit_start).count(),
+            std::memory_order_relaxed);
+    }
+#endif
     if (submit_result == vk::Result::eErrorDeviceLost) {
         instance.LogDeviceLost();
     }
@@ -581,6 +1034,9 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     }
     ASSERT_MSG(submit_result != vk::Result::eErrorDeviceLost, "Device lost during submit");
 
+#ifdef __ANDROID__
+    lk.unlock();
+#endif
     work_semaphore.Refresh();
     AllocateWorkerCommandBuffers();
 

@@ -3,6 +3,9 @@
 
 #pragma once
 
+#include "common/ordered_guest_reads.h"
+
+#include <algorithm>
 #include <span>
 #include <vector>
 #include <boost/container/static_vector.hpp>
@@ -154,6 +157,30 @@ struct Info : InfoPersistent {
 
     std::array<Interpolation, IR::NumParams> fs_interpolation{};
 
+    static constexpr u8 NoFragmentSideEffects = 1;
+    static constexpr u8 CoarseFragmentShading = 2;
+    static constexpr u8 FragmentFlagsUnknown = 0xff;
+    u8 cached_fragment_flags = FragmentFlagsUnknown;
+
+    u8 FragmentFlags() const {
+        if (cached_fragment_flags != FragmentFlagsUnknown) {
+            return cached_fragment_flags;
+        }
+        if (sw_stage != SwStage::Fragment || has_discard || has_storage_images || uses_dma ||
+            stores.GetAny(IR::Attribute::Depth) || stores.GetAny(IR::Attribute::StencilRef) ||
+            stores.GetAny(IR::Attribute::SampleMask) ||
+            std::ranges::any_of(buffers, [](const auto& buffer) { return buffer.is_written; })) {
+            return 0;
+        }
+        const bool needs_full_rate =
+            uses_group_quad || loads.GetAny(IR::Attribute::FragCoord) ||
+            std::ranges::any_of(fs_interpolation, [](const auto& interpolation) {
+                return interpolation.primary == Qualifier::Sample ||
+                       interpolation.auxiliary == Qualifier::Sample;
+            });
+        return NoFragmentSideEffects | (needs_full_rate ? 0 : CoarseFragmentShading);
+    }
+
     Info() = default;
     Info(HwStage stage_, SwStage l_stage_, ShaderParams params)
         : InfoPersistent(stage_, l_stage_, params.hash), pgm_base{params.Base()},
@@ -245,6 +272,7 @@ struct Info : InfoPersistent {
         if (ptr_index != IR::NumScalarRegs) {
             std::memcpy(&base, &ud[ptr_index], sizeof(base));
             base = reinterpret_cast<const u32*>(VAddr(base) & 0xFFFFFFFFFFFFULL);
+            Common::OrderedGuestReads::Before(base + dword_offset, sizeof(T));
         }
         std::memcpy(&data, base + dword_offset, sizeof(T));
         return data;
@@ -263,7 +291,13 @@ struct Info : InfoPersistent {
 
     void AddBindings(Backend::Bindings& bnd) const {
         bnd.buffer += buffers.size();
-        bnd.unified += buffers.size() + images.size() + samplers.size();
+        bnd.unified += buffers.size() + samplers.size();
+        // Dynamic mip fallback consumes one descriptor per level. A cache hit
+        // must advance exactly as EmitContext::DefineImagesAndSamplers does,
+        // otherwise a later graphics stage binds resources at the wrong index.
+        for (const auto& image : images) {
+            bnd.unified += image.NumBindings(*this);
+        }
         bnd.user_data += ud_mask.NumRegs();
     }
 
@@ -281,6 +315,8 @@ struct Info : InfoPersistent {
         auto buf = ReadUdReg<AmdGpu::Buffer>(static_cast<u32>(tess_consts_ptr_base),
                                              static_cast<u32>(tess_consts_dword_offset));
         VAddr tess_constants_addr = buf.base_address;
+        Common::OrderedGuestReads::Before(reinterpret_cast<const void*>(tess_constants_addr),
+                                          sizeof(tess_constants));
         memcpy(&tess_constants,
                reinterpret_cast<TessellationDataConstantBuffer*>(tess_constants_addr),
                sizeof(tess_constants));

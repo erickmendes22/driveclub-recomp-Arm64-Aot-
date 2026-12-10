@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "bbport_android_perf.h"
 #include "bbport_frametrace.h"
 #include "shader_recompiler/depth_size_fix.h"
 #include <atomic>
@@ -26,6 +27,7 @@
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/motion_history.h"
 #include "video_core/renderer_vulkan/vehicle_motion_policy.h"
+#include "video_core/renderer_vulkan/vk_android_graphics_capture.h"
 #include "video_core/renderer_vulkan/vk_draw_prep.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
@@ -234,7 +236,7 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(PipelineSelection& se
         break;
     }
     case HwStage::Compute: {
-        const auto& cs_pgm = liverpool->GetCsRegs();
+        const auto& cs_pgm = *sel.compute_program;
         info.props.num_user_data = cs_pgm.settings.num_user_regs;
         info.props.num_allocated_vgprs = cs_pgm.settings.num_vgprs * 4;
         info.props.fp_denorm_mode32 = cs_pgm.settings.fp_denorm_mode32;
@@ -414,11 +416,21 @@ const GraphicsPipeline* PipelineCache::TryPreparedPipeline(const PreparedDraw& p
     const auto& regs = liverpool->regs;
     for (u32 i = 0; i < prepared.num_stages; ++i) {
         const auto& stage = prepared.stages[i];
+#ifdef __ANDROID__
+        // The comparison menu can change the write mask after this draw was prepared.
+        if (AndroidGraphicsCapture::IsCorruptColorDraw(stage.hash, regs.color_buffers[0].Address(),
+                                                      regs.num_indices, prepared.key.mrt_mask)) {
+            return nullptr;
+        }
+#endif
         const auto* pgm = regs.ProgramForStage(static_cast<u32>(stage.hw_stage));
         if (!pgm || !pgm->Address<u32*>()) {
             return nullptr;
         }
-        const auto params = AmdGpu::GetParams(*pgm);
+        const auto params = [&] {
+            [[maybe_unused]] BbAndroidPerf::Scope<BbAndroidPerf::ShaderMetadata> timing;
+            return AmdGpu::GetShaderMetadata(*pgm);
+        }();
         if (params.hash != stage.hash) {
             return nullptr;
         }
@@ -438,6 +450,7 @@ const GraphicsPipeline* PipelineCache::TryPreparedPipeline(const PreparedDraw& p
 
 const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectParams params,
                                                            const PreparedDraw* prepared) {
+    [[maybe_unused]] BbAndroidPerf::Scope<BbAndroidPerf::GraphicsLookup> timing;
     used_prepared = nullptr;
     if (prepared) {
         if (const auto* pipeline = TryPreparedPipeline(*prepared)) {
@@ -467,7 +480,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         GraphicsPipeline::SerializationSupport sdata{};
         it.value() = std::make_unique<GraphicsPipeline>(
             instance, scheduler, desc_heap, profile, sel.graphics_key, *pipeline_cache, sel.infos,
-            sel.runtime_infos, sel.fetch_shader, sel.modules, sdata, false);
+            sel.runtime_infos, sel.FetchShader(), sel.modules, sdata, false);
 
         RegisterPipelineData(sel.graphics_key, pipeline_hash, sdata);
         ++num_new_pipelines;
@@ -480,7 +493,6 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
                 }
             }
         }
-        sel.fetch_shader.reset();
     }
     // A pipeline the driver refused to build has a null handle: binding it crashes the driver, so skip the draw.
     if (!it->second->Handle()) {
@@ -491,7 +503,9 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     return it->second.get();
 }
 
-const ComputePipeline* PipelineCache::GetComputePipeline() {
+const ComputePipeline* PipelineCache::GetComputePipeline(const AmdGpu::ComputeProgram& program) {
+    [[maybe_unused]] BbAndroidPerf::Scope<BbAndroidPerf::ComputeLookup> timing;
+    sel.compute_program = &program;
     if (!RefreshComputeKey()) {
         return nullptr;
     }
@@ -587,20 +601,27 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
             bc.color_dst_factor == AmdGpu::BlendControl::BlendFactor::DstColor;
     }
 
-    // Compile and bind shader stages
-    if (!RefreshGraphicsStages(sel)) {
-        return false;
-    }
-    // Native fragment ownership is available after the ordinary first pass.
-    // Three-target vehicle parts keep broad producers; other materials retain
-    // the pre-integration five-target/selective path.
-    const auto* motion_ps = sel.infos[static_cast<u32>(Shader::SwStage::Fragment)];
-    const bool vehicle_motion = motion_ps && VehicleMotionScope::VehicleProgram(motion_ps->pgm_hash);
     static const bool force_all_motion =
         VehicleMotionScope::ExplicitAll(std::getenv("BB_OBJECT_MOTION_ALL"));
-    motion_possible = VehicleMotionScope::Admission(motion_bound_targets, vehicle_motion,
-                                                  force_all_motion, motion_possible);
+    std::optional<Shader::ShaderParams> fragment_metadata;
     if (motion_possible) {
+        constexpr u32 fs = static_cast<u32>(HwStage::Fragment);
+        const auto* ps = regs.ProgramForStage(fs);
+        if (regs.stage_enable.IsStageEnabled(fs) && ps && ps->Address<u32*>()) {
+            [[maybe_unused]] BbAndroidPerf::Scope<BbAndroidPerf::ShaderMetadata> timing;
+            fragment_metadata = AmdGpu::GetShaderMetadata(*ps);
+        }
+        const bool known_vehicle = fragment_metadata &&
+            VehicleMotionScope::VehicleProgram(fragment_metadata->hash);
+        sel.motion = VehicleMotionScope::Broad(known_vehicle, force_all_motion);
+    }
+    const auto* fragment_params = fragment_metadata ? &*fragment_metadata : nullptr;
+    if (!RefreshGraphicsStages(sel, fragment_params)) {
+        return false;
+    }
+    // Only selective materials need the ordinary vertex metadata to test for
+    // a bone palette. Broad vehicle variants already have their final stages.
+    if (!sel.motion && VehicleMotionScope::Admission(motion_bound_targets, false, false, motion_possible)) {
         const auto* vs = sel.infos[static_cast<u32>(Shader::SwStage::Vertex)];
         if (vs) {
             // Shaders with a bone palette (motion_history.h). Small skeletons (weapons,
@@ -638,11 +659,7 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
                             sel.motion ? "ON " : "off", sizes.c_str());
             }
         }
-        // Positive vehicle ownership admits rigid parts without a bone palette.
-        if (VehicleMotionScope::Broad(vehicle_motion, force_all_motion)) {
-            sel.motion = true;
-        }
-        if (sel.motion && !RefreshGraphicsStages(sel)) {
+        if (sel.motion && !RefreshGraphicsStages(sel, fragment_params)) {
             return false;
         }
     }
@@ -701,13 +718,30 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
         }
     }
 
+#ifdef __ANDROID__
+    const auto* fragment = sel.infos[static_cast<u32>(Shader::SwStage::Fragment)];
+    if (fragment && AndroidGraphicsCapture::IsCorruptColorDraw(
+                        fragment->pgm_hash, regs.color_buffers[0].Address(),
+                        regs.num_indices, key.mrt_mask) &&
+        LiverpoolToVK::TrySurfaceFormat(key.color_buffers[0].data_format,
+                                       key.color_buffers[0].num_format) ==
+            vk::Format::eB10G11R11UfloatPack32 &&
+        AndroidGraphicsCapture::MaskCorruptColor(instance.GetModelName())) {
+        // Frame 5150 first shows the band after this four-vertex HDR draw. Use
+        // the existing static/dynamic write-mask paths and keep the draw itself.
+        key.write_masks[0] = {};
+    }
+#endif
+
     return true;
 }
 
-bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
+bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel,
+                                           const Shader::ShaderParams* fragment_metadata) {
     const auto& regs = (*sel.regs);
     auto& key = sel.graphics_key;
-    sel.fetch_shader = std::nullopt;
+    sel.fetch_program = nullptr;
+    sel.owned_fetch_shader.reset();
 
     Shader::Backend::Bindings binding{};
     const auto bind_stage = [&](HwStage stage_in, SwStage stage_out) -> bool {
@@ -726,14 +760,16 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
             return false;
         }
 
-        const auto params = AmdGpu::GetParams(*pgm);
-        std::optional<Shader::Gcn::FetchShaderData> fetch_shader_;
-        std::tie(sel.infos[stage_out_idx], sel.modules[stage_out_idx], fetch_shader_,
+        const auto params = [&] {
+            if (stage_in == HwStage::Fragment && fragment_metadata) {
+                return *fragment_metadata;
+            }
+            [[maybe_unused]] BbAndroidPerf::Scope<BbAndroidPerf::ShaderMetadata> timing;
+            return AmdGpu::GetShaderMetadata(*pgm);
+        }();
+        std::tie(sel.infos[stage_out_idx], sel.modules[stage_out_idx],
                  key.stage_hashes[stage_out_idx]) =
             GetProgram(sel, stage_in, stage_out, params, binding);
-        if (fetch_shader_) {
-            sel.fetch_shader = std::move(fetch_shader_); // bbport: no vector copy per draw
-        }
         return true;
     };
 
@@ -811,11 +847,11 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
     }
 
     const auto* vs_info = sel.infos[static_cast<u32>(SwStage::Vertex)];
-    if (vs_info && sel.fetch_shader && !instance.IsVertexInputDynamicState()) {
+    if (vs_info && !instance.IsVertexInputDynamicState() && sel.FetchShader()) {
         // Without vertex input dynamic state, the pipeline needs to specialize on format.
         // Stride will still be handled outside the pipeline using dynamic state.
         u32 vertex_binding = 0;
-        for (const auto& attrib : sel.fetch_shader->attributes) {
+        for (const auto& attrib : sel.FetchShader()->attributes) {
             const auto& buffer = attrib.GetSharp(*vs_info);
             ASSERT_MSG(vertex_binding < MaxVertexBufferCount,
                        "Vertex attribute binding count exceeded limit: {} >= {}", vertex_binding,
@@ -830,9 +866,8 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
 
 bool PipelineCache::RefreshComputeKey() {
     Shader::Backend::Bindings binding{};
-    const auto& cs_pgm = liverpool->GetCsRegs();
-    const auto cs_params = AmdGpu::GetParams(cs_pgm);
-    std::tie(sel.infos[0], sel.modules[0], sel.fetch_shader, compute_key.value) =
+    const auto cs_params = AmdGpu::GetShaderMetadata(*sel.compute_program);
+    std::tie(sel.infos[0], sel.modules[0], compute_key.value) =
         GetProgram(sel, HwStage::Compute, SwStage::Compute, cs_params, binding);
     return true;
 }
@@ -840,6 +875,7 @@ bool PipelineCache::RefreshComputeKey() {
 std::pair<vk::ShaderModule, u64> PipelineCache::CompileModule(
     Shader::Info& info, Shader::RuntimeInfo runtime_info, const std::span<const u32>& code,
     size_t perm_idx, Shader::Backend::Bindings& binding) {
+    Common::OrderedGuestReads::Before(code.data(), code.size_bytes());
     LOG_INFO(Render_Vulkan, "Compiling {} shader {:#x} {}", info.hw_stage, info.pgm_hash,
              perm_idx != 0 ? "(permutation)" : "");
     DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
@@ -878,7 +914,22 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
                                                 SwStage sw_stage,
                                                 const Shader::ShaderParams& params,
                                                 Shader::Backend::Bindings& binding) {
-    auto runtime_info = BuildRuntimeInfo(sel, hw_stage, sw_stage);
+    [[maybe_unused]] BbAndroidPerf::Scope<BbAndroidPerf::ShaderSpecialization> timing;
+    const auto& runtime_info = BuildRuntimeInfo(sel, hw_stage, sw_stage);
+    const auto select = [&](const Program& program, size_t permutation,
+                            const Shader::Info& info) -> Result {
+        const auto& variant = program.modules[permutation];
+        if (sw_stage != SwStage::Compute && variant.spec.fetch_shader_data) {
+            if (sel.worker) {
+                // Called with programs_mutex held. The worker consumes its own snapshot.
+                sel.owned_fetch_shader = variant.spec.fetch_shader_data;
+            } else {
+                sel.fetch_program = &program;
+                sel.fetch_permutation = permutation;
+            }
+        }
+        return {&info, variant.module, variant.cache_hash};
+    };
     if (sel.worker) {
         // bbport: draw-preparation worker: look up only, with the worker's own Info copy.
         auto& worker = *sel.worker;
@@ -914,8 +965,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         info.AddBindings(binding);
         worker.stages.push_back(
             {program, params.hash, hw_stage, info.pgm_base, &info.flattened_ud_buf});
-        return std::make_tuple(&info, it->module, it->spec.fetch_shader_data,
-                               it->cache_hash);
+        return select(*program, it - program->modules.begin(), info);
     }
 
     auto it_pgm = program_cache.find(params.hash); // this thread is the only writer
@@ -934,8 +984,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
             std::unique_lock lk{programs_mutex};
             program_cache.emplace(params.hash, std::move(new_program));
         }
-        return std::make_tuple(&program->info, module, program->modules[0].spec.fetch_shader_data,
-                               perm_hash);
+        return select(*program, 0, program->info);
     }
 
     auto& program = it_pgm.value();
@@ -949,41 +998,68 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     info.user_data = params.user_data;
     info.RefreshFlatBuf();
 
-    // bbport: BB_SPEC_MEMO (default 1): a program whose specialization inputs equal its previous lookup's reuses that
+    // bbport: BB_SPEC_MEMO: a program whose specialization inputs equal its previous lookup's reuses that
     // permutation without building and comparing a StageSpecialization (~13% of the GPU command thread).
-    // 0 = off; 2 = check: also build the specialization on every hit and count hits whose permutation differs.
+    // 0 = off; 1 = reuse; 2 = check every hit; 3 = first hit and one in 1024 per program.
+    // Android samples by default. A mismatch repairs this lookup and disables
+    // only this program's memo; diagnostics never keep using a known wrong module.
     static const int spec_memo = [] {
         const char* env = std::getenv("BB_SPEC_MEMO");
-        return env ? std::atoi(env) : 1;
+#ifdef __ANDROID__
+        const int fallback = 3;
+#else
+        const int fallback = 1;
+#endif
+        const int requested = env ? std::atoi(env) : fallback;
+        const int mode = requested >= 0 && requested <= 3 ? requested : fallback;
+        std::printf("GPU: shader specialization memo mode=%d (0=off, 1=reuse, 2=check-all, "
+                    "3=sample-first-and-1/1024); mismatches fall back to full lookup\n", mode);
+        return mode;
     }();
-    static u64 memo_lookups = 0, memo_hits = 0, memo_mismatches = 0;
-    thread_local Shader::StageSpecializationKey key;
-    const bool keyed = spec_memo != 0 && Shader::StageSpecializationKey::Supported(info);
+    static u64 memo_lookups = 0, memo_hits = 0, memo_checked = 0, memo_mismatches = 0;
+    std::optional<Shader::StageSpecialization> checked_spec;
+    const auto memo_start = binding;
+    const bool keyed = spec_memo != 0 && !program->memo_validation.disabled &&
+                       Shader::StageSpecializationKey::Supported(info);
     if (keyed) {
-        key.Build(info, runtime_info, binding);
         if ((++memo_lookups & ((1u << 20) - 1)) == 0) {
-            std::printf("Spec memo: %.1f%% of lookups reused the previous permutation (%llu checked hits differed)\n",
-                        100.0 * memo_hits / memo_lookups, static_cast<unsigned long long>(memo_mismatches));
+            std::printf("Spec memo: mode=%d %.1f%% reused; checked=%llu mismatches=%llu "
+                        "(mismatches use full lookup)\n", spec_memo,
+                        100.0 * memo_hits / memo_lookups,
+                        static_cast<unsigned long long>(memo_checked),
+                        static_cast<unsigned long long>(memo_mismatches));
         }
-        if (program->memo_valid && program->last_used < program->modules.size() && program->memo_key == key) {
+        if (program->memo_valid && program->last_used < program->modules.size() &&
+            program->memo_key.Matches(info, runtime_info, memo_start)) {
             const size_t idx = program->last_used;
-            if (spec_memo == 2 && !(program->modules[idx].spec ==
-                                    Shader::StageSpecialization(info, runtime_info, profile, binding))) {
-                ++memo_mismatches;
+            const auto probe = program->memo_validation.Probe(spec_memo, [&] {
+                checked_spec.emplace(info, runtime_info, profile, binding);
+                return program->modules[idx].spec == *checked_spec;
+            });
+            if (probe == Shader::SpecializationMemoProbe::Checked ||
+                probe == Shader::SpecializationMemoProbe::Mismatch) {
+                ++memo_checked;
             }
-            ++memo_hits;
-            info.AddBindings(binding);
-            return std::make_tuple(&program->info, program->modules[idx].module,
-                                   program->modules[idx].spec.fetch_shader_data,
-                                   program->modules[idx].cache_hash);
+            if (probe == Shader::SpecializationMemoProbe::Mismatch) {
+                ++memo_mismatches;
+                program->memo_valid = false;
+                if (memo_mismatches <= 8) {
+                    LOG_WARNING(Render_Vulkan,
+                                "Shader memo mismatch repaired: shader={:#x} stage={} "
+                                "permutation={} checked={} mismatches={}; memo disabled for program",
+                                info.pgm_hash, hw_stage, idx, memo_checked, memo_mismatches);
+                }
+            } else if (probe != Shader::SpecializationMemoProbe::Disabled) {
+                ++memo_hits;
+                info.AddBindings(binding);
+                return select(*program, idx, info);
+            }
         }
     }
-    auto spec = Shader::StageSpecialization(info, runtime_info, profile, binding);
+    auto spec = checked_spec ? std::move(*checked_spec)
+                             : Shader::StageSpecialization(info, runtime_info, profile, binding);
 
     size_t perm_idx = program->modules.size();
-    u64 perm_hash{};
-
-    vk::ShaderModule module{};
 
     // bbport: consecutive draws of a program almost always use the same permutation.
     auto it = program->last_used < program->modules.size() &&
@@ -995,26 +1071,22 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     }
     if (it == program->modules.end()) {
         auto new_info = Shader::Info(hw_stage, sw_stage, params);
-        u64 binary_hash{};
-        std::tie(module, binary_hash) =
+        const auto [module, binary_hash] =
             CompileModule(new_info, runtime_info, params.code, perm_idx, binding);
 
-        perm_hash = RegisterShaderMeta(info, spec.fetch_shader_data, spec, binary_hash);
+        const u64 perm_hash = RegisterShaderMeta(info, spec.fetch_shader_data, spec, binary_hash);
         std::unique_lock lk{programs_mutex};
         program->AddPermut(module, std::move(spec), perm_hash);
     } else {
         info.AddBindings(binding);
-        module = it->module;
         perm_idx = std::distance(program->modules.begin(), it);
-        perm_hash = it->cache_hash;
     }
-    if (keyed) {
-        program->memo_key = key;
+    if (keyed && !program->memo_validation.disabled) {
+        program->memo_key.Build(info, runtime_info, memo_start);
         program->memo_valid = true;
         program->last_used = perm_idx;
     }
-    return std::make_tuple(&program->info, module,
-                           program->modules[perm_idx].spec.fetch_shader_data, perm_hash);
+    return select(*program, perm_idx, info);
 }
 
 std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule module,

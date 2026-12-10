@@ -1,0 +1,172 @@
+// Synthetic resource descriptors only. Exercise the production specialization
+// constructor/comparison and binding accounting used by cache hits. The fetch
+// parser is irrelevant to these compute/fragment fixtures and is excluded.
+#include <cassert>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include "shader_recompiler/specialization.h"
+#include "shader_recompiler/specialization_memo.h"
+
+namespace Common::Log {
+bool ShouldLog(std::string_view, Level) { return false; }
+void Write(std::string_view, Level, const char*, int, const char*, std::string&&) {}
+}
+void assert_fail_impl() { std::abort(); }
+[[noreturn]] void unreachable_impl() { std::abort(); }
+namespace Shader::Gcn {
+std::optional<FetchShaderData> ParseFetchShader(const Shader::Info& info) {
+    assert(!info.has_fetch_shader);
+    return std::nullopt;
+}
+const FetchShaderData* ViewFetchShader(const Shader::Info& info) {
+    assert(!info.has_fetch_shader);
+    return nullptr;
+}
+}
+
+static unsigned failures = 0, checks = 0;
+static void Check(bool ok, const char* message) {
+    ++checks;
+    if (!ok) {
+        ++failures;
+        std::printf("FAIL: %s\n", message);
+    }
+}
+
+static Shader::BufferResource Resource(AmdGpu::Buffer sharp, bool written = true) {
+    Shader::BufferResource result{};
+    std::memcpy(result.sharp_fetch.immediates.data(), &sharp, sizeof(sharp));
+    result.is_written = written;
+    result.used_types = Shader::IR::Type::U32;
+    return result;
+}
+
+static Shader::ImageResource Image(u32 levels, Shader::MipStorageFallbackMode mode) {
+    auto sharp = AmdGpu::Image::Null(false);
+    sharp.base_address = 0x1000;
+    sharp.last_level = levels - 1;
+    Shader::ImageResource result{};
+    std::memcpy(result.sharp_fetch.immediates.data(), &sharp, sizeof(sharp));
+    result.mip_fallback_mode = mode;
+    result.is_written = true;
+    return result;
+}
+
+static Shader::StageSpecialization Spec(const Shader::Info& info) {
+    Shader::RuntimeInfo runtime{};
+    runtime.Initialize(info.hw_stage, info.sw_stage);
+    return {info, runtime, Shader::Profile{}, Shader::Backend::Bindings{}};
+}
+
+int main() {
+    // The same bytecode can have V# descriptors with/without lane addressing.
+    // CalculateBufferAddress bakes this choice into IR, so it needs a distinct
+    // specialization even though stride and all formats are unchanged.
+    auto sharp = AmdGpu::Buffer::Placeholder(256);
+    sharp.stride = 4;
+    Shader::Info ordinary{}, lane{}, coherent{};
+    for (auto* info : {&ordinary, &lane, &coherent}) {
+        info->hw_stage = Shader::HwStage::Compute;
+        info->sw_stage = Shader::SwStage::Compute;
+    }
+    ordinary.buffers.push_back(Resource(sharp));
+    sharp.add_tid_enable = 1;
+    lane.buffers.push_back(Resource(sharp));
+    sharp.add_tid_enable = 0;
+    sharp.mtype = 3;
+    coherent.buffers.push_back(Resource(sharp));
+    const auto base = Spec(ordinary), tid = Spec(lane), shared = Spec(coherent);
+    Check(!(base == tid), "lane-addressed buffer must not reuse ordinary module");
+    Check(!(tid == base), "ordinary buffer must not reuse lane-addressed module");
+    Check(!(base == shared), "coherent storage buffer must not reuse noncoherent module");
+    Check(base == Spec(ordinary), "identical descriptors still reuse their module");
+    // Base addresses and record counts are runtime data. Do not turn these
+    // ordinary buffer rebindings into redundant shader compilations.
+    auto rebound = ordinary;
+    sharp = ordinary.buffers[0].GetSharp(ordinary);
+    sharp.base_address = 0x400000;
+    sharp.num_records = 1024;
+    rebound.buffers[0] = Resource(sharp);
+    Check(base == Spec(rebound), "runtime address/size changes retain compatible shader");
+    Shader::RuntimeInfo runtime{};
+    runtime.Initialize(ordinary.hw_stage, ordinary.sw_stage);
+    Shader::StageSpecializationKey saved;
+    saved.Build(ordinary, runtime, {});
+    Check(saved.Matches(ordinary, runtime, {}), "streamed memo matches the saved descriptor key");
+    Check(saved.Matches(rebound, runtime, {}), "streamed memo ignores rebinding address and nonzero count");
+    Check(!saved.Matches(lane, runtime, {}) && !saved.Matches(coherent, runtime, {}),
+          "streamed memo rejects descriptor differences required by shader code");
+    Check(!saved.Matches(ordinary, runtime, {.unified = 1}),
+          "streamed memo rejects different input binding offsets");
+    auto changed_runtime = runtime;
+    changed_runtime.hw.cs.workgroup_size[0] = 16;
+    Check(!saved.Matches(ordinary, changed_runtime, {}),
+          "streamed memo rejects different shader runtime state");
+    auto extra_buffer = ordinary;
+    extra_buffer.buffers.push_back(ordinary.buffers.front());
+    Check(!saved.Matches(extra_buffer, runtime, {}) && !saved.Matches({}, runtime, {}),
+          "streamed memo rejects longer and shorter descriptor layouts");
+    sharp.mtype = 2;
+    rebound.buffers[0] = Resource(sharp);
+    Check(base == Spec(rebound), "noncoherent memory classes remain equivalent");
+    auto readonly = ordinary, readonly_coherent = coherent;
+    readonly.buffers[0].is_written = false;
+    readonly_coherent.buffers[0].is_written = false;
+    Check(Spec(readonly) == Spec(readonly_coherent),
+          "readonly buffers do not need write-coherence permutations");
+
+    // CompileModule advances one binding for each mip descriptor. A warmed
+    // fragment stage must leave the next stage at the identical binding index.
+    Shader::Info fragment{};
+    fragment.hw_stage = Shader::HwStage::Fragment;
+    fragment.sw_stage = Shader::SwStage::Fragment;
+    fragment.buffers.resize(2);
+    fragment.samplers.resize(1);
+    fragment.ud_mask.mask = 0b1001;
+    for (const u32 levels : {1u, 2u, 4u, 10u, 16u}) {
+        fragment.images.clear();
+        fragment.images.push_back(Image(levels, Shader::MipStorageFallbackMode::DynamicIndex));
+        fragment.images.push_back(Image(4, Shader::MipStorageFallbackMode::None));
+        Shader::Backend::Bindings binding{.unified = 7, .buffer = 3, .user_data = 2};
+        fragment.AddBindings(binding);
+        Check(binding.unified == 7 + 2 + levels + 1 + 1,
+              "cached mip-array stage must preserve next-stage descriptor bindings");
+        Check(binding.buffer == 5 && binding.user_data == 4,
+              "mip descriptor count must not shift buffer/push-constant indexes");
+    }
+
+    using Probe = Shader::SpecializationMemoProbe;
+    Shader::SpecializationMemoValidation sampled;
+    unsigned comparisons = 0;
+    bool accepted = true;
+    for (unsigned i = 0; i < 2048; ++i) {
+        const auto result = sampled.Probe(3, [&] { ++comparisons; return true; });
+        accepted &= result == Probe::Checked || result == Probe::Unchecked;
+    }
+    Check(accepted, "correct sampled memo remains usable");
+    Check(comparisons == 3, "sampling checks first hit and exact 1024-hit intervals");
+    Shader::SpecializationMemoValidation exhaustive;
+    bool checked_all = true;
+    for (unsigned i = 0; i < 5; ++i) {
+        checked_all &= exhaustive.Probe(2, [] { return true; }) == Probe::Checked;
+    }
+    Check(checked_all, "check-all validates every hit");
+    Check(exhaustive.Probe(2, [] { return false; }) == Probe::Mismatch,
+          "first wrong memo is rejected before returning the cached module");
+    Check(exhaustive.disabled, "mismatching program's memo remains disabled");
+    comparisons = 0;
+    Check(exhaustive.Probe(2, [&] { ++comparisons; return true; }) == Probe::Disabled &&
+              comparisons == 0,
+          "disabled memo always falls back without repeated expensive comparisons");
+    Shader::SpecializationMemoValidation unchecked, off;
+    Check(unchecked.Probe(1, [&] { ++comparisons; return false; }) == Probe::Unchecked &&
+              comparisons == 0,
+          "reuse mode keeps specialization construction lazy");
+    Check(off.Probe(0, [&] { ++comparisons; return false; }) == Probe::Disabled &&
+              comparisons == 0 && off.candidates == 0,
+          "disabled mode never accepts a memo candidate");
+    std::printf("%s: %u shader specialization/binding checks, %u failures\n",
+                failures ? "FAIL" : "PASS", checks, failures);
+    return failures ? 1 : 0;
+}

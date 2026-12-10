@@ -32,6 +32,7 @@ enum ImageFlagBits : u32 {
     GpuDirty = 1 << 2, ///< Contents have been modified from the GPU (valid data in buffer cache)
     Dirty = MaybeCpuDirty | CpuDirty | GpuDirty,
     GpuModified = 1 << 3, ///< Contents have been modified from the GPU
+    StencilDirty = 1 << 4, ///< Guest writes to the separate stencil plane need uploading
     Registered = 1 << 6,  ///< True when the image is registered
     Picked = 1 << 7,      ///< Temporary flag to mark the image as picked
 };
@@ -167,6 +168,7 @@ public:
     ImageId depth_id{};
     u64 depth_uid{};
     u64 image_uid{};
+    ImageId registered_parent_id{}; ///< Unregistered depth-form twin kept by this live image
 
     ImageInfo info;
     Vulkan::Runtime* runtime;
@@ -216,6 +218,7 @@ public:
         boost::container::small_vector<ImageViewId, 4> image_view_ids;
         u32 last_view = 0; ///< bbport: index of the view FindView returned last
         u32 num_samples;
+        bool stencil_valid{}; ///< The host stencil aspect has initialized contents
     };
     std::deque<BackingImage> backing_images;
     boost::container::static_vector<u64, 16> mip_hashes{};

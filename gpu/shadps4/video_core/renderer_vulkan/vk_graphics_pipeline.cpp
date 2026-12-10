@@ -10,6 +10,7 @@
 #include "shader_recompiler/backend/spirv/emit_spirv_quad_rect.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
+#include "video_core/renderer_vulkan/vk_graphics_forensics.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
@@ -33,12 +34,13 @@ GraphicsPipeline::GraphicsPipeline(
     vk::PipelineCache pipeline_cache, std::span<const Shader::Info*, MaxShaderStages> infos,
     std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
     std::optional<const Shader::Gcn::FetchShaderData> fetch_shader_,
-    std::span<const vk::ShaderModule> modules, SerializationSupport& sdata, bool preloading)
+    std::span<const vk::ShaderModule> modules, SerializationSupport& sdata, bool preloading,
+    const PipelineImageBindingCounts* image_binding_counts)
     : Pipeline{instance, scheduler, desc_heap, profile, pipeline_cache}, key{key_},
       fetch_shader{std::move(fetch_shader_)} {
     const vk::Device device = instance.GetDevice();
     std::ranges::copy(infos, stages.begin());
-    BuildDescSetLayout(preloading);
+    BuildDescSetLayout(preloading, image_binding_counts);
     const auto debug_str = GetDebugString();
 
     const vk::PushConstantRange push_constants = {
@@ -155,6 +157,9 @@ GraphicsPipeline::GraphicsPipeline(
     if (instance.IsDynamicColorWriteMaskSupported()) {
         dynamic_states.push_back(vk::DynamicState::eColorWriteMaskEXT);
     }
+    if (instance.IsSceneVrsEnabled()) {
+        dynamic_states.push_back(vk::DynamicState::eFragmentShadingRateKHR);
+    }
     if (instance.IsVertexInputDynamicState()) {
         dynamic_states.push_back(vk::DynamicState::eVertexInputEXT);
     } else if (!sdata.vertex_bindings.empty()) {
@@ -223,13 +228,33 @@ GraphicsPipeline::GraphicsPipeline(
         });
     }
     stage = u32(Shader::SwStage::Fragment);
-    if (infos[stage]) {
+    const auto* fragment = infos[stage];
+    const bool clip_distance_emulation = runtime_infos[stage].hw.fs.clip_distance_emulation;
+    bool omit_depth_fragment = false;
+#ifdef __ANDROID__
+    const u8 fragment_flags = fragment ? fragment->FragmentFlags() : 0;
+    allows_coarse_shading =
+        !clip_distance_emulation && bool(fragment_flags & Shader::Info::CoarseFragmentShading);
+    // A depth-only raster pass can use fixed-function depth when the guest
+    // fragment shader has no observable output and performs no side effects.
+    omit_depth_fragment =
+        (fragment_flags & Shader::Info::NoFragmentSideEffects) &&
+        key.num_color_attachments == 0 && key.mrt_mask == 0 &&
+        key.z_format != AmdGpu::DepthBuffer::ZFormat::Invalid && key.num_samples == 1 &&
+        key.depth_samples == 1 && !sdata.multisampling.alphaToCoverageEnable &&
+        !sdata.multisampling.sampleShadingEnable && !clip_distance_emulation;
+    if (omit_depth_fragment) {
+        omits_fragment_stage = true;
+        GraphicsForensics::Note(GraphicsForensics::Event::DepthFragmentStageOmitted);
+    }
+#endif
+    if (fragment && !omit_depth_fragment) {
         shader_stages.emplace_back(vk::PipelineShaderStageCreateInfo{
             .stage = vk::ShaderStageFlagBits::eFragment,
             .module = modules[stage],
             .pName = "main",
         });
-    } else if (runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs.clip_distance_emulation) {
+    } else if (clip_distance_emulation) {
         if (!preloading) {
             const auto& vs = runtime_infos[static_cast<u32>(Shader::SwStage::Vertex)].hw.vs;
 
@@ -494,7 +519,8 @@ template void GraphicsPipeline::GetVertexInputs(
     VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT>& divisors,
     VertexInputs<AmdGpu::Buffer>& guest_buffers, u32 step_rate_0, u32 step_rate_1) const;
 
-void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
+void GraphicsPipeline::BuildDescSetLayout(
+    bool preloading, const PipelineImageBindingCounts* image_binding_counts) {
     boost::container::small_vector<vk::DescriptorSetLayoutBinding, 32> bindings;
     u32 binding{};
 
@@ -514,8 +540,12 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
                 .stageFlags = stage_bit,
             });
         }
-        for (const auto& image : stage->images) {
-            const u32 num_bindings = image.NumBindings(*stage);
+        ASSERT(!preloading || image_binding_counts != nullptr);
+        const auto* counts = preloading ? &(*image_binding_counts)[u32(stage->sw_stage)] : nullptr;
+        ASSERT(!counts || counts->size() == stage->images.size());
+        for (u32 i = 0; i < stage->images.size(); ++i) {
+            const auto& image = stage->images[i];
+            const u32 num_bindings = counts ? (*counts)[i] : image.NumBindings(*stage);
             bindings.push_back({
                 .binding = binding,
                 .descriptorType = image.is_written ? vk::DescriptorType::eStorageImage
@@ -532,6 +562,13 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
                 .descriptorCount = 1,
                 .stageFlags = stage_bit,
             });
+        }
+        if (stage->sw_stage == Shader::SwStage::Fragment) {
+            // Other SPIR-V stages were compiled after these slots. Preserve
+            // their numbering even when Vulkan doesn't run the fragment stage.
+            fragment_binding_end.buffer = stage->buffers.size();
+            fragment_binding_end.unified = binding;
+            fragment_binding_end.user_data = stage->ud_mask.NumRegs();
         }
     }
     uses_push_descriptors = binding < instance.MaxPushDescriptors();

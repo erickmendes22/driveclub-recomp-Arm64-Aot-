@@ -1,10 +1,11 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 #include "common/logging/log.h"
-#include "shader_recompiler/ir/breadth_first_search.h"
 #include "shader_recompiler/ir/ir_emitter.h"
 #include "shader_recompiler/ir/program.h"
 #include "shader_recompiler/profile.h"
@@ -56,7 +57,9 @@ static u32 EmitBarrierInBlock(IR::Block* block) {
         }
     }
     if (action != BarrierAction::None) {
-        IR::IREmitter ir{*block, --block->end()};
+        // ASL owns the control-flow terminator. An intermediate IR block may
+        // end with the LDS store itself, so the barrier must follow that store.
+        IR::IREmitter ir{*block, block->end()};
         ir.Barrier();
         ++num_barriers;
     }
@@ -69,16 +72,6 @@ static void EmitBarrierAtBlockStart(IR::Block* block) {
     auto insert_point = std::ranges::find_if_not(block->Instructions(), IR::IsPhi);
     IR::IREmitter ir{*block, insert_point};
     ir.Barrier();
-}
-
-static bool IsDivergent(const IR::U1& cond) {
-    return IR::BreadthFirstSearch(cond, [](IR::Inst* inst) -> std::optional<bool> {
-               if (inst->GetOpcode() == IR::Opcode::GetAttributeU32 &&
-                   inst->Arg(0).Attribute() == IR::Attribute::LocalInvocationId) {
-                   return true;
-               }
-               return std::nullopt;
-           }) == true;
 }
 
 // Values that can differ between the invocations of a workgroup spanning several host
@@ -101,6 +94,7 @@ static bool IsVaryingSource(const IR::Inst* inst) {
                attribute == IR::Attribute::SubgroupLtMask;
     }
     case IR::Opcode::LaneId:
+    case IR::Opcode::InverseBallot:
     case IR::Opcode::Ballot:
     case IR::Opcode::BallotFindLsb:
     case IR::Opcode::ReadLane:
@@ -116,26 +110,73 @@ static bool IsVaryingSource(const IR::Inst* inst) {
     }
 }
 
-static bool IsDivergentStrict(const IR::U1& cond) {
-    return IR::BreadthFirstSearch(cond, [](IR::Inst* inst) -> std::optional<bool> {
-               if (IsVaryingSource(inst)) {
-                   return true;
-               }
-               return std::nullopt;
-           }) == true;
+// Within one host subgroup, broadcasts and votes produce a uniform result even
+// when their input differs by lane. Prune that input, but keep inspecting the
+// other operands of the condition (a uniform vote AND a lane test still varies).
+using PhiConditions = std::unordered_map<const IR::Block*, std::vector<IR::U1>>;
+
+static bool IsDivergent(const IR::U1& cond, bool strict,
+                        const PhiConditions* phi_conditions = nullptr) {
+    if (cond.IsImmediate()) {
+        return false;
+    }
+    std::vector<const IR::Inst*> pending{cond.Inst()};
+    std::unordered_set<const IR::Inst*> visited;
+    while (!pending.empty()) {
+        const IR::Inst* inst = pending.back();
+        pending.pop_back();
+        if (!visited.emplace(inst).second) {
+            continue;
+        }
+        const IR::Opcode opcode = inst->GetOpcode();
+        // SSA repair can merge two constants chosen by a varying branch. Their
+        // values alone do not reveal divergence; include the selecting If.
+        if (opcode == IR::Opcode::Phi && phi_conditions) {
+            if (const auto it = phi_conditions->find(inst->GetParent());
+                it != phi_conditions->end()) {
+                for (const IR::U1& selector : it->second) {
+                    if (!selector.IsImmediate()) {
+                        pending.push_back(selector.Inst());
+                    }
+                }
+            }
+        }
+        if (!strict && (opcode == IR::Opcode::ReadFirstLane || opcode == IR::Opcode::Ballot ||
+                        opcode == IR::Opcode::GroupAny)) {
+            continue;
+        }
+        if (!strict && opcode == IR::Opcode::ReadLane) {
+            // The value is broadcast; only a varying source-lane index can make
+            // the result vary inside this one subgroup.
+            if (!inst->Arg(1).IsImmediate()) {
+                pending.push_back(inst->Arg(1).Inst());
+            }
+            continue;
+        }
+        if ((strict || opcode != IR::Opcode::BallotFindLsb) && IsVaryingSource(inst)) {
+            return true;
+        }
+        for (size_t arg = 0; arg < inst->NumArgs(); ++arg) {
+            if (!inst->Arg(arg).IsImmediate()) {
+                pending.push_back(inst->Arg(arg).Inst());
+            }
+        }
+    }
+    return false;
 }
 
-static bool IsDivergent(const IR::U1& cond, bool strict) {
-    return strict ? IsDivergentStrict(cond) : IsDivergent(cond);
+static bool IsDivergentStrict(const IR::U1& cond) {
+    return IsDivergent(cond, true);
 }
 
 // Inserts a barrier after divergent conditional blocks to avoid undefined
 // behavior when some threads write and others read from shared memory.
 static u32 EmitBarrierInMergeBlock(const IR::AbstractSyntaxNode::Data& data,
-                                   NodeSet& divergence_end, u32& divergence_depth, bool strict) {
+                                   NodeSet& divergence_end, u32& divergence_depth, bool strict,
+                                   const PhiConditions& phi_conditions) {
     const IR::U1 cond = data.if_node.cond;
     u32 num_barriers{};
-    if (IsDivergent(cond, strict)) {
+    if (IsDivergent(cond, strict, &phi_conditions)) {
         if (divergence_depth == 0) {
             EmitBarrierAtBlockStart(data.if_node.merge);
             ++num_barriers;
@@ -148,17 +189,18 @@ static u32 EmitBarrierInMergeBlock(const IR::AbstractSyntaxNode::Data& data,
 
 // A barrier inside a loop is invalid when different invocations leave on different iterations.
 // Mark such loops so their shared-memory synchronization can be deferred to the merge block.
-static NodeSet FindDivergentLoops(const IR::AbstractSyntaxList& syntax_list, bool strict) {
+static NodeSet FindDivergentLoops(const IR::AbstractSyntaxList& syntax_list, bool strict,
+                                 const PhiConditions* phi_conditions = nullptr) {
     NodeSet divergent_loops;
     for (const IR::AbstractSyntaxNode& node : syntax_list) {
         switch (node.type) {
         case IR::AbstractSyntaxNode::Type::Repeat:
-            if (IsDivergent(node.data.repeat.cond, strict)) {
+            if (IsDivergent(node.data.repeat.cond, strict, phi_conditions)) {
                 divergent_loops.emplace(node.data.repeat.merge);
             }
             break;
         case IR::AbstractSyntaxNode::Type::Break:
-            if (IsDivergent(node.data.break_node.cond, strict)) {
+            if (IsDivergent(node.data.break_node.cond, strict, phi_conditions)) {
                 divergent_loops.emplace(node.data.break_node.merge);
             }
             break;
@@ -167,6 +209,43 @@ static NodeSet FindDivergentLoops(const IR::AbstractSyntaxList& syntax_list, boo
         }
     }
     return divergent_loops;
+}
+
+// A merge cannot reconverge invocations that already returned from the shader.
+// Detect this before inserting anything: otherwise a merge barrier synthesized
+// while visiting its If would be reached only by the remaining invocations.
+static bool HasDivergentReturn(const IR::AbstractSyntaxList& syntax_list, bool strict,
+                               const PhiConditions& phi_conditions,
+                               const NodeSet& divergent_loops) {
+    using Type = IR::AbstractSyntaxNode::Type;
+    std::vector<bool> scopes;
+    u32 divergence_depth{};
+    for (const IR::AbstractSyntaxNode& node : syntax_list) {
+        switch (node.type) {
+        case Type::If:
+            scopes.push_back(IsDivergent(node.data.if_node.cond, strict, &phi_conditions));
+            divergence_depth += scopes.back();
+            break;
+        case Type::Loop:
+            scopes.push_back(divergent_loops.contains(node.data.loop.merge));
+            divergence_depth += scopes.back();
+            break;
+        case Type::EndIf:
+        case Type::Repeat:
+            ASSERT(!scopes.empty());
+            divergence_depth -= scopes.back();
+            scopes.pop_back();
+            break;
+        case Type::Return:
+            if (divergence_depth != 0) {
+                return true;
+            }
+            break;
+        default:
+            break;
+        }
+    }
+    return false;
 }
 
 static constexpr u32 GcnSubgroupSize = 64;
@@ -183,9 +262,10 @@ void SharedMemoryBarrierPass(IR::Program& program, const RuntimeInfo& runtime_in
     if (shared_memory_size == 0 || !profile.needs_lds_barriers) {
         return;
     }
-    // The compiler can only omit barriers when the local workgroup size is the same as the HW
-    // subgroup: its 64 invocations run in lockstep on GCN, not on hosts with smaller subgroups.
-    const bool single_wave = threadgroup_size == GcnSubgroupSize;
+    // A partially occupied GCN wave still exchanges LDS between its active
+    // lanes in lockstep. Host compilers may reorder those accesses just as they
+    // can for a full wave, so groups of 16/32 also need the ordering barriers.
+    const bool single_wave = threadgroup_size > 0 && threadgroup_size <= GcnSubgroupSize;
     // Workgroups of several GCN waves synchronize their waves with barriers, but code may still
     // rely on the 64 invocations of each wave running in lockstep to share data in LDS without
     // barriers (sorting and reduction steps shorter than a wave). Hosts with smaller subgroups
@@ -196,13 +276,31 @@ void SharedMemoryBarrierPass(IR::Program& program, const RuntimeInfo& runtime_in
     if (!single_wave && !multi_wave) {
         return;
     }
-    // Conditions only uniform within a subgroup are divergent in multi wave workgroups.
-    const bool strict = multi_wave;
+    // Even one GCN wave may span multiple host subgroups (64 lanes on a 32-wide
+    // host). A broadcast is only workgroup-uniform when the whole group fits.
+    const bool strict = threadgroup_size > profile.subgroup_size;
     using Type = IR::AbstractSyntaxNode::Type;
+    PhiConditions phi_conditions;
+    for (const IR::AbstractSyntaxNode& node : program.syntax_list) {
+        if (node.type == Type::If) {
+            phi_conditions[node.data.if_node.merge].push_back(node.data.if_node.cond);
+        }
+    }
     u32 divergence_depth{};
     u32 num_barriers{};
     NodeSet divergence_end;
-    const NodeSet divergent_loops = FindDivergentLoops(program.syntax_list, strict);
+    const NodeSet divergent_loops = FindDivergentLoops(program.syntax_list, strict, &phi_conditions);
+    if (HasDivergentReturn(program.syntax_list, strict, phi_conditions, divergent_loops)) {
+        static std::atomic<u32> divergent_return_reports{};
+        if (divergent_return_reports.fetch_add(1, std::memory_order_relaxed) < 4) {
+            LOG_WARNING(Render_Recompiler,
+                        "Compute shader {:#x}: skipped synthesized LDS barriers because some "
+                        "invocations may return before workgroup reconvergence "
+                        "({} invocations; first 4 shaders logged)",
+                        program.info.pgm_hash, threadgroup_size);
+        }
+        return;
+    }
     for (const IR::AbstractSyntaxNode& node : program.syntax_list) {
         if (node.type == Type::EndIf) {
             if (divergence_end.contains(node.data.end_if.merge)) {
@@ -214,7 +312,8 @@ void SharedMemoryBarrierPass(IR::Program& program, const RuntimeInfo& runtime_in
         // code.
         if (node.type == Type::If) {
             num_barriers +=
-                EmitBarrierInMergeBlock(node.data, divergence_end, divergence_depth, strict);
+                EmitBarrierInMergeBlock(node.data, divergence_end, divergence_depth, strict,
+                                        phi_conditions);
             continue;
         }
         if (node.type == Type::Loop && divergent_loops.contains(node.data.loop.merge)) {
@@ -239,6 +338,15 @@ void SharedMemoryBarrierPass(IR::Program& program, const RuntimeInfo& runtime_in
                  "Compute shader {:#x}: {} LDS barriers for {} invocations ({} bytes of LDS) "
                  "sharing data within GCN waves",
                  program.info.pgm_hash, num_barriers, threadgroup_size, shared_memory_size);
+    }
+    if (single_wave && threadgroup_size < GcnSubgroupSize && num_barriers != 0) {
+        static std::atomic<u32> partial_wave_reports{};
+        if (partial_wave_reports.fetch_add(1, std::memory_order_relaxed) < 8) {
+            LOG_WARNING(Render_Recompiler,
+                        "Compute shader {:#x}: applied {} LDS barriers to a partial GCN wave "
+                        "({} invocations, {} bytes of LDS; first 8 shaders logged)",
+                        program.info.pgm_hash, num_barriers, threadgroup_size, shared_memory_size);
+        }
     }
 }
 

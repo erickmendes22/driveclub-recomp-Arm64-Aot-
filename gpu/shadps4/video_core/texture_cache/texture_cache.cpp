@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <map>
 #include <tuple>
 #include <vector>
@@ -12,6 +13,7 @@
 #include <unordered_map>
 #include <xxhash.h>
 
+#include "bbport_android_perf.h"
 #include "bbport_toggles.h"
 #include "bbport_frametrace.h"
 #include "common/assert.h"
@@ -23,11 +25,14 @@
 #include "core/memory.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/page_manager.h"
+#include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
+#include "video_core/renderer_vulkan/vk_graphics_forensics.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/texture_cache/host_compatibility.h"
 #include "video_core/texture_cache/texture_cache.h"
+#include "video_core/texture_cache/image_alias_policy.h"
 #include "bbport_prompts.h"
 #include "video_core/texture_cache/tile_manager.h"
 
@@ -45,7 +50,7 @@ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler&
                            BufferCache& buffer_cache_, PageManager& tracker_)
     : instance{instance_}, scheduler{scheduler_}, runtime{runtime_}, liverpool{liverpool_},
       buffer_cache{buffer_cache_}, tracker{tracker_}, blit_helper{instance, scheduler},
-      tile_manager{instance, scheduler, runtime, buffer_cache.GetStreamBuffer()},
+      tile_manager{instance, scheduler, runtime, buffer_cache},
       readback_linear_images{EmulatorSettings.IsReadbackLinearImagesEnabled()} {
 
     u32 max_samplers = instance.GetMaxSamplerAllocationCount();
@@ -195,6 +200,7 @@ void TextureCache::MarkAsMaybeDirty(ImageId image_id, Image& image) {
         image.hash = HashGuestMemory(image.info.guest_address, image.info.guest_size);
     }
     image.flags |= ImageFlagBits::MaybeCpuDirty;
+    MarkStencilDirty(image);
     UntrackImage(image_id);
 }
 
@@ -209,6 +215,7 @@ void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
             // Modified region overlaps image, so the image was definitely accessed by this fault.
             // Untrack the image, so that the range is unprotected and the guest can write freely.
             image.flags |= ImageFlagBits::CpuDirty;
+            MarkStencilDirty(image);
             UntrackImage(image_id);
         } else if (pages_end < image_end) {
             // This page access may or may not modify the image.
@@ -231,14 +238,24 @@ void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
 
 void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size) {
     std::scoped_lock lock{mutex};
-    ForEachImageInRegion(address, max_size, [&](ImageId image_id, Image& image) {
-        // Only consider images that match base address.
-        // TODO: Maybe also consider subresources
-        if (image.info.guest_address != address) {
+    ForEachImageInRegion(address, max_size, [&](ImageId, Image& image) {
+        // GPU buffer writes may begin *inside* an image's memory allocation.
+        // The previous base-address test silently retained stale cached pixels.
+        if (!ImageAliasPolicy::Overlaps(image.info.guest_address, image.info.guest_size,
+                                        address, max_size)) {
             return;
         }
-        // Ensure image is reuploaded when accessed again.
+        static std::atomic<u32> interior_reports{};
+        if (image.info.guest_address != address &&
+            interior_reports.fetch_add(1, std::memory_order_relaxed) < 8) {
+            LOG_WARNING(Render_Vulkan,
+                        "GPU partial image invalidation: write={:#x}+{:#x}, "
+                        "image={:#x}+{:#x} uid={} (first 8 reported)",
+                        address, max_size, image.info.guest_address,
+                        image.info.guest_size, image.image_uid);
+        }
         image.flags |= ImageFlagBits::GpuDirty;
+        MarkStencilDirty(image);
     });
 }
 
@@ -249,7 +266,9 @@ void TextureCache::UnmapMemory(VAddr cpu_addr, size_t size) {
     ForEachImageInRegion(cpu_addr, size, [&](ImageId id, Image&) { deleted_images.push_back(id); });
     for (const ImageId id : deleted_images) {
         // TODO: Download image data back to host.
-        FreeImage(id);
+        // The guest allocation is being removed; do not resurrect buffer pages
+        // or attempt a stencil writeback into memory that is being unmapped.
+        FreeImage(id, false);
     }
 }
 
@@ -418,6 +437,7 @@ void TextureCache::SwapDepthForm(ImageId image_id, const ImageInfo& new_info) {
     if (const auto it = depth_twins.find(image_id.index); it != depth_twins.end()) {
         twin_id = it->second;
         if (!SameDepthForm(slot_images[twin_id].info, new_info)) {
+            PreserveStencilForRetirement(twin_id);
             DeleteImage(twin_id);
             depth_twins.erase(it);
             twin_id = {};
@@ -429,6 +449,15 @@ void TextureCache::SwapDepthForm(ImageId image_id, const ImageInfo& new_info) {
     // The insert may have moved the storage: take both images after it.
     Image& image = slot_images[image_id];
     Image& twin = slot_images[twin_id];
+    twin.registered_parent_id = image_id;
+    if (twin.info.props.has_stencil &&
+        (twin.info.stencil_addr != new_info.stencil_addr ||
+         twin.info.stencil_size != new_info.stencil_size ||
+         twin.info.stencil_mip.pitch != new_info.stencil_mip.pitch ||
+         twin.info.stencil_mip.height != new_info.stencil_mip.height)) {
+        PreserveStencilForRetirement(twin_id);
+        twin.backing->stencil_valid = false;
+    }
     // The Vulkan shape matches (SameDepthForm); the guest description (tiling, bank swizzle, mip layout,
     // metadata) is the new one in full: a reused twin kept the old guest fields.
     twin.info = new_info;
@@ -454,19 +483,36 @@ void TextureCache::SwapDepthForm(ImageId image_id, const ImageInfo& new_info) {
     std::swap(image.image_uid, twin.image_uid);
     std::swap(image.mip_hashes, twin.mip_hashes);
     std::swap(image.hash, twin.hash);
+    // Unlike the general depth/color dirty bits, pending stencil writes belong
+    // to the form that owns the stencil aspect, which may now be the kept twin.
+    const auto image_stencil_dirty = image.flags & ImageFlagBits::StencilDirty;
+    const auto twin_stencil_dirty = twin.flags & ImageFlagBits::StencilDirty;
+    image.flags = (image.flags & ~ImageFlagBits::StencilDirty) | twin_stencil_dirty;
+    twin.flags = (twin.flags & ~ImageFlagBits::StencilDirty) | image_stencil_dirty;
     image.binding = {};
     twin.binding = {};
     // The kept form holds no metadata (dropped above), so deleting it later drops nothing in use.
     twin.info.meta_info = {};
     image.flags &= ~ImageFlagBits::Dirty;
     depth_twins[image_id.index] = twin_id;
+    for (Image& stencil : slot_images) {
+        if (stencil.depth_uid == image.image_uid) {
+            stencil.depth_id = image_id;
+        } else if (stencil.depth_uid == twin.image_uid) {
+            stencil.depth_id = twin_id;
+        }
+    }
     // Lookups memoized on the registry (bindings, targets, views) must not reuse the old form.
     ++registry_generation;
+    ++membership_generation;
 }
 
-void TextureCache::FreeDepthTwin(ImageId image_id) {
+void TextureCache::FreeDepthTwin(ImageId image_id, bool preserve_stencil) {
     if (const auto it = depth_twins.find(image_id.index); it != depth_twins.end()) {
         const ImageId twin_id = it->second;
+        if (preserve_stencil) {
+            PreserveStencilForRetirement(twin_id);
+        }
         depth_twins.erase(it);
         DeleteImage(twin_id);
     }
@@ -495,6 +541,62 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
 
         if (const auto depth_image_id = ResolveDepthOverlap(image_info, binding, cache_image_id)) {
             return {depth_image_id, -1, -1};
+        }
+
+        // A cubemap and its overlapping views may describe different mip
+        // counts (and therefore different computed micro_tiled_mips) without
+        // owning different GPU memory. The strict 0.16 comparison rejected
+        // these as "layout mismatches", repeatedly allocating >150 MiB images
+        // which the GC cannot safely evict while GPU-written and tiled.
+        // Keep strict layout identity for exact-cache hits; overlapping views
+        // require only the core physical storage layout to agree. The format,
+        // resource and subresource compatibility checks below still apply.
+        if (!ImageAliasPolicy::CompatibleOverlapLayout(image_info, cache_image.info)) {
+            static std::atomic<u32> incompatible_reports{};
+            if (incompatible_reports.fetch_add(1, std::memory_order_relaxed) < 8) {
+                LOG_WARNING(Render_Vulkan,
+                            "Incompatible image allocation at {:#x}: new pitch={} tile={} "
+                            "array={} bits={} samples={}, existing pitch={} tile={} "
+                            "array={} bits={} samples={} (first 8)",
+                            image_info.guest_address, image_info.pitch,
+                            static_cast<u32>(image_info.tile_mode),
+                            static_cast<u32>(image_info.array_mode),
+                            image_info.num_bits, image_info.num_samples,
+                            cache_image.info.pitch, static_cast<u32>(cache_image.info.tile_mode),
+                            static_cast<u32>(cache_image.info.array_mode),
+                            cache_image.info.num_bits, cache_image.info.num_samples);
+            }
+            if (safe_to_delete) {
+                FreeImage(cache_image_id);
+            }
+            return {merged_image_id, -1, -1};
+        }
+        if (image_info.props.is_block != cache_image.info.props.is_block) {
+            static std::atomic<u32> bc_view_reports{};
+            if (bc_view_reports.fetch_add(1, std::memory_order_relaxed) < 8) {
+                LOG_WARNING(Render_Vulkan,
+                            "BC/linear 128-bit view of shared allocation at {:#x}: "
+                            "guest pitches {} (block={}) and {} (block={}), "
+                            "physical pitches {} and {} (first 8)",
+                            image_info.guest_address, image_info.pitch,
+                            static_cast<bool>(image_info.props.is_block), cache_image.info.pitch,
+                            static_cast<bool>(cache_image.info.props.is_block),
+                            image_info.pitch >> (image_info.props.is_block ? 2 : 0),
+                            cache_image.info.pitch >> (cache_image.info.props.is_block ? 2 : 0));
+            }
+        }
+        if (!ImageAliasPolicy::SameBackingLayout(image_info, cache_image.info)) {
+            static std::atomic<u32> view_reports{};
+            if (view_reports.fetch_add(1, std::memory_order_relaxed) < 8) {
+                LOG_INFO(Render_Vulkan,
+                         "Compatible subresource overlap at {:#x}: new mipmask={:#x} "
+                         "cached mipmask={:#x}, alt_tile={}/{}, bank_swizzle={}/{} "
+                         "(first 8; Vulkan view resolution, not new backing)",
+                         image_info.guest_address, image_info.micro_tiled_mips,
+                         cache_image.info.micro_tiled_mips,
+                         image_info.alt_tile, cache_image.info.alt_tile,
+                         image_info.bank_swizzle, cache_image.info.bank_swizzle);
+            }
         }
 
         // Compressed view of uncompressed image with same block size.
@@ -727,7 +829,7 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info_ref, ImageId image_id) {
     auto& new_image = slot_images[new_image_id];
 
     RefreshImage(new_image);
-    runtime.CopyImage(&src_image, &new_image);
+    runtime.CopyImage(&src_image, &new_image, true);
 
     if (src_image.binding.is_bound || src_image.binding.is_target) {
         src_image.binding.needs_rebind = 1u;
@@ -743,11 +845,14 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     const auto& info = desc.info;
     ASSERT(info.guest_address != 0);
 
+    runtime.BeforeImageAccess(); // overlap/form changes must not wait on a helper under mutex
     std::scoped_lock lock{mutex};
 
     u64 key_hash = info.guest_address ^ info.guest_size << 17 ^ u64(info.pixel_format) << 40 ^
                    u64(info.size.width) << 24 ^ info.size.height ^ u64(desc.type) << 58 ^
                    u64(exact_fmt) << 63;
+    key_hash ^= (u64(info.pitch) << 9) ^ (u64(info.tile_mode) << 3) ^
+                (u64(info.num_samples) << 37) ^ (u64(info.bank_swizzle) << 51);
     key_hash = (key_hash ^ key_hash >> 33) * 0xFF51AFD7ED558CCDull;
     key_hash = (key_hash ^ key_hash >> 33) * 0xC4CEB9FE1A85EC53ull;
     key_hash ^= key_hash >> 33;
@@ -762,13 +867,15 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         return True(image.flags & ImageFlagBits::Registered) &&
                image.info.guest_address == info.guest_address &&
                image.info.guest_size == info.guest_size && image.info.size == info.size &&
-               image.info.pixel_format == info.pixel_format;
+               image.info.pixel_format == info.pixel_format &&
+               ImageAliasPolicy::SameBackingLayout(image.info, info);
     };
     if ((cached.generation == registry_generation.load(std::memory_order_relaxed) || still_exact()) &&
         cached.address == info.guest_address &&
         cached.size == info.guest_size && cached.extent == info.size &&
         cached.format == info.pixel_format && cached.type == info.type &&
         cached.exact_fmt == exact_fmt && cached.binding == desc.type &&
+        ImageAliasPolicy::SameBackingLayout(cached, info) &&
         cached.levels == info.resources.levels && cached.layers == info.resources.layers &&
         !BbToggle::Disabled(BbToggle::FindImageCache)) {
         Image& image = slot_images[cached.image_id];
@@ -798,8 +905,19 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         if (cache_image.info.guest_size != info.guest_size) {
             continue;
         }
-        if (cache_image.info.size != info.size) {
+        if (cache_image.info.size != info.size ||
+            !ImageAliasPolicy::SameBackingLayout(cache_image.info, info)) {
             continue;
+        }
+        if (!exact_fmt && desc.type == BindingType::Texture &&
+            Vulkan::LiverpoolToVK::IsFormatStencilCompatible(info.pixel_format) &&
+            cache_image.info.pitch == info.pitch && cache_image.info.tile_mode == info.tile_mode &&
+            cache_image.info.resources == info.resources && GetAssociatedDepth(cache_image)) {
+            // On its first sampled use the registration can still be an
+            // Undefined placeholder. BindTextures redirects its ID to the
+            // actual stencil aspect; allocating a new R8 image would read RAM.
+            image_id = cache_id;
+            break;
         }
         if (!IsVulkanFormatCompatible(cache_image.info.pixel_format, info.pixel_format) ||
             (cache_image.info.type != info.type && info.size != Extent3D{1, 1, 1})) {
@@ -872,6 +990,14 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         .extent = info.size,
         .format = info.pixel_format,
         .type = info.type,
+        .pitch = info.pitch,
+        .num_bits = info.num_bits,
+        .num_samples = info.num_samples,
+        .micro_tiled_mips = info.micro_tiled_mips,
+        .bank_swizzle = info.bank_swizzle,
+        .tile_mode = info.tile_mode,
+        .array_mode = info.array_mode,
+        .alt_tile = info.alt_tile,
         .exact_fmt = exact_fmt,
         .binding = desc.type,
         .levels = info.resources.levels,
@@ -884,8 +1010,32 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     return image_id;
 }
 
-ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure_valid) {
+ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure_valid,
+                                         bool* has_registered_image, const char* purpose) {
     ImageIds image_ids;
+    size_t registered_candidates = 0;
+    if (has_registered_image) {
+        *has_registered_image = false;
+    }
+    const auto describe_candidate = [](size_t index, const Image& image) {
+        const auto& info = image.info;
+        LOG_WARNING(Render_Vulkan,
+                    "  alias {} uid={} range=[{:#x},{:#x}) {} {}x{}x{} pitch={} "
+                    "mips={} layers={} samples={} tile={} mip0_bytes={:#x} "
+                    "cpu_dirty={} gpu_dirty={} maybe_cpu_dirty={} gpu_modified={} "
+                    "safe_to_download={} last_tick={} render_target={} depth_target={}",
+                    index, image.image_uid, info.guest_address,
+                    info.guest_address + info.guest_size, vk::to_string(info.pixel_format),
+                    info.size.width, info.size.height, info.size.depth, info.pitch,
+                    info.resources.levels, info.resources.layers, info.num_samples,
+                    static_cast<u32>(info.tile_mode), info.mips_layout[0].size,
+                    True(image.flags & ImageFlagBits::CpuDirty),
+                    True(image.flags & ImageFlagBits::GpuDirty),
+                    True(image.flags & ImageFlagBits::MaybeCpuDirty),
+                    True(image.flags & ImageFlagBits::GpuModified), image.SafeToDownload(),
+                    image.tick_accessed_last, bool(image.usage.render_target),
+                    bool(image.usage.depth_target));
+    };
     // bbport (upstream shadPS4 #5240): only images that start at `address` qualify, and an image is registered on
     // every page it covers, its first one included: that page alone holds all of them. Walking every page of a
     // large texel buffer range cost tens of microseconds per bind (inFAMOUS: 23.2 -> 30.7 FPS).
@@ -895,27 +1045,108 @@ ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure
             if (image.info.guest_address != address) {
                 continue;
             }
+            ++registered_candidates;
+            if (has_registered_image) {
+                *has_registered_image = true;
+            }
+            if (GetAssociatedDepth(image)) {
+                // Even a real R8 alias can have an older backing after it was
+                // associated with a depth image. Only ReadStencilMemory may
+                // materialize this allocation while that association is live.
+                continue;
+            }
             if (ensure_valid && !image.SafeToDownload()) {
                 continue;
             }
             image_ids.push_back(image_id);
         }
     }
-    if (image_ids.size() == 1) {
-        // Sometimes image size might not exactly match with requested buffer size
-        // If we only found 1 candidate image use it without too many questions.
-        return image_ids.back();
+    // A buffer copy must name exactly one current image with an exact byte
+    // span. Reject a mismatched singleton and ambiguous repeated allocations.
+    const int exact_index = ImageAliasPolicy::UniqueExactSizeIndex(
+        image_ids, size, [&](ImageId id) { return slot_images[id].info.guest_size; });
+    if (exact_index >= 0) {
+        return image_ids[static_cast<size_t>(exact_index)];
     }
     if (!image_ids.empty()) {
-        for (s32 i = 0; i < image_ids.size(); ++i) {
-            Image& image = slot_images[image_ids[i]];
-            if (image.info.guest_size == size) {
-                return image_ids[i];
+        Vulkan::GraphicsForensics::Note(exact_index == -2
+            ? Vulkan::GraphicsForensics::Event::ImageAmbiguous
+            : Vulkan::GraphicsForensics::Event::ImageWrongSize);
+        // A reused allocation can have several incompatible cached shapes. Do
+        // not pick one arbitrarily: retain enough descriptor/state information
+        // to distinguish a padded target from a stale alias in the device log.
+        // Bound the details even when a title repeats the same miss every draw.
+        static std::atomic<u64> ambiguous_copies{};
+        const u64 miss = ambiguous_copies.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (miss <= 8) {
+            LOG_WARNING(Render_Vulkan,
+                        "Image copy alias miss #{} addr={:#x}, size={:#x}, candidates={}, "
+                        "reason={}, require_valid={}, purpose={}, tick={} (details limited to first 8 misses)",
+                        miss, address, size, image_ids.size(),
+                        exact_index == -2 ? "multiple exact aliases" : "no exact-size alias",
+                        ensure_valid, purpose, scheduler.CurrentTick());
+            const size_t limit = std::min<size_t>(image_ids.size(), 8);
+            for (size_t i = 0; i < limit; ++i) {
+                describe_candidate(i, slot_images[image_ids[i]]);
+            }
+        } else if (miss == 9 || miss % 4096 == 0) {
+            LOG_WARNING(Render_Vulkan,
+                        "Image copy alias misses total={}; further candidate details suppressed", miss);
+        }
+    } else if (ensure_valid && registered_candidates != 0) {
+        Vulkan::GraphicsForensics::Note(Vulkan::GraphicsForensics::Event::ImageUnreadable);
+        // These candidates were filtered out before alias selection. Keep this
+        // reason separate from ambiguous shapes, and sample distinct ranges so
+        // a repeating early read cannot consume every diagnostic slot.
+        struct UnreadableReports {
+            std::atomic<u64> misses{};
+            std::mutex mutex;
+            std::array<std::pair<VAddr, size_t>, 8> ranges{};
+            size_t used = 0;
+        };
+        static UnreadableReports reports;
+        const u64 miss = reports.misses.fetch_add(1, std::memory_order_relaxed) + 1;
+        bool report_details = false;
+        {
+            std::scoped_lock lock{reports.mutex};
+            const auto range = std::pair{address, size};
+            const auto end = reports.ranges.begin() + reports.used;
+            if (reports.used < reports.ranges.size() &&
+                std::find(reports.ranges.begin(), end, range) == end) {
+                reports.ranges[reports.used++] = range;
+                report_details = true;
             }
         }
-        LOG_WARNING(Render_Vulkan,
-                    "Failed to find exact image match for copy addr={:#x}, size={:#x}", address,
-                    size);
+        if (report_details) {
+            LOG_WARNING(Render_Vulkan,
+                        "Image range has no GPU-readable candidate: addr={:#x}, size={:#x}, "
+                        "registered={}, purpose={}, tick={}, misses={} "
+                        "(first 8 distinct unreadable ranges logged)",
+                        address, size, registered_candidates, purpose, scheduler.CurrentTick(), miss);
+            if (const auto it = page_table.find(address >> Traits::PageBits); it != nullptr) {
+                size_t index = 0;
+                for (const ImageId id : *it) {
+                    const Image& image = slot_images[id];
+                    if (image.info.guest_address == address && index < 8) {
+                        describe_candidate(index++, image);
+                    }
+                }
+            }
+        } else if (miss % 4096 == 0) {
+            LOG_WARNING(Render_Vulkan,
+                        "Image ranges without a GPU-readable candidate total={}; "
+                        "repeated candidate details suppressed", miss);
+        }
+    } else if (registered_candidates == 0) {
+        const u64 misses = Vulkan::GraphicsForensics::Note(Vulkan::GraphicsForensics::Event::ImageAbsent);
+        // Distinguish a normal unregistered texel buffer from a stale/ambiguous
+        // registered image. Report sparse samples rather than spamming 30k lines.
+        if (purpose && (misses <= 8 || misses % 8192 == 0)) {
+            LOG_WARNING(Render_Vulkan,
+                        "GPU_FORENSICS image absent addr={:#x} size={:#x} valid={} "
+                        "purpose={} total={} (no registered image at this base)",
+                        address, size, ensure_valid, purpose, misses);
+        }
     }
     return {};
 }
@@ -993,30 +1224,295 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
         image.info.meta_info.htile_addr = desc.info.meta_info.htile_addr;
     }
 
-    // If there is a stencil attachment, link depth and stencil.
-    if (desc.info.stencil_addr != 0) {
+    AssociateStencil(image_id, desc.info);
+    // Registering a new stencil placeholder may move the slot storage.
+    return slot_images[image_id].FindView(desc.view_info, false);
+}
+
+void TextureCache::AssociateStencil(ImageId depth_id, const ImageInfo& description) {
+    // Copy it: inserting a placeholder can invalidate references into slot_images.
+    const ImageInfo depth_info = description;
+    if (!depth_info.props.has_stencil || depth_info.stencil_addr == 0 ||
+        depth_info.stencil_addr == depth_info.guest_address || depth_info.stencil_size == 0) {
+        return;
+    }
+    runtime.BeforeImageAccess(); // join before taking the cache mutex
+    {
+        std::scoped_lock lock{mutex};
         ImageId stencil_id{};
-        ForEachImageInRegion(desc.info.stencil_addr, desc.info.stencil_size,
-                             [&](ImageId image_id, Image& image) {
-                                 if (image.info.guest_address == desc.info.stencil_addr) {
-                                     stencil_id = image_id;
-                                 }
-                             });
+        ForEachImageInRegion(depth_info.stencil_addr, depth_info.stencil_size,
+                             [&](ImageId id, Image& image) {
+            if (image.info.guest_address == depth_info.stencil_addr &&
+                image.info.guest_size == depth_info.stencil_size &&
+                (image.info.pixel_format == vk::Format::eUndefined ||
+                 Vulkan::LiverpoolToVK::IsFormatStencilCompatible(image.info.pixel_format))) {
+                stencil_id = id;
+            }
+        });
         if (!stencil_id) {
-            ImageInfo info{};
-            info.guest_address = desc.info.stencil_addr;
-            info.guest_size = desc.info.stencil_size;
-            info.size = desc.info.size;
+            auto plane = depth_info.StencilPlane();
+            // A registration record, not another Vulkan image: the depth image owns the aspect.
+            plane.pixel_format = vk::Format::eUndefined;
             if constexpr (BB_DIAGNOSTICS) BbStats::image_creates[3].fetch_add(1, std::memory_order_relaxed);
-            stencil_id = slot_images.insert(instance, runtime, slot_image_views, info);
+            stencil_id = slot_images.insert(instance, runtime, slot_image_views, plane);
             RegisterImage(stencil_id);
         }
-        Image& stencil_image = slot_images[stencil_id];
-        TouchImage(stencil_image);
-        stencil_image.AssociateDepth(image_id, image.image_uid);
+        Image& depth = slot_images[depth_id];
+        Image& stencil = slot_images[stencil_id];
+        const bool changed_owner = stencil.depth_id != depth_id ||
+                                   stencil.depth_uid != depth.image_uid;
+        const bool changed_layout = depth.info.stencil_addr != depth_info.stencil_addr ||
+                                    depth.info.stencil_size != depth_info.stencil_size ||
+                                    depth.info.stencil_mip.pitch != depth_info.stencil_mip.pitch ||
+                                    depth.info.stencil_mip.height != depth_info.stencil_mip.height;
+        bool inherited_gpu_plane = false;
+        if ((changed_owner || changed_layout) && False(stencil.flags & ImageFlagBits::Dirty)) {
+            if (const auto previous_id = GetAssociatedDepth(stencil)) {
+                // Image writes and the buffer tracker are independent. Marking
+                // StencilDirty alone would make ObtainBufferForImage read stale
+                // RAM. Publish the previous owner's actual bytes into the arena
+                // before changing the association or the layout.
+                inherited_gpu_plane = MaterializeStencil(slot_images[previous_id]);
+            }
+        }
+        depth.info.stencil_addr = depth_info.stencil_addr;
+        depth.info.stencil_size = depth_info.stencil_size;
+        depth.info.stencil_mip = depth_info.stencil_mip;
+        if (stencil.info.pixel_format == vk::Format::eUndefined) {
+            stencil.info = depth_info.StencilPlane();
+            stencil.info.pixel_format = vk::Format::eUndefined;
+        }
+        stencil.AssociateDepth(depth_id, depth.image_uid);
+        if (changed_layout || inherited_gpu_plane || !depth.backing->stencil_valid ||
+            True(stencil.flags & ImageFlagBits::Dirty)) {
+            depth.flags |= ImageFlagBits::StencilDirty;
+        }
+        if (changed_owner || changed_layout) {
+            ++registry_generation;
+            ++membership_generation;
+        }
+        TrackImage(stencil_id);
+        TouchImage(stencil);
     }
+    // FindDepthTarget refreshed depth before associating stencil. Refresh the
+    // newly associated plane here, on the recording thread rather than a bind helper.
+    UpdateImage(depth_id);
+}
 
-    return image.FindView(desc.view_info, false);
+void TextureCache::MarkStencilDirty(Image& stencil_image) {
+    if (const auto depth_id = GetAssociatedDepth(stencil_image)) {
+        Image& depth = slot_images[depth_id];
+        if (depth.info.props.has_stencil &&
+            depth.info.stencil_addr == stencil_image.info.guest_address) {
+            depth.flags |= ImageFlagBits::StencilDirty;
+        }
+    }
+}
+
+void TextureCache::RefreshStencil(Image& image) {
+    if (False(image.flags & ImageFlagBits::StencilDirty)) {
+        return;
+    }
+    const auto& info = image.info;
+    if (!info.props.has_stencil || info.stencil_addr == 0 ||
+        info.stencil_addr == info.guest_address || info.num_samples != 1 ||
+        !(image.aspect_mask & vk::ImageAspectFlagBits::eStencil)) {
+        return;
+    }
+    const ImageInfo plane = info.StencilPlane();
+    const auto& mip = plane.mips_layout[0];
+    if (plane.guest_size == 0 || mip.pitch == 0 || mip.height == 0) {
+        return;
+    }
+    vk::BufferImageCopy copy{
+        .bufferOffset = 0,
+        .bufferRowLength = mip.pitch,
+        .bufferImageHeight = mip.height,
+        .imageSubresource{
+            .aspectMask = vk::ImageAspectFlagBits::eStencil,
+            .mipLevel = 0,
+            .baseArrayLayer = 0,
+            .layerCount = plane.resources.layers,
+        },
+        .imageOffset = {0, 0, 0},
+        .imageExtent = {std::min(mip.pitch, plane.size.width),
+                        std::min(mip.height, plane.size.height), 1},
+    };
+    scheduler.EndRendering();
+    const auto [in_buffer, in_offset] =
+        buffer_cache.ObtainBufferForImage(plane.guest_address, plane.guest_size);
+    const auto [buffer, offset] = tile_manager.DetileImage(in_buffer, in_offset, plane);
+    copy.bufferOffset += offset;
+    runtime.UploadImage(&image, buffer, {&copy, 1});
+    image.flags &= ~ImageFlagBits::StencilDirty;
+    // This function runs under the same cache lock as invalidation. Rearm the
+    // separate allocation after uploading, so later guest writes cannot go unnoticed.
+    ForEachImageInRegion(plane.guest_address, plane.guest_size, [&](ImageId id, Image& stencil) {
+        if (stencil.info.guest_address == plane.guest_address &&
+            stencil.depth_uid == image.image_uid) {
+            stencil.flags &= ~ImageFlagBits::Dirty;
+            TrackImage(id);
+            TouchImage(stencil);
+        }
+    });
+    static u32 reports{};
+    if (reports++ < 8) {
+        LOG_WARNING(Render_Vulkan,
+                    "Stencil guest upload: addr={:#x} bytes={:#x} depth_uid={} {}x{} "
+                    "pitch={} physical_height={} layers={} tile={} (first 8 uploads logged)",
+                    plane.guest_address, plane.guest_size, image.image_uid,
+                    plane.size.width, plane.size.height, mip.pitch, mip.height,
+                    plane.resources.layers, static_cast<u32>(plane.tile_mode));
+    }
+}
+
+bool TextureCache::ReadStencilMemory(VAddr address, u32 size, const Buffer* buffer, u64 offset) {
+    runtime.BeforeImageAccess();
+    std::scoped_lock lock{mutex};
+    const auto entries = page_table.find(address >> Traits::PageBits);
+    if (!entries) {
+        return false;
+    }
+    ImageId source_id{}, source_stencil_id{};
+    for (const ImageId stencil_id : *entries) {
+        Image& stencil = slot_images[stencil_id];
+        if (stencil.info.guest_address != address || True(stencil.flags & ImageFlagBits::Dirty)) {
+            continue;
+        }
+        const auto depth_id = GetAssociatedDepth(stencil);
+        if (!depth_id) {
+            continue;
+        }
+        Image& depth = slot_images[depth_id];
+        if (depth.info.stencil_addr != address || !depth.info.props.has_stencil ||
+            depth.info.num_samples != 1 || !depth.backing || !depth.backing->stencil_valid ||
+            True(depth.flags & ImageFlagBits::StencilDirty) ||
+            !(depth.aspect_mask & vk::ImageAspectFlagBits::eStencil)) {
+            continue;
+        }
+        const ImageInfo plane = depth.info.StencilPlane();
+        const auto& mip = plane.mips_layout[0];
+        if (plane.guest_size == 0 || plane.guest_size != size ||
+            stencil.info.guest_size != plane.guest_size || stencil.info.size != plane.size ||
+            stencil.info.pitch != plane.pitch || stencil.info.tile_mode != plane.tile_mode ||
+            stencil.info.resources != plane.resources ||
+            stencil.info.mips_layout[0].pitch != mip.pitch ||
+            stencil.info.mips_layout[0].height != mip.height ||
+            stencil.info.mips_layout[0].size != mip.size ||
+            stencil.info.mips_layout[0].offset != mip.offset || offset > buffer->size_bytes ||
+            plane.guest_size > buffer->size_bytes - offset || mip.pitch == 0 || mip.height == 0) {
+            continue;
+        }
+        // Reused allocations can retain several former depth owners. An exact
+        // shape is necessary, but is not enough to choose between two live ones.
+        if (source_id && source_id != depth_id) {
+            return false;
+        }
+        source_id = depth_id;
+        source_stencil_id = stencil_id;
+    }
+    if (!source_id) {
+        return false;
+    }
+    Image& depth = slot_images[source_id];
+    Image& stencil = slot_images[source_stencil_id];
+    const ImageInfo plane = depth.info.StencilPlane();
+    const auto& mip = plane.mips_layout[0];
+    CopyStencilToBuffer(depth, plane, buffer, offset);
+    TouchImage(depth);
+    TouchImage(stencil);
+    static u32 reports{};
+    if (reports++ < 8) {
+        LOG_WARNING(Render_Vulkan,
+                    "Stencil GPU readback: addr={:#x} bytes={:#x} requested={:#x} "
+                    "depth_uid={} {}x{} pitch={} physical_height={} layers={} tile={} "
+                    "(first 8 readbacks logged)",
+                    address, plane.guest_size, size, depth.image_uid, plane.size.width,
+                    plane.size.height, mip.pitch, mip.height, plane.resources.layers,
+                    static_cast<u32>(plane.tile_mode));
+    }
+    return true;
+}
+
+bool TextureCache::MaterializeStencil(Image& image) {
+    if (!image.info.props.has_stencil || image.info.num_samples != 1 ||
+        !image.backing || !image.backing->stencil_valid ||
+        True(image.flags & ImageFlagBits::StencilDirty)) {
+        return false;
+    }
+    const ImageInfo plane = image.info.StencilPlane();
+    if (plane.guest_address == 0 || plane.guest_size == 0 ||
+        plane.mips_layout[0].pitch == 0 || plane.mips_layout[0].height == 0) {
+        return false;
+    }
+    // The caller has joined the bind helper before taking mutex. ObtainBuffer's
+    // unformatted path never calls back into image synchronization/invalidation.
+    // is_written publishes this generated copy to the buffer memory tracker.
+    const auto [buffer, offset] = buffer_cache.ObtainBuffer(plane.guest_address, plane.guest_size, true);
+    CopyStencilToBuffer(image, plane, buffer, offset);
+    return true;
+}
+
+void TextureCache::PreserveStencilForRetirement(ImageId image_id) {
+    Image& owner = slot_images[image_id];
+    if (const auto depth_id = GetAssociatedDepth(owner)) {
+        // The registration itself can be collected while its owner's host
+        // stencil remains current. Preserve those bytes before dropping the
+        // last lookup/watch for the separate allocation.
+        if (False(owner.flags & ImageFlagBits::Dirty)) {
+            MaterializeStencil(slot_images[depth_id]);
+        }
+        owner.DisassociateDepth();
+        ++registry_generation;
+        ++membership_generation;
+        return;
+    }
+    const auto& info = owner.info;
+    if (!info.props.has_stencil || info.stencil_addr == 0 || info.stencil_size == 0) {
+        return;
+    }
+    bool associated = false, guest_dirty = false;
+    ForEachImageInRegion(info.stencil_addr, info.stencil_size, [&](ImageId, Image& stencil) {
+        if (stencil.depth_id == image_id && stencil.depth_uid == owner.image_uid) {
+            associated = true;
+            guest_dirty |= True(stencil.flags & ImageFlagBits::Dirty);
+        }
+    });
+    if (!associated) {
+        return;
+    }
+    const bool copied = !guest_dirty && MaterializeStencil(owner);
+    ForEachImageInRegion(info.stencil_addr, info.stencil_size, [&](ImageId, Image& stencil) {
+        if (stencil.depth_id == image_id && stencil.depth_uid == owner.image_uid) {
+            if (copied) {
+                stencil.flags |= ImageFlagBits::GpuDirty;
+            }
+            stencil.DisassociateDepth();
+        }
+    });
+    ++registry_generation;
+    ++membership_generation;
+}
+
+void TextureCache::CopyStencilToBuffer(Image& image, const ImageInfo& plane,
+                                      const Buffer* buffer, u64 offset) {
+    const auto& mip = plane.mips_layout[0];
+    vk::BufferImageCopy copy{
+        .bufferOffset = 0,
+        .bufferRowLength = mip.pitch,
+        .bufferImageHeight = mip.height,
+        .imageSubresource{
+            .aspectMask = vk::ImageAspectFlagBits::eStencil,
+            .mipLevel = 0,
+            .baseArrayLayer = 0,
+            .layerCount = plane.resources.layers,
+        },
+        .imageOffset = {0, 0, 0},
+        .imageExtent = {std::min(mip.pitch, plane.size.width),
+                        std::min(mip.height, plane.size.height), 1},
+    };
+    [[maybe_unused]] BbAndroidPerf::Scope<BbAndroidPerf::StencilTransfer, 1> timing;
+    tile_manager.TileImage(image, {&copy, 1}, buffer, offset, &plane);
 }
 
 void TextureCache::RefreshImage(Image& image) {
@@ -1333,6 +1829,7 @@ void TextureCache::GarbageCollectImages() {
     if (total_used_memory < trigger_gc_memory) {
         return;
     }
+    runtime.BeforeImageAccess(); // image retirement can now preserve a kept stencil plane
     std::scoped_lock lock{mutex};
     bool pressured = false;
     bool aggresive = false;
@@ -1525,6 +2022,17 @@ void TextureCache::RunGarbageCollector() {
 }
 
 void TextureCache::TouchImage(const Image& image) {
+    if (False(image.flags & ImageFlagBits::Registered)) {
+        if (image.registered_parent_id && slot_images.is_allocated(image.registered_parent_id)) {
+            const auto& parent = slot_images[image.registered_parent_id];
+            const auto it = depth_twins.find(image.registered_parent_id.index);
+            if (True(parent.flags & ImageFlagBits::Registered) && it != depth_twins.end() &&
+                &slot_images[it->second] == &image) {
+                TouchImage(parent);
+            }
+        }
+        return;
+    }
     if (image.lru_touched_tick == gc_tick) {
         return;
     }

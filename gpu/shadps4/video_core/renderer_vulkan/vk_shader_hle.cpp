@@ -26,6 +26,12 @@ static bool MultiCopy(Rasterizer& rasterizer, const VideoCore::Buffer* src,
     if (copies.size() < 8 || BbToggle::Disabled(BbToggle::MultiCopyShader)) {
         return false;
     }
+    const auto hazards = Runtime::CheckBufferCopyHazards(src, dst, copies);
+    if (hazards.source_destination || hazards.destinations) {
+        // Parallel workgroups cannot snapshot overlapping regions or order
+        // destination writes. Runtime::CopyBuffer handles both through staging.
+        return false;
+    }
     u64 src_min = ~0ull, src_max = 0, dst_min = ~0ull, dst_max = 0;
     for (const auto& copy : copies) {
         if ((copy.srcOffset | copy.dstOffset | copy.size) & 3) {
@@ -93,9 +99,9 @@ static bool MultiCopy(Rasterizer& rasterizer, const VideoCore::Buffer* src,
         regions[i * 4 + 2] = static_cast<u32>(copies[i].size / 4);
         regions[i * 4 + 3] = 0;
     }
-    auto& stream = rasterizer.GetBufferCache().GetStreamBuffer();
     const u64 table_size = regions.size() * sizeof(u32);
-    const u64 table_offset = stream.Copy(regions.data(), table_size, align);
+    const auto [table, table_offset] =
+        rasterizer.GetBufferCache().CopyToStream(regions.data(), table_size, align);
 
     if (auto* profiler = GpuProfiler::Get()) {
         profiler->Mark(0xC0B1ull, [] { return std::string{"copy shader HLE: barrier + dispatch"}; });
@@ -107,7 +113,7 @@ static bool MultiCopy(Rasterizer& rasterizer, const VideoCore::Buffer* src,
         runtime.FlushBarriers();
     }
     const u32 count = static_cast<u32>(copies.size());
-    scheduler.Record([src = src->Handle(), dst = dst->Handle(), table = stream.Handle(), src_min,
+    scheduler.Record([src = src->Handle(), dst = dst->Handle(), table = table->Handle(), src_min,
                       src_size, dst_min, dst_size, table_offset, table_size,
                       count](vk::CommandBuffer cmdbuf) {
         const std::array<vk::DescriptorBufferInfo, 3> infos{{

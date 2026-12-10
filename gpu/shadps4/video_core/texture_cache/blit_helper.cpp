@@ -32,6 +32,25 @@ static vk::SampleCountFlagBits ToSampleCount(u32 num_samples) {
     }
 }
 
+static void RecordImageBlit(Vulkan::Scheduler& scheduler, vk::PipelineLayout layout,
+                            vk::Pipeline pipeline, vk::ImageView source, vk::ImageLayout source_layout,
+                            u32 width, u32 height) {
+    scheduler.Record([=](vk::CommandBuffer cmd) {
+        const vk::DescriptorImageInfo image{VK_NULL_HANDLE, source, source_layout};
+        const vk::WriteDescriptorSet texture{
+            .dstBinding = 0,
+            .descriptorCount = 1,
+            .descriptorType = vk::DescriptorType::eSampledImage,
+            .pImageInfo = &image,
+        };
+        cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, layout, 0, texture);
+        cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
+        cmd.setViewportWithCount(vk::Viewport{0.f, 0.f, float(width), float(height), 0.f, 1.f});
+        cmd.setScissorWithCount(vk::Rect2D{{0, 0}, {width, height}});
+        cmd.draw(3, 1, 0, 0);
+    });
+}
+
 BlitHelper::BlitHelper(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_)
     : instance{instance_}, scheduler{scheduler_} {
     CreateShaders();
@@ -102,49 +121,14 @@ void BlitHelper::ReinterpretColorAsMsDepth(u32 width, u32 height, u32 num_sample
     state.depth_stencil_attachment.depth_clear = true;
     scheduler.BeginRendering(state);
 
-    const auto cmdbuf = scheduler.CommandBuffer();
-    const vk::DescriptorImageInfo image_info = {
-        .sampler = VK_NULL_HANDLE,
-        .imageView = color_view,
-        .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
-    };
-    const vk::WriteDescriptorSet texture_write = {
-        .dstSet = VK_NULL_HANDLE,
-        .dstBinding = 0U,
-        .dstArrayElement = 0U,
-        .descriptorCount = 1U,
-        .descriptorType = vk::DescriptorType::eSampledImage,
-        .pImageInfo = &image_info,
-    };
-    cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, *single_texture_pl_layout, 0U,
-                                texture_write);
-
     const MsPipelineKey key{num_samples, dst_pixel_format, false};
     auto it = std::ranges::find(color_to_ms_depth_pl, key, &MsPipeline::first);
     if (it == color_to_ms_depth_pl.end()) {
         CreateColorToMSDepthPipeline(key);
         it = --color_to_ms_depth_pl.end();
     }
-    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, *it->second);
-
-    const vk::Viewport viewport = {
-        .x = 0,
-        .y = 0,
-        .width = float(state.width),
-        .height = float(state.height),
-        .minDepth = 0.f,
-        .maxDepth = 1.f,
-    };
-    cmdbuf.setViewportWithCount(viewport);
-
-    const vk::Rect2D scissor = {
-        .offset = {0, 0},
-        .extent = {state.width, state.height},
-    };
-    cmdbuf.setScissorWithCount(scissor);
-
-    cmdbuf.draw(3, 1, 0, 0);
-
+    RecordImageBlit(scheduler, *single_texture_pl_layout, *it->second, color_view,
+                    vk::ImageLayout::eShaderReadOnlyOptimal, state.width, state.height);
     scheduler.EndRendering();
     scheduler.GetDynamicState().Invalidate();
 }
@@ -203,23 +187,6 @@ void BlitHelper::ReinterpretMsDepthAsColor(u32 width, u32 height, vk::Format src
     state.color_attachments[0].is_clear = true;
     scheduler.BeginRendering(state);
 
-    const auto cmdbuf = scheduler.CommandBuffer();
-    const vk::DescriptorImageInfo image_info = {
-        .sampler = VK_NULL_HANDLE,
-        .imageView = depth_view,
-        .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
-    };
-    const vk::WriteDescriptorSet texture_write = {
-        .dstSet = VK_NULL_HANDLE,
-        .dstBinding = 0U,
-        .dstArrayElement = 0U,
-        .descriptorCount = 1U,
-        .descriptorType = vk::DescriptorType::eSampledImage,
-        .pImageInfo = &image_info,
-    };
-    cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, *single_texture_pl_layout, 0U,
-                                texture_write);
-
     // The pipeline rasterizes into the single-sample color image; the shader fetches the source sample itself.
     const MsPipelineKey key{1, dst_pixel_format, true};
     auto it = std::ranges::find(ms_depth_to_color_pl, key, &MsPipeline::first);
@@ -227,24 +194,8 @@ void BlitHelper::ReinterpretMsDepthAsColor(u32 width, u32 height, vk::Format src
         CreateMsDepthToColorPipeline(key);
         it = --ms_depth_to_color_pl.end();
     }
-    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, *it->second);
-
-    const vk::Viewport viewport = {
-        .x = 0,
-        .y = 0,
-        .width = float(state.width),
-        .height = float(state.height),
-        .minDepth = 0.f,
-        .maxDepth = 1.f,
-    };
-    cmdbuf.setViewportWithCount(viewport);
-    const vk::Rect2D scissor = {
-        .offset = {0, 0},
-        .extent = {state.width, state.height},
-    };
-    cmdbuf.setScissorWithCount(scissor);
-    cmdbuf.draw(3, 1, 0, 0);
-
+    RecordImageBlit(scheduler, *single_texture_pl_layout, *it->second, depth_view,
+                    vk::ImageLayout::eShaderReadOnlyOptimal, state.width, state.height);
     scheduler.EndRendering();
     scheduler.GetDynamicState().Invalidate();
 }
@@ -303,49 +254,14 @@ void BlitHelper::CopyBetweenMsImages(u32 width, u32 height, u32 num_samples,
     state.color_attachments[0].is_clear = true;
     scheduler.BeginRendering(state);
 
-    const auto cmdbuf = scheduler.CommandBuffer();
-    const vk::DescriptorImageInfo image_info = {
-        .sampler = VK_NULL_HANDLE,
-        .imageView = src_view,
-        .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
-    };
-    const vk::WriteDescriptorSet texture_write = {
-        .dstSet = VK_NULL_HANDLE,
-        .dstBinding = 0U,
-        .dstArrayElement = 0U,
-        .descriptorCount = 1U,
-        .descriptorType = vk::DescriptorType::eSampledImage,
-        .pImageInfo = &image_info,
-    };
-    cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, *single_texture_pl_layout, 0U,
-                                texture_write);
-
     const MsPipelineKey key{num_samples, pixel_format, src_msaa};
     auto it = std::ranges::find(ms_image_copy_pl, key, &MsPipeline::first);
     if (it == ms_image_copy_pl.end()) {
         CreateMsCopyPipeline(key);
         it = --ms_image_copy_pl.end();
     }
-    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, *it->second);
-
-    const vk::Viewport viewport = {
-        .x = 0,
-        .y = 0,
-        .width = float(state.width),
-        .height = float(state.height),
-        .minDepth = 0.f,
-        .maxDepth = 1.f,
-    };
-    cmdbuf.setViewportWithCount(viewport);
-
-    const vk::Rect2D scissor = {
-        .offset = {0, 0},
-        .extent = {state.width, state.height},
-    };
-    cmdbuf.setScissorWithCount(scissor);
-
-    cmdbuf.draw(3, 1, 0, 0);
-
+    RecordImageBlit(scheduler, *single_texture_pl_layout, *it->second, src_view,
+                    vk::ImageLayout::eShaderReadOnlyOptimal, state.width, state.height);
     scheduler.EndRendering();
     scheduler.GetDynamicState().Invalidate();
 }
@@ -382,22 +298,6 @@ void BlitHelper::CopyDepthToColor(u32 width, u32 height, vk::Format depth_format
     state.color_attachments[0].is_clear = true;
     scheduler.BeginRendering(state);
 
-    const auto cmdbuf = scheduler.CommandBuffer();
-    const vk::DescriptorImageInfo image_info = {
-        .sampler = VK_NULL_HANDLE,
-        .imageView = src_view,
-        .imageLayout = vk::ImageLayout::eDepthStencilReadOnlyOptimal,
-    };
-    const vk::WriteDescriptorSet texture_write = {
-        .dstSet = VK_NULL_HANDLE,
-        .dstBinding = 0U,
-        .dstArrayElement = 0U,
-        .descriptorCount = 1U,
-        .descriptorType = vk::DescriptorType::eSampledImage,
-        .pImageInfo = &image_info,
-    };
-    cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, *single_texture_pl_layout, 0U,
-                                texture_write);
     // The single-sample copy shader: texelFetch of the source, written unchanged (.r is the depth).
     const MsPipelineKey key{1U, color_format, false};
     auto it = std::ranges::find(ms_image_copy_pl, key, &MsPipeline::first);
@@ -405,11 +305,8 @@ void BlitHelper::CopyDepthToColor(u32 width, u32 height, vk::Format depth_format
         CreateMsCopyPipeline(key);
         it = --ms_image_copy_pl.end();
     }
-    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, *it->second);
-    cmdbuf.setViewportWithCount(vk::Viewport{0.f, 0.f, float(width), float(height), 0.f, 1.f});
-    cmdbuf.setScissorWithCount(vk::Rect2D{{0, 0}, {width, height}});
-    cmdbuf.draw(3, 1, 0, 0);
-
+    RecordImageBlit(scheduler, *single_texture_pl_layout, *it->second, src_view,
+                    vk::ImageLayout::eDepthStencilReadOnlyOptimal, width, height);
     scheduler.EndRendering();
     scheduler.GetDynamicState().Invalidate();
 }
