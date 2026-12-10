@@ -55,6 +55,9 @@ assert "2.0f * (factor - 1.0f) * sharpness" in cpp
 assert "offsetof(Parameters, detail_strength) == 56" in cpp
 assert up.index("imageStore(HistoryOutput") < up.index("if (params.detailStrength > 0.0)")
 assert up.index("if (ColorMax > 4000.0f) scale = ColorMax;") < up.index("if (params.detailStrength > 0.0)")
+assert "vec2 weight = mix(f, cubic, coherence);" in up
+assert "Upsampledcw = vec4(mix(spatial, rectboxcenter, 0.15 * (1.0 - coherence)), 0.08);" in up
+assert "coherence * contrast * stability * highlight" in up
 assert "texelFetch(InputVelocity, nearestPixel, 0)" in convert
 assert "if (d > maxC)" in convert
 assert "sameCamera" not in up.replace("bSameCamera", "")
@@ -66,6 +69,29 @@ assert "texelFetch(TemporalReference, pixel, 0)" in convert
 assert "depthclip = max(depthclip, reactive)" in convert
 assert "if (useHistory) History = FetchHistory(PrevUV, depthfactor)" in up
 assert "mix(clampedcolor, Upsampledcw.xyz, alpha)" in up
+
+# Aligned edges agree across the neighborhood. Checkerboard noise and an
+# isolated center pixel do not get the enhanced edge filter.
+def edge_agreement(north, middle, south):
+    dx = [row[2] - row[0] for row in (north, middle, south)]
+    dy = [b - a for a, b in zip(north, south)]
+    weights = (1, 2, 1)
+    activity = sum(w * (abs(x) + abs(y)) for w, x, y in zip(weights, dx, dy))
+    gradient = sum(abs(sum(w * v for w, v in zip(weights, axis))) for axis in (dx, dy))
+    return gradient / max(activity, 1e-6)
+
+assert edge_agreement((0, .2, .4), (0, .2, .4), (0, .2, .4)) == 1
+assert edge_agreement((0, 0, 0), (.2, .2, .2), (.4, .4, .4)) == 1
+assert edge_agreement((0, 1, 0), (1, 0, 1), (0, 1, 0)) == 0
+assert edge_agreement((0, 0, 0), (0, 1, 0), (0, 0, 0)) == 0
+
+def repeated_gradient(a, b, c):
+    return max(0, min(a, b), min(b, c), -max(a, b), -max(b, c))
+
+assert repeated_gradient(.4, .4, .4) == .4
+assert repeated_gradient(-.4, -.4, -.4) == .4
+assert repeated_gradient(0, .4, 0) == 0
+assert repeated_gradient(.4, -.4, .4) == 0
 
 # Reversed depth dilation selects foreground motion and leaves a planar
 # surface's center vector unchanged, including border clamping.
