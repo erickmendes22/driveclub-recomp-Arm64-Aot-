@@ -1,23 +1,29 @@
 # Driveclub — Daedalus Android v0.1.0
 
-This release introduces the Android/Bionic port of Driveclub 1.28 with local ARM64 AOT recompilation and native Vulkan rendering.
+First public release of the Android port of **Driveclub (PS4), version 1.28**, featuring a native Android/Bionic runtime, local ARM64 AOT recompilation and Vulkan rendering.
 
-### What's New
+### Features
 
-- **Native ARM64 AOT:** On-device recompilation, automatic game preparation and reuse of compatible compiled code, replacing FEX as the default backend.
-- **Graphics & Performance:** FSR 3.1 with Native AA, Quality, Balanced and Performance presets, manual resolution without upscaling, 720p/1080p output, configurable frame timing and optional graphics patches.
-- **Rendering:** Removed GSR 2 and migrated previous selections to equivalent FSR 3.1 presets. Preserved the required temporal effects passes.
-- **Vulkan Drivers:** Bundled Turnip Gen8 V39-patched, system Vulkan and validated custom driver ZIP import.
-- **Controls:** Driveclub-themed racing controls with steering wheel, arrows or tilt, adjustable wheel position, sensitivity, visibility and physical controller support.
-- **Interface & HUD:** Themed launcher and in-game menu, configurable performance HUD with FPS, frame time, CPU/GPU utilization and RAM usage.
-- **Languages:** Unified app and game language selection, 21 language options plus Automatic, and expanded interface translations.
-- **Game Management:** Game-folder selection, compatible PKG installation and updates, save backup/restore, persistent logs and graphics diagnostics.
+- **ARM64 AOT:** Local recompilation of the original game code, automatic game preparation and reusable compilation cache.
+- **Graphics:** FSR 3.1 with Native AA, Quality, Balanced and Performance presets, manual internal resolutions from 540p to 1080p, and 720p or 1080p output.
+- **Frame Rate:** Original 30 FPS, fixed 60 FPS, unlocked mode and variable frame rate with adjustable limits.
+- **Graphics Patches:** Optional adjustments for shadows, reflections, post-processing, distant geometry and photo mode.
+- **Performance:** CPU and GPU optimizations, Vulkan shader and texture caching, optional VRS and Android performance hints (ADPF) on compatible devices.
+- **Vulkan Drivers:** Bundled Turnip Gen8 V39-patched, system Vulkan driver selection and custom driver ZIP support.
+- **Racing Controls:** On-screen steering wheel, directional buttons or tilt steering, adjustable wheel position, size, opacity and sensitivity, analog acceleration and braking, and physical controller support.
+- **Performance HUD:** Compact, Detailed and Hidden modes, with FPS, frame time, CPU/GPU utilization and RAM usage.
+- **Interface:** Driveclub-themed launcher, in-game menu, adjustable screen framing and optional direct launch.
+- **Languages:** Unified app and game language selection with 21 language options and Automatic mode.
+- **Game Management:** Local game-folder selection, compatible PKG installation and updates, save backup and restore, persistent logs and graphics diagnostics.
 
 ### Requirements
 
-Android 11+, ARM64 (ARMv8.2-compatible), 4 KB memory pages, compatible Vulkan GPU and your own Driveclub 1.28 game files.
+- Android 11 or newer.
+- ARM64 device with ARMv8.2 support and 4 KB memory pages.
+- Compatible Vulkan GPU and driver.
+- Your own Driveclub game files, updated to version 1.28.
 
-**Note:** This is an experimental Android release. Performance and game compatibility vary by device and driver. Some translations are still incomplete. GPU utilization may be estimated when a direct measurement is unavailable. This release reuses the previously verified native libraries and assets without rebuilding the runtime; on-device validation remains necessary.
+**Note:** This is an experimental release. Performance and compatibility depend on your device, driver and settings. High frame rate modes are experimental, GPU utilization may be estimated, and some interface translations are incomplete. No game files are included.
 
 ### Credits & References
 
