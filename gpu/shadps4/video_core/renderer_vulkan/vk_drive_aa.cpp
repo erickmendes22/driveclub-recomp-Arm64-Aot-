@@ -637,11 +637,10 @@ void DriveAA::NextFrame() {
         }
         return env && *env ? float(std::atof(env)) : -1.0f;
     }();
-    // Scaled GSR 2 uses the same scene sampling grid as FSR 3.1. The native
-    // AA mode still consumes the already filtered color at the original size.
 #ifdef __ANDROID__
-    const bool native_gsr2 = mode == BbSettings::AaGsr2 && !Upscaling();
-    const float default_jitter = native_gsr2 ? 0.0f : 1.0f / factor;
+    // GSR 2 uses the game's temporal resolve, lighting and post-effects on the
+    // game's sampling grid. Its depth-based effects use the original camera.
+    const float default_jitter = mode == BbSettings::AaGsr2 ? 0.0f : 1.0f / factor;
 #else
     const float default_jitter = 1.0f / factor;
 #endif
@@ -1050,7 +1049,7 @@ bool DriveAA::OnTaa(VideoCore::ImageId color_id, VideoCore::ImageId depth_id,
                image.samples == vk::SampleCountFlagBits::e1 &&
                image.extent.width >= w && image.extent.height >= h;
     };
-    const bool copy_color = forward && base_color_bound && w && h &&
+    const bool copy_color = !use_gsr2 && forward && base_color_bound && w && h &&
                             color.GetImage() != output.GetImage() &&
                             color.aspect_mask == vk::ImageAspectFlagBits::eColor &&
                             output.aspect_mask == vk::ImageAspectFlagBits::eColor &&
@@ -1101,25 +1100,6 @@ bool DriveAA::OnTaa(VideoCore::ImageId color_id, VideoCore::ImageId depth_id,
         });
     }
     late_pending = true;
-#ifdef __ANDROID__
-    if (use_gsr2 && late_color_forwarded != copy_color) {
-        reset = true;
-    }
-    if (use_gsr2 && !copy_color) {
-        static int reported_fallback = 0;
-        if (reported_fallback < 4) {
-            ++reported_fallback;
-            std::printf("GPU_GSR2 color forwarding unavailable: using guest TAA; base_views=%d "
-                        "src=%d/%ux%u/%u mips/%u layers dst=%d/%ux%u/%u mips/%u layers\n",
-                        int(base_color_bound), int(src.format), src.extent.width, src.extent.height,
-                        src.mipLevels, src.arrayLayers, int(dst.format), dst.extent.width,
-                        dst.extent.height, dst.mipLevels, dst.arrayLayers);
-        }
-    }
-    late_color_forwarded = copy_color;
-    late_temporal_color = base_color_bound ? output_id : VideoCore::ImageId{};
-    late_temporal_uid = output.image_uid;
-#endif
     late_depth = depth_id;
     late_jitter = jitter;  // the jitter the scene was drawn with (NextFrame moves on before the composite)
     late_width = w;
@@ -1233,20 +1213,6 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
     }
 #endif
     runtime.Transit(&color, vk::ImageLayout::eGeneral, color_stages, color_access);
-#ifdef __ANDROID__
-    vk::ImageView reference_view = color_view;
-    if (upscale && gsr2 && late_temporal_color) {
-        auto* reference = texture_cache.TryGetImage(late_temporal_color, late_temporal_uid);
-        if (reference && reference->GetImage() != color.GetImage() &&
-            reference->info.size == color.info.size && reference->info.num_samples == 1 &&
-            reference->info.pixel_format == color_format &&
-            (reference->usage_flags & vk::ImageUsageFlagBits::eSampled)) {
-            reference_view = View(*reference, color_format, vk::ImageAspectFlagBits::eColor);
-            runtime.Transit(reference, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
-                            vk::AccessFlagBits2::eShaderRead, VideoCore::SubresourceRange{});
-        }
-    }
-#endif
     VideoCore::Image* output = output_id ? &texture_cache.GetImage(output_id) : nullptr;
     if (output) {
         runtime.Transit(output, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
@@ -1598,13 +1564,11 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
 #ifdef __ANDROID__
     } else if (gsr2) {
         using CaptureStage = AndroidGraphicsCapture::Stage;
-        const bool uses_pre_taa_color = upscale && late_color_forwarded;
         if (fsr_capture && fsr_capture->Reserve(CaptureStage::FsrInput)) {
             if (can_read_color) {
                 fsr_capture->Read(CaptureStage::FsrInput, instance, scheduler, cmdbuf, color.GetImage(),
                                   vk::ImageLayout::eGeneral, color_format, {w, h},
-                                  uses_pre_taa_color ? "GSR 2 scene after effects (pre-TAA color forwarded)"
-                                                     : "GSR 2 input (guest TAA color)");
+                                  "GSR 2 scene after effects (guest TAA preserved)");
                 barrier(color.GetImage(), vk::ImageLayout::eGeneral,
                         vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead,
                         vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
@@ -1616,9 +1580,11 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
                                   ? std::abs(current_dc_inputs.tan_half_fov_y)
                                   : std::tan(motion.VerticalFov() * 0.5f);
         const auto timing = scheduler.BeginTemporalTiming(Scheduler::SampledWork::Gsr2Dispatch);
-        // GSR samples the input at outputUV + jitter/renderSize. The
-        // viewport was shifted by +frame_jitter: no FSR/DLSS sign override.
-        gsr2->Record(cmdbuf, color_view, reference_view, depth_view, *motion_view, *result_view,
+        // Glass, bloom and reflections legitimately change color between the
+        // game's temporal resolve and this composite. Comparing those passes
+        // can reject valid history on these effects. Let depth and the current
+        // neighborhood constrain history when there is no matched reference.
+        gsr2->Record(cmdbuf, color_view, color_view, depth_view, *motion_view, *result_view,
                      frame_jitter, std::max(tangent, 0.01f) * float(w) / float(h),
                      reset, has_dc_inputs);
         if (timing) scheduler.EndTemporalTiming(*timing);
@@ -1635,11 +1601,9 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
         }
         if (upscale_frame_id == 0) {
             std::printf("GPU_GSR2 recorded render=%ux%u output=%ux%u motion=%s stage=%s "
-                        "post_input=%s reference=%s jitter=(%.4f,%.4f)\n",
+                        "post_input=guest-taa reactive=off jitter=(%.4f,%.4f)\n",
                         w, h, ow, oh, has_dc_inputs ? "game-temporal" : "camera",
-                        upscale ? "scene-composite" : "native-aa", uses_pre_taa_color ? "pre-taa" : "guest-taa",
-                        reference_view != color_view ? "temporal-output" : "same-scene",
-                        frame_jitter[0], frame_jitter[1]);
+                        upscale ? "scene-composite" : "native-aa", frame_jitter[0], frame_jitter[1]);
         }
         dispatched = true;
 #endif

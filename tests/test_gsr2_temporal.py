@@ -29,14 +29,15 @@ for w,h,ow,oh in ((640,360,1280,720),(856,480,1280,720),
         prev = (x-.5*mv[0],y+.5*mv[1])
         assert math.isclose(prev[0],x+8/w,abs_tol=1e-9)
         assert math.isclose(prev[1],y-3/h,abs_tol=1e-9)
-# Scaled GSR 2 takes the same pre-TAA color and jitter as FSR 3.1.
-# Native AA retains the guest-filtered color and no extra jitter.
+# GSR 2 reconstructs the post-effects scene with guest TAA and the game's
+# sampling grid. FSR 3.1 can forward the pre-TAA base subresource.
 on_taa = cpp.split("bool DriveAA::OnTaa(", 1)[1].split("bool DriveAA::WantsComposite", 1)[0]
 assert "Reconstruct(use_gsr2 ? output_id : color_id," in on_taa
 copy_begin = on_taa.index("scheduler.EndRendering();")
 copy_end = on_taa.index("late_pending = true;")
 copy_guard = on_taa[on_taa.index("const auto supports_hdr_copy"):on_taa.index("if (copy_only &&")]
 assert "base_color_bound" in copy_guard
+assert "const bool copy_color = !use_gsr2 && forward" in copy_guard
 assert "image.samples == vk::SampleCountFlagBits::e1" in copy_guard
 assert "mipLevels" not in copy_guard and "arrayLayers" not in copy_guard
 assert "binds_base_color(0) && binds_base_color(aa_out)" in rasterizer
@@ -46,18 +47,16 @@ assert "constexpr VideoCore::SubresourceRange base_color{};" in on_taa
 assert ".srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1}" in on_taa
 assert ".dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1}" in on_taa
 assert "cmdbuf.copyImage(source" in on_taa[copy_begin:copy_end]
-assert "late_temporal_color = base_color_bound ? output_id" in on_taa[copy_end:]
-assert "if (use_gsr2 && late_color_forwarded != copy_color)" in on_taa[copy_end:]
-assert 'uses_pre_taa_color ? "pre-taa" : "guest-taa"' in cpp
-assert "mode == BbSettings::AaGsr2 && !Upscaling()" in cpp
-assert "native_gsr2 ? 0.0f : 1.0f / factor;" in cpp
+assert "late_depth = depth_id" in on_taa[copy_end:]
+assert "mode == BbSettings::AaGsr2 ? 0.0f : 1.0f / factor" in cpp
+assert "gsr2->Record(cmdbuf, color_view, color_view, depth_view" in cpp
+assert "post_input=guest-taa reactive=off" in cpp
 assert "texelFetch(InputVelocity, nearestPixel, 0)" in convert
 assert "if (d > maxC)" in convert
 assert "sameCamera" not in up.replace("bSameCamera", "")
 assert "smoothstep(0.005, 0.08, disagreement)" in up
 assert "reconstructionWeight > 1e-4" in up
 assert "shader_hash != 0xcf007151" in cpp
-assert "TryGetImage(late_temporal_color, late_temporal_uid)" in cpp
 assert "if (use_gsr2 && late_pending) reset = true" in cpp
 assert "texelFetch(TemporalReference, pixel, 0)" in convert
 assert "depthclip = max(depthclip, reactive)" in convert
