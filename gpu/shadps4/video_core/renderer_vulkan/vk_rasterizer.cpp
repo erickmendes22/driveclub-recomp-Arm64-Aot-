@@ -833,6 +833,12 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
             TrackPendingGpuWrite(address, size, UnresolvedWrite);
             continue;
         }
+        // These SSBOs must reach BindBuffers even for small reflection views.
+        // A ring copy bypasses the HTILE substitution and the producer's GPU writes.
+        if (GraphicsCompat::AndroidBuild && index == 1 &&
+            (stage.pgm_hash == 0xbfce517cull || stage.pgm_hash == 0x2c918c06ull)) {
+            continue;
+        }
         // Match BufferCache's ordinary-buffer stream path. A formatted buffer
         // can alias a GPU-written image or metadata even if this buffer tracker
         // is clean; leave its synchronization to the cache-owning thread.
@@ -4575,42 +4581,57 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                     (list_writer || list_reader) && LightingDiagnosticsEnabled();
                 if ((lighting_cull_fix || lighting_diagnostics) && (list_writer || list_reader) &&
                     !stage.buffers.empty()) {
-                    const auto constants = stage.buffers[0].GetSharp(stage);
-                    if (constants.GetSize() >= 112 &&
-                        memory->IsValidGpuMapping(constants.base_address, 112)) {
-                        const auto* words = reinterpret_cast<const u32*>(constants.base_address);
-                        const u32 w = words[22], h = words[23];
-                        list_width = w;
-                        list_height = h;
-                        if (w > 0 && h > 0 && w <= 8192 && h <= 8192) {
-                            const u64 tiles = u64((w + 15) / 16) * ((h + 15) / 16);
-                            const u64 required = tiles * 100; // count + up to 24 volume IDs
-                            list_required = required;
-                            if (lighting_cull_fix && required > size) {
-                                auto& replacement = lighting_lists[vsharp.base_address];
-                                if (list_writer && (!replacement || replacement->SizeBytes() < required)) {
-                                    if (replacement) {
-                                        scheduler.DeferOperation([old = std::move(replacement)] {});
-                                    }
-                                    replacement = std::make_unique<VideoCore::Buffer>(
-                                        instance, 0, required, VideoCore::MemoryType::DeviceLocal,
-                                        "DriveClub expanded lighting tile list");
-                                    LOG_WARNING(Render_Vulkan,
-                                                "DriveClub culling: resized host tile list {} -> {} bytes ({}x{})",
-                                                size, required, w, h);
+                    LightingDiagnostics::Grid grid{};
+                    if (const auto* frozen = num_ring_stages ? FindRingBinding(stage, 0) : nullptr) {
+                        const auto* data = frozen->host_copy ? constant_ring->HostCopy(frozen->offset)
+                                                            : constant_ring->Data(frozen->offset);
+                        grid = LightingDiagnostics::ReadGrid(data, frozen->size);
+                    } else {
+                        const auto constants = stage.buffers[0].GetSharp(stage);
+                        if (constants.GetSize() >= 96 && memory->IsValidGpuMapping(constants.base_address, 96)) {
+                            grid = LightingDiagnostics::ReadGrid(
+                                reinterpret_cast<const void*>(constants.base_address), 96);
+                        }
+                    }
+                    list_width = grid.width;
+                    list_height = grid.height;
+                    list_required = grid.Bytes();
+                    if (list_required) {
+                        const auto w = grid.width, h = grid.height;
+                        const u64 tiles = grid.Tiles(), required = list_required;
+                        if (lighting_cull_fix && required > size) {
+                            auto& replacement = lighting_lists[vsharp.base_address];
+                            if (list_writer && (!replacement || replacement->SizeBytes() < required)) {
+                                if (replacement) {
+                                    scheduler.DeferOperation([old = std::move(replacement)] {});
                                 }
-                                if (replacement && replacement->SizeBytes() >= required) {
-                                    buffer = replacement.get();
-                                    offset = 0;
-                                    size = required;
-                                    host_lighting_list = true;
-                                    if (list_writer) {
-                                        // The cached culling shader also guards writes with the
-                                        // original descriptor's record count in the first live UD.
-                                        push_data.ud_regs[0] = static_cast<u32>(tiles);
-                                    }
+                                replacement = std::make_unique<VideoCore::Buffer>(
+                                    instance, 0, required, VideoCore::MemoryType::DeviceLocal,
+                                    "DriveClub expanded lighting tile list");
+                                LOG_WARNING(Render_Vulkan,
+                                            "DriveClub culling: resized host tile list {} -> {} bytes ({}x{})",
+                                            size, required, w, h);
+                            }
+                            if (replacement && replacement->Handle() && replacement->SizeBytes() >= required) {
+                                buffer = replacement.get();
+                                offset = 0;
+                                size = required;
+                                host_lighting_list = true;
+                                if (list_writer) {
+                                    // The cached culling shader also guards writes with the
+                                    // original descriptor's record count in the first live UD.
+                                    push_data.ud_regs[0] = static_cast<u32>(tiles);
                                 }
                             }
+                        }
+                        // Empty tiles may exit culling without a store. Clear only the active
+                        // list before its producer, never the reader or unrelated guest padding.
+                        // Runtime tracks transfer -> compute and the following shader read.
+                        if (GraphicsCompat::AndroidBuild && lighting_cull_fix && list_writer &&
+                            desc.is_written && vsharp.GetStride() == LightingDiagnostics::TileBytes &&
+                            required <= size && offset % 4 == 0 && CsRegs().dim_z == 1 &&
+                            CsRegs().dim_x && CsRegs().dim_y) {
+                            runtime.FillBuffer(buffer, offset, required, 0);
                         }
                     }
                 }
@@ -4632,8 +4653,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                         .pushed_limit = push_data.ud_regs[0],
                         .host = host_lighting_list,
                     };
-                    // Observe the frozen constants actually bound to the shader as
-                    // well as the live guest constants used by the existing policy.
+                    // Trace the source of the bound dimensions.
                     // A difference is reported, without changing that policy here.
                     if (const auto* constants_ring = num_ring_stages ? FindRingBinding(stage, 0) : nullptr;
                         constants_ring && constants_ring->size >= 96) {

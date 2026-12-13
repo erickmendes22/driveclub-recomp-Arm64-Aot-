@@ -69,11 +69,10 @@ DESKTOP_DEPENDENCY = re.compile(
     r"ld-linux|libSDL|libX11|libXext|libXrandr|libXfixes|libXcursor|libXinerama|"
     r"libXrender|libXi\.|libxcb|libxkbcommon)", re.IGNORECASE
 )
-TURNIP_ASSET = "assets/drivers/turnip-gen8-v39-patched/driver.zip"
-TURNIP_ZIP_SHA256 = "bd457b30f195cf93a334b5302c221b1b5cb59c79c485935decf95d560a38c8a2"
+TURNIP_ASSET = "assets/drivers/turnip-27-r3/driver.zip"
+TURNIP_ZIP_SHA256 = "3a3da776b614550fe8822363bfe7bacca8bc22a5e743d221c196333a54a07add"
 TURNIP_LIBRARY = "libvulkan_freedreno.so"
-TURNIP_LIBRARY_SHA256 = "2db3c4601bc3f046596f86d9d189cb5cad693812f8c8c55fe1817ec90ea879ac"
-TURNIP_METADATA_SHA256 = "c40a758f839ecc340216ccd631221b57c00a4da5b7d6f2fb6ed60b67c19d1683"
+TURNIP_LIBRARY_SHA256 = "4d09d8615018c431896d192fff3fdd770356626e4e2273451df8829e6f637864"
 AOT_COMPILER = "libbbrecomp.so"
 AOT_COMPILER_SHA256 = "a42fcf9c813a3da652b607c9b49a425e227ac40171842018b19d663c7406c78d"
 AOT_BUNDLE = {"helpers-aarch64.o", "libbbcpu-stub.so", "libm.so", "libclang_rt.builtins-aarch64-android.a"}
@@ -217,25 +216,24 @@ def inspect_elf(data: bytes, name: str, *, android_api_ceiling: int = 30,
 
 
 def audit_turnip(archive: zipfile.ZipFile) -> dict:
-    require(TURNIP_ASSET in archive.namelist(), "APK is missing the bundled Turnip Gen8 V39-patched ZIP")
+    require(TURNIP_ASSET in archive.namelist(), "APK is missing the bundled Turnip v27.0.0-R3 ZIP")
     package_data = archive.read(TURNIP_ASSET)
-    require(len(package_data) == 2705084, "Bundled Turnip ZIP size differs from the exact patched V39 release")
+    require(len(package_data) == 2591380, "Bundled Turnip ZIP size differs from the exact v27.0.0-R3 release")
     require(hashlib.sha256(package_data).hexdigest() == TURNIP_ZIP_SHA256,
-            "Bundled Turnip ZIP SHA-256 differs from the exact patched V39 release")
+            "Bundled Turnip ZIP SHA-256 differs from the exact v27.0.0-R3 release")
     with zipfile.ZipFile(io.BytesIO(package_data)) as package:
         require(sorted(package.namelist()) == [TURNIP_LIBRARY, "meta.json"],
                 "Bundled Turnip ZIP contains unexpected or duplicate entries")
         raw_metadata = package.read("meta.json")
         library = package.read(TURNIP_LIBRARY)
-    require(hashlib.sha256(raw_metadata).hexdigest() == TURNIP_METADATA_SHA256,
-            "Bundled Turnip metadata SHA-256 mismatch")
+    # The exact ZIP digest above also authenticates the metadata.
     metadata = json.loads(raw_metadata)
-    require(metadata.get("schemaVersion") == 1 and metadata.get("name") == "Turnip Gen8 V39-patched"
+    require(metadata.get("schemaVersion") == 1 and metadata.get("name") == "Turnip v27.0.0-R3"
             and metadata.get("libraryName") == TURNIP_LIBRARY and metadata.get("vendor") == "Mesa"
-            and metadata.get("driverVersion") == "Vulkan 1.4.367" and metadata.get("minApi") == 28,
+            and metadata.get("driverVersion") == "Vulkan 1.4.368" and metadata.get("minApi") == 28,
             "Bundled Turnip metadata identifies a different driver")
-    require(len(library) == 8460728 and hashlib.sha256(library).hexdigest() == TURNIP_LIBRARY_SHA256,
-            "Bundled Turnip ELF SHA-256/size mismatch")
+    require(hashlib.sha256(library).hexdigest() == TURNIP_LIBRARY_SHA256,
+            "Bundled Turnip ELF SHA-256 mismatch")
     # The pinned external HAL was built with an API 34 note. It is an asset
     # loaded by AdrenoTools, not an app JNI library linked at the API 30 minimum.
     # Keep the ordinary JNI/library rule strict and check this exact asset separately.

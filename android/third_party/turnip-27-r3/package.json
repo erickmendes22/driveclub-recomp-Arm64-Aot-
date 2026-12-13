@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "id": "turnip-27-r3",
+  "displayName": "Turnip v27.0.0-R3",
+  "repository": "https://github.com/StevenMXZ/Adreno-Tools-Drivers",
+  "releaseUrl": "https://github.com/StevenMXZ/Adreno-Tools-Drivers/releases/tag/v40",
+  "releaseId": 455359046,
+  "releaseTag": "v40",
+  "releasePublishedAt": "2026-11-23T13:20:22Z",
+  "assetId": 783025525,
+  "assetName": "Turnip_v27.0.0-R3.zip",
+  "assetUrl": "https://github.com/StevenMXZ/Adreno-Tools-Drivers/releases/download/v40/Turnip_v27.0.0-R3.zip",
+  "assetSize": 2591380,
+  "assetSha256": "3a3da776b614550fe8822363bfe7bacca8bc22a5e743d221c196333a54a07add",
+  "libraryName": "libvulkan_freedreno.so",
+  "librarySha256": "4d09d8615018c431896d192fff3fdd770356626e4e2273451df8829e6f637864",
+  "mesaVersion": "27.0.0-devel",
+  "vulkanVersion": "1.4.368",
+  "metadataMinApi": 28,
+  "androidBuildApi": 34,
+  "requiredBionicSymbolApi": 30,
+  "elfLoadAlignment": 16384,
+  "needed": [
+    "libhardware.so",
+    "liblog.so",
+    "libnativewindow.so",
+    "libsync.so",
+    "libm.so",
+    "libz.so",
+    "libdl.so",
+    "libc.so"
+  ]
+}

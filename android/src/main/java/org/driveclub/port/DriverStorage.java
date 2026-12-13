@@ -23,7 +23,7 @@ import java.util.stream.Stream;
 
 /** Immutable installations and atomic selection shared by the garage and :runtime process. */
 final class DriverStorage {
-    static final String BUNDLED = "turnip-v39-patched", SYSTEM = "system";
+    static final String BUNDLED = "turnip-27-r3", SYSTEM = "system";
     private static final Object PROCESS_LOCK = new Object();
     // POSIX locks belong to the process: closing ANY descriptor of this inode
     // releases its locks. Never open a second lease-file channel for a held path.
@@ -76,6 +76,7 @@ final class DriverStorage {
         if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) || Files.size(path) > 100)
             throw new IOException("Seleção de driver inválida");
         String value = new String(Files.readAllBytes(path), StandardCharsets.UTF_8).trim();
+        if ("turnip-v39-patched".equals(value)) return BUNDLED;
         if (!choice(value)) throw new IOException("Seleção de driver desconhecida");
         return value;
     }

@@ -45,6 +45,14 @@ public final class DriverManagerTest extends InstrumentationTestCase {
         try { if (context != null) context.clear(); if (sandbox != null) DriverStorage.removeTree(sandbox); }
         finally { super.tearDown(); }
     }
+    public void testBundledDriverUpgrade() throws Exception {
+        Path root = context.getNoBackupFilesDir().toPath().resolve("graphics-drivers");
+        Files.createDirectories(root);
+        Files.write(root.resolve("selection"), "turnip-v39-patched".getBytes(StandardCharsets.UTF_8));
+        assertEquals("turnip-27-r3", store.selected());
+        Files.write(root.resolve("selection"), "system".getBytes(StandardCharsets.UTF_8));
+        assertEquals(DriverManager.SYSTEM, store.selected());
+    }
     private DriverStorage storage() {
         return new DriverStorage(context.getNoBackupFilesDir().toPath().resolve("graphics-drivers"),
                 Build.VERSION.SDK_INT, fallback, null, new HashSet<>(Collections.singletonList("libc.so")));
@@ -80,16 +88,16 @@ public final class DriverManagerTest extends InstrumentationTestCase {
         // Import the real bundled archive through the same URI-facing API. This
         // validates ZIP metadata, GNU-hash/HAL parsing and its packaged dependencies,
         // without loading ARM64 code in the x86_64 launcher emulator.
-        Path realArchive = sandbox.resolve("turnip-v39-patched.zip");
-        try (InputStream input = context.getAssets().open("drivers/turnip-gen8-v39-patched/driver.zip")) {
+        Path realArchive = sandbox.resolve("turnip-27-r3.zip");
+        try (InputStream input = context.getAssets().open("drivers/turnip-27-r3/driver.zip")) {
             Files.copy(input, realArchive);
         }
         DriverManager.Driver real = DriverManager.importDriver(context, Uri.fromFile(realArchive.toFile()), new PortLog(context));
         assertEquals(DriverManager.TURNIP_LABEL, real.name);
         assertEquals("libvulkan_freedreno.so", real.libraryName);
         assertEquals(28, real.minApi); assertTrue(real.imported);
-        assertEquals("bd457b30f195cf93a334b5302c221b1b5cb59c79c485935decf95d560a38c8a2", real.archiveSha256);
-        assertEquals("2db3c4601bc3f046596f86d9d189cb5cad693812f8c8c55fe1817ec90ea879ac", real.librarySha256);
+        assertEquals("3a3da776b614550fe8822363bfe7bacca8bc22a5e743d221c196333a54a07add", real.archiveSha256);
+        assertEquals("4d09d8615018c431896d192fff3fdd770356626e4e2273451df8829e6f637864", real.librarySha256);
         assertEquals(5, DriverManager.list(context).size());
         assertEquals("Importing the included ZIP also leaves selection untouched", driver.id, DriverManager.selected(context));
         if (!BuildConfig.GAME_RUNTIME) assertFalse(real.available);

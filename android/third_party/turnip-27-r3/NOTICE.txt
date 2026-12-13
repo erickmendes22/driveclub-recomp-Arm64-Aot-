@@ -1,0 +1,32 @@
+Turnip v27.0.0-R3 — bundled upstream binary
+================================================
+
+Publisher: StevenMXZ
+Release: https://github.com/StevenMXZ/Adreno-Tools-Drivers/releases/tag/v40
+Original asset: Turnip_v27.0.0-R3.zip (asset 783025525)
+SHA-256: 3a3da776b614550fe8822363bfe7bacca8bc22a5e743d221c196333a54a07add
+
+The original ZIP is bundled unchanged as driver.zip. Its meta.json names the
+driver "Turnip v27.0.0-R3". Mesa sources and notices are available at
+https://gitlab.freedesktop.org/mesa/mesa and in the bundled license files.
+The publisher's release and patches are available at
+https://github.com/StevenMXZ/Adreno-Tools-Drivers/releases/tag/v40
+https://github.com/StevenMXZ/Adreno-Tools-Drivers/tree/A8xx/patches
+That repository provides GPL version 3 in its LICENSE; a verbatim copy is
+included as LICENSE-Driver-Recipes-GPL-3.0.txt. Its recipes fetch Mesa main
+unless a commit is provided. The release does not record a complete applied
+patch/build manifest, so this project pins the released binary by hash rather
+than claiming that the current recipes reproduce it byte for byte.
+
+LICENSE-LLVM.txt preserves the LLVM/libc++
+license and exceptions. Other Android system libraries remain supplied by
+the device, including libhardware, libsync and libnativewindow.
+
+Compatibility metadata: meta.json says minApi 28; the ELF Android ABI note
+says API 34, and strong C11-thread imports require LIBC_R (API 30). Device
+support must be established by loading the driver and checking its Vulkan
+identity/features. The driver exposes the Android Vulkan HAL HMI entry and
+needs AdrenoTools integration; it is not a standalone libvulkan loader.
+
+Sources and hashes are also recorded in provenance.json. No game support or
+performance guarantee is implied by bundling this driver.

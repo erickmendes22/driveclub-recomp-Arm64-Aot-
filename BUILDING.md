@@ -218,7 +218,7 @@ To record a new profile after the code has changed a lot: build with `BB_PGO=gen
 The Android 0.14 target integrates the local preparer, Driveclub loader/HLE, FEXCore,
 the existing shadPS4-based renderer, local FPKG installation, Vulkan driver selection
 and ZIP import, and analogue touch controls. It targets `arm64-v8a`, Android 11/API 30
-or later, using Bionic throughout. It includes the bundled Turnip Gen8 V39-patched
+or later, using Bionic throughout. It includes the bundled Turnip v27.0.0-R3
 driver, performance settings and a HUD driven by real Vulkan presentation events.
 Per-version package audits, native execution and Android integration results are
 recorded below.
@@ -278,7 +278,7 @@ libraries. `build-pkg.sh` creates
 it into `libdriveclub_pkg.so` through JNI. No extractor executable is launched on
 Android. `fetch-turnip.py` verifies the exact upstream ZIP and stages it under
 `out/android-driver/assets/`; an offline copy can be supplied with
-`--archive /path/to/Turnip_Gen8_V39_Patched.zip` and undergoes the same checks.
+`--archive /path/to/Turnip_v27.0.0-R3.zip` and undergoes the same checks.
 Gradle compiles and packages the launcher, runtime, FEX, installer and driver
 loader. No game files are needed to build the APK. Install it with
 `cd android && ./gradlew installDebug` or `adb install -r` using the APK path above.
@@ -371,7 +371,7 @@ are supported within the integration's size limits.
 
 ### Graphics selection and controls
 
-The ARM64 build defaults to **Turnip Gen8 V39-patched**. In **Sistema → Processador
+The ARM64 build defaults to **Turnip v27.0.0-R3**. In **Sistema → Processador
 gráfico → Selecionar driver**, select the bundled Turnip, **Driver do sistema** or
 an imported driver. **Adicionar driver (.zip)** opens Android's file picker for a
 local driver package. After import, inspect the driver details and use **Usar
@@ -382,8 +382,8 @@ choice. Files used by a loaded driver remain available until the processes that
 loaded it exit. The x86_64 launcher test build uses the system driver and cannot
 activate ARM64 custom drivers.
 
-The app bundles the exact `Turnip_Gen8_V39_Patched.zip` release asset as
-`assets/drivers/turnip-gen8-v39-patched/driver.zip`, verifies its SHA-256, and loads
+The app bundles the exact `Turnip_v27.0.0-R3.zip` release asset as
+`assets/drivers/turnip-27-r3/driver.zip`, verifies its SHA-256, and loads
 the `libvulkan_freedreno.so` HAL through the pinned AdrenoTools integration. The
 launcher probe and game renderer use the selected loader, including direct Vulkan
 calls. A failed activation reports the error and preserves the saved selection,

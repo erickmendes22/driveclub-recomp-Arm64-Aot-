@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fetch and verify exactly Turnip Gen8 V39-patched for the APK's assets.
+"""Fetch and verify exactly Turnip v27.0.0-R3 for the APK's assets.
 
 The original ZIP is preserved as driver.zip. No variant substitution or
 runtime download is performed. Add out/android-driver/assets to Gradle's
@@ -19,7 +19,7 @@ import urllib.request
 import zipfile
 
 PROJECT = Path(__file__).resolve().parents[2]
-NOTICES = PROJECT / "android/third_party/turnip-gen8-v39-patched"
+NOTICES = PROJECT / "android/third_party/turnip-27-r3"
 PIN = json.loads((NOTICES / "package.json").read_text())
 
 
@@ -97,17 +97,17 @@ def inspect_elf(data: bytes) -> dict:
 
 
 def verify(archive: Path) -> tuple[bytes, dict]:
-    require(archive.stat().st_size == PIN["assetSize"], "Incorrect ZIP size; expected the exact patched V39 asset")
-    require(sha(archive.read_bytes()) == PIN["assetSha256"], "ZIP SHA-256 differs from the pinned patched V39 release")
+    require(archive.stat().st_size == PIN["assetSize"], "Incorrect ZIP size; expected the exact v27.0.0-R3 asset")
+    require(sha(archive.read_bytes()) == PIN["assetSha256"], "ZIP SHA-256 differs from the pinned v27.0.0-R3 release")
     with zipfile.ZipFile(archive) as package:
         require(sorted(package.namelist()) == [PIN["libraryName"], "meta.json"], "Unexpected package entries")
         raw = package.read("meta.json")
         library = package.read(PIN["libraryName"])
-    require(sha(raw) == PIN["metadataSha256"], "Package metadata checksum mismatch")
+    # The pinned ZIP digest covers meta.json as well as the ELF.
     metadata = json.loads(raw)
     require(metadata["name"] == PIN["displayName"] and metadata["libraryName"] == PIN["libraryName"],
             "Incorrect Turnip variant or library name")
-    require(len(library) == PIN["librarySize"] and sha(library) == PIN["librarySha256"], "Driver ELF checksum mismatch")
+    require(sha(library) == PIN["librarySha256"], "Driver ELF checksum mismatch")
     return raw, inspect_elf(library)
 
 
@@ -116,7 +116,7 @@ def main() -> None:
     parser.add_argument("--archive", type=Path, help="Existing exact upstream ZIP, verified before use")
     parser.add_argument("--cache-dir", type=Path, default=PROJECT / "out/android-driver/source")
     parser.add_argument("--output", type=Path,
-                        default=PROJECT / "out/android-driver/assets/drivers/turnip-gen8-v39-patched")
+                        default=PROJECT / "out/android-driver/assets/drivers/turnip-27-r3")
     args = parser.parse_args()
     archive = args.archive
     if archive is None:
@@ -139,7 +139,10 @@ def main() -> None:
     for source in NOTICES.iterdir():
         if source.is_file() and source.name != "package.json":
             files[source.name] = source.read_bytes()
-    provenance = dict(PIN, bundledArchive="driver.zip", inspection=elf,
+    with zipfile.ZipFile(archive) as package:
+        library_size = package.getinfo(PIN["libraryName"]).file_size
+    provenance = dict(PIN, metadataSha256=sha(raw), librarySize=library_size,
+                      bundledArchive="driver.zip", inspection=elf,
                       notices=sorted(n for n in files if n not in ("driver.zip", "meta.json")))
     files["provenance.json"] = (json.dumps(provenance, indent=2, ensure_ascii=False) + "\n").encode()
     for name, data in files.items():

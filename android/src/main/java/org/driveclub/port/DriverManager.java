@@ -27,11 +27,11 @@ import org.json.JSONObject;
 /** Bundled and user-imported drivers, configured through the same Vulkan dispatch in each process. */
 final class DriverManager {
     static final String TURNIP = DriverStorage.BUNDLED, SYSTEM = DriverStorage.SYSTEM;
-    static final String TURNIP_LABEL = "Turnip Gen8 V39-patched";
-    private static final String ASSET = "drivers/turnip-gen8-v39-patched/driver.zip";
+    static final String TURNIP_LABEL = "Turnip v27.0.0-R3";
+    private static final String ASSET = "drivers/turnip-27-r3/driver.zip";
     private static final String LIBRARY = "libvulkan_freedreno.so";
-    private static final String ZIP_SHA = "bd457b30f195cf93a334b5302c221b1b5cb59c79c485935decf95d560a38c8a2";
-    private static final String LIBRARY_SHA = "2db3c4601bc3f046596f86d9d189cb5cad693812f8c8c55fe1817ec90ea879ac";
+    private static final String ZIP_SHA = "3a3da776b614550fe8822363bfe7bacca8bc22a5e743d221c196333a54a07add";
+    private static final String LIBRARY_SHA = "4d09d8615018c431896d192fff3fdd770356626e4e2273451df8829e6f637864";
     // Native handles are retained by vulkan_driver.cpp. Keep their packaged dependencies
     // for the same process lifetime, including a failed native initialization attempt.
     private static final Map<Path, DriverStorage.Lease> loadedDrivers = new HashMap<>();
@@ -102,7 +102,7 @@ final class DriverManager {
     }
     static List<Driver> list(Context context) throws IOException {
         List<Driver> result = new ArrayList<>();
-        result.add(new Driver(TURNIP, TURNIP_LABEL, context.getString(R.string.driver_bundled), "StevenMXZ", "V39-patched",
+        result.add(new Driver(TURNIP, TURNIP_LABEL, context.getString(R.string.driver_bundled), "StevenMXZ", "v27.0.0-R3",
                 LIBRARY, ZIP_SHA, LIBRARY_SHA, 28, false, ""));
         result.add(new Driver(SYSTEM, context.getString(R.string.system_driver), context.getString(R.string.driver_device), "", "", "", "", "", 0, false, ""));
         List<Driver> imported = new ArrayList<>();
@@ -221,7 +221,7 @@ final class DriverManager {
 
     static synchronized Path bundledDirectory(Context context, PortLog log) throws IOException {
         Path parent = Files.createDirectories(context.getNoBackupFilesDir().toPath().resolve("graphics-drivers"));
-        Path target = parent.resolve("turnip-v39-" + ZIP_SHA.substring(0, 16));
+        Path target = parent.resolve("turnip-27-r3-" + ZIP_SHA.substring(0, 16));
         return DriverStorage.withInstallLock(parent, () -> {
             Path existing = target.resolve(LIBRARY);
             if (Files.isRegularFile(existing) && LIBRARY_SHA.equals(hash(existing))) return target;
@@ -244,7 +244,7 @@ final class DriverManager {
                         meta = new JSONObject(new String(text.toByteArray(), java.nio.charset.StandardCharsets.UTF_8));
                     }
                     if (!TURNIP_LABEL.equals(meta.getString("name")) || !LIBRARY.equals(meta.getString("libraryName")))
-                        throw new IOException("O pacote não é o Turnip Gen8 V39-patched esperado");
+                        throw new IOException("O pacote não é o Turnip v27.0.0-R3 esperado");
                     try (InputStream input = zip.getInputStream(binary); OutputStream output = Files.newOutputStream(stage.resolve(LIBRARY))) {
                         copy(input, output);
                     }

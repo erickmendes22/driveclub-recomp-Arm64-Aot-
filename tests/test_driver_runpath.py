@@ -192,8 +192,8 @@ def main():
                 data = archive.read(metadata["libraryName"])
             # The pinned bundled library exports the HAL and has these needed
             # entries in this order. Keep the exact test pinned as well.
-            if hashlib.sha256(data).hexdigest() != "2db3c4601bc3f046596f86d9d189cb5cad693812f8c8c55fe1817ec90ea879ac":
-                parser.error("--driver-zip expects the pinned Turnip Gen8 V39-patched archive")
+            if hashlib.sha256(data).hexdigest() != "4d09d8615018c431896d192fff3fdd770356626e4e2273451df8829e6f637864":
+                parser.error("--driver-zip expects the pinned Turnip v27.0.0-R3 archive")
             case("real-turnip.so", data, needed=("libhardware.so", "liblog.so", "libnativewindow.so", "libsync.so",
                                                 "libm.so", "libz.so", "libdl.so", "libc.so"), soname="libvulkan_freedreno.so")
         (work / "cases.tsv").write_text("\n".join(cases) + "\n")

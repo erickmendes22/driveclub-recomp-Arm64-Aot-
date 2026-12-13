@@ -144,7 +144,7 @@ adb exec-out screencap -p > out/launcher-preview/sistema.png
 phase 'Checking custom Vulkan driver selection and the ZIP picker'
 scroll_to 'Selecionar driver' tap
 node 'Drivers Vulkan'
-grep -Fq 'Turnip Gen8 V39-patched' /tmp/launcher-window.xml
+grep -Fq 'Turnip v27.0.0-R3' /tmp/launcher-window.xml
 grep -Fq 'Driver do sistema' /tmp/launcher-window.xml
 adb exec-out screencap -p >out/launcher-preview/drivers-instalados.png
 node 'Fechar' tap

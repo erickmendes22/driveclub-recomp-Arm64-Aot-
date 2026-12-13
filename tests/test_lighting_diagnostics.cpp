@@ -24,6 +24,17 @@ struct FakeStaging {
 };
 
 int main() {
+    std::array<std::uint32_t, 24> snapshot{};
+    snapshot[22] = 960;
+    snapshot[23] = 540;
+    auto live = snapshot;
+    live[22] = live[23] = 256;
+    assert(ReadGrid(snapshot.data(), sizeof(snapshot)).Bytes() == 204000);
+    assert(ReadGrid(live.data(), sizeof(live)).Bytes() == 25600);
+    assert(ReadGrid(snapshot.data(), 95).Bytes() == 0);
+    assert(ReadGrid(nullptr, 96).Bytes() == 0);
+    static_assert(Grid{640, 360}.Bytes() == 92000);
+    static_assert(Grid{8193, 720}.Bytes() == 0);
     Budget<24> budget;
     std::uint64_t observation{};
     const Key reflection{0xbfce517c, 5, 256, 256}, scene{0xbfce517c, 5, 1280, 720};

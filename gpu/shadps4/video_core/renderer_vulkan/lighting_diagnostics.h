@@ -16,6 +16,25 @@ inline constexpr std::uint64_t MaxCaptureBytes = 1u << 20;
 inline constexpr std::uint32_t TileBytes = 100;
 inline constexpr std::uint32_t TileCapacity = 24;
 
+// Read the same constant snapshot that is submitted to the compute shader.
+struct Grid {
+    std::uint32_t width{}, height{};
+    constexpr std::uint64_t Tiles() const {
+        if (!width || !height || width > 8192 || height > 8192) return 0;
+        return ((width + 15) / 16) * ((height + 15) / 16);
+    }
+    constexpr std::uint64_t Bytes() const { return Tiles() * TileBytes; }
+};
+
+inline Grid ReadGrid(const void* constants, std::uint64_t bytes) {
+    if (!constants || bytes < 24 * sizeof(std::uint32_t)) return {};
+    const auto* data = static_cast<const std::uint8_t*>(constants);
+    Grid grid;
+    std::memcpy(&grid.width, data + 22 * sizeof(std::uint32_t), sizeof(grid.width));
+    std::memcpy(&grid.height, data + 23 * sizeof(std::uint32_t), sizeof(grid.height));
+    return grid;
+}
+
 struct Key {
     std::uint64_t shader{};
     std::uint32_t slot{}, width{}, height{};
