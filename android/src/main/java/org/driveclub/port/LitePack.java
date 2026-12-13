@@ -121,8 +121,9 @@ final class LitePack {
 
     static int prepare(Context c,int mode,PortLog log) {
         if (mode < 9) return mode;
+        boolean preferNpu = mode % 2 == 0;
         try {
-            Path dir = Files.createDirectories(root(c).resolve(mode == 10 && ready(c) ? "qnn" : "gpu"));
+            Path dir = Files.createDirectories(root(c).resolve(preferNpu && ready(c) ? "qnn" : "gpu"));
             Files.createDirectories(dir.resolve("cache720"));
             Path shaders=Files.createDirectories(dir.resolve("fsr412_lite"));
             String[] names=c.getAssets().list("fsr412_lite");
@@ -133,14 +134,14 @@ final class LitePack {
                 }
             }
             android.system.Os.setenv("DC_LITE_DIR",dir.toString(),true);
-            if (mode==10 && dir.endsWith("gpu")) {
+            if (preferNpu && dir.endsWith("gpu")) {
                 log.write("FSR","QAIRT ausente · usando Lite GPU");
-                return 9;
+                return mode - 1;
             }
             return mode;
         } catch (Exception e) {
             log.write("FSR","Fallback FSR 3.1 · "+e);
-            return 6;
+            return 6 + PerformanceSettings.RenderOptions.litePreset(mode);
         }
     }
 }

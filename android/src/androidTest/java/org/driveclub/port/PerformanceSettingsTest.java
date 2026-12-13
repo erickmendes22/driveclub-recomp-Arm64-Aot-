@@ -283,10 +283,20 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
             assertEquals("FSR 3.1 · Equilibrado", gsr.getItemAtPosition(3).toString());
             assertEquals("FSR 3.1 · Desempenho", gsr.getItemAtPosition(4).toString());
             assertEquals("FSR 4.1.2 Lite · GPU · 720p", gsr.getItemAtPosition(5).toString());
-            assertEquals("FSR 4.1.2 Lite · NPU → GPU · 720p", gsr.getItemAtPosition(6).toString());
+            assertEquals("FSR 4.1.2 Lite · NPU · 720p", gsr.getItemAtPosition(6).toString());
             for (int position : new int[]{5, 6}) {
                 output.setSelection(1);
                 gsr.getOnItemSelectedListener().onItemSelected(gsr, null, position, position);
+                Spinner preset = findDescription(root, "FSR 4.1.2 Lite");
+                assertEquals(View.VISIBLE, preset.getVisibility());
+                assertEquals(3, preset.getCount());
+                for (int i = 0; i < 3; i++) {
+                    preset.setSelection(i);
+                    int mode = PerformanceSettings.RenderOptions.fsrModeForSelection(position, preset.getSelectedItemPosition());
+                    assertEquals(position + 4 + i * 2, mode);
+                    assertEquals(i, PerformanceSettings.RenderOptions.litePreset(mode));
+                    assertEquals(position, PerformanceSettings.RenderOptions.fsrSelection(mode));
+                }
                 assertFalse(output.isEnabled());
                 assertEquals(720, PerformanceSettings.OUTPUT_HEIGHTS[output.getSelectedItemPosition()]);
                 assertEquals(position, PerformanceSettings.RenderOptions.fsrSelection(

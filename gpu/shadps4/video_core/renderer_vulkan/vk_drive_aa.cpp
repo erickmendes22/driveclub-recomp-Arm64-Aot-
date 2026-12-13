@@ -775,7 +775,12 @@ bool DriveAA::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool dlss) {
          vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled |
              vk::ImageUsageFlagBits::eTransferSrc,
          ow, oh);
-    if (dlss) {
+    bool need_raw = dlss;
+#ifdef __ANDROID__
+    if (const char* mode = std::getenv("DC_LITE"); mode && std::string_view(mode) != "off")
+        need_raw = true;
+#endif
+    if (need_raw) {
         make(raw_image, raw_view, vk::Format::eR16G16B16A16Sfloat,
              vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled, ow, oh);
     }
@@ -1230,7 +1235,12 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
     // DLSS ignores its sharpness since 2.5.1: RCAS sharpens its result afterwards (FSR has its own).
     // Always route DLSS through raw_image so sharpen_pipeline sanitizes and clamps its output.
     const bool dlss_sanitize = dlss && raw_image;
-    if (dlss_sanitize) {
+    bool clip_lite = false;
+#ifdef __ANDROID__
+    if (!lite) lite = std::make_unique<Lite>(instance, scheduler);
+    clip_lite = raw_image && lite->context && !lite->failed;
+#endif
+    if (dlss_sanitize || clip_lite) {
         barrier(vk::Image(raw_image), vk::ImageLayout::eUndefined, all, vk::AccessFlagBits2::eNone,
                 all, rw);
     }
@@ -1239,13 +1249,13 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
                            ? -1.0f
                            : 1.0f;
 #ifdef __ANDROID__
-    if (!lite) lite = std::make_unique<Lite>(instance, scheduler);
-    if (lite->record(cmdbuf, color.GetImage(), color_view, color_format,
+    if (clip_lite && lite->record(cmdbuf, color.GetImage(), color_view, color_format,
                      depth.GetImage(), depth_view, depth_format, vk::Image(motion_image),
-                     *motion_view, vk::Image(result_image), *result_view, w, h, ow, oh,
+                     *motion_view, vk::Image(raw_image), *raw_view, w, h, ow, oh,
                      sign * frame_jitter[0], sign * frame_jitter[1], reset, sharpness)) {
         dispatched = true;
-    } else
+    } else { clip_lite = false; }
+    if (!dispatched)
 #endif
     if (dlss) {
         bool ok = true;
@@ -1466,7 +1476,7 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
     last_run = std::chrono::steady_clock::now();
     BbSettings::Get().aa_running = true;
 
-    if (dlss_sanitize) {
+    if (dlss_sanitize || clip_lite) {
         barrier(vk::Image(raw_image), vk::ImageLayout::eGeneral, all, rw,
                 vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
         const vk::DescriptorImageInfo raw_info{.imageView = *raw_view,
@@ -1476,7 +1486,7 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
         const vk::DescriptorImageInfo input_color_info{.imageView = color_view,
                                                        .imageLayout = vk::ImageLayout::eGeneral};
         const vk::DescriptorImageInfo gbuffer_desc_info{
-            .imageView = gbuffer_view ? gbuffer_view : color_view,
+            .imageView = clip_lite ? *motion_view : (gbuffer_view ? gbuffer_view : color_view),
             .imageLayout = vk::ImageLayout::eGeneral,
         };
         const std::array<vk::WriteDescriptorSet, 4> writes = {{
@@ -1505,9 +1515,9 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
             float jitter_y;
         } sharpen_push{
             .strength = active_sharpness,
-            .pad = 0.0f,
-            .jitter_x = frame_jitter[0],
-            .jitter_y = frame_jitter[1],
+            .pad = clip_lite ? 1.0f : 0.0f,
+            .jitter_x = (clip_lite ? sign : 1.0f) * frame_jitter[0],
+            .jitter_y = (clip_lite ? sign : 1.0f) * frame_jitter[1],
         };
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *sharpen_pipeline);
         cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *sharpen_pipeline_layout, 0, writes);

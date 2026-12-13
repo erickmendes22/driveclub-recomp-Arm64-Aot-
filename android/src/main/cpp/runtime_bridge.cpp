@@ -51,7 +51,7 @@ jmethodID apply_screenshot_policy;
 int configure_performance(const std::string& prepared, jint fsr_mode) {
     static constexpr jint fsr_native_aa = 5;
     static constexpr const char* scales[] = {"native", "native", "quality", "balanced", "performance"};
-    if (fsr_mode < 0 || fsr_mode > 10) return EINVAL;
+    if (fsr_mode < 0 || fsr_mode > 14) return EINVAL;
     // Map retired GSR mode IDs before configuring the native renderer.
     if (fsr_mode > 0 && fsr_mode < fsr_native_aa) fsr_mode += fsr_native_aa - 1;
     const std::string path = prepared + "/work/prep/android-options.txt";
@@ -69,14 +69,14 @@ int configure_performance(const std::string& prepared, jint fsr_mode) {
         fsr_mode = 0;
     }
     const bool lite = fsr_mode >= 9 && options.output_height == 720;
-    if (setenv("DC_LITE", lite ? (fsr_mode == 10 ? "npu" : "gpu") : "off", 1)) return errno;
-    if (fsr_mode >= 9) fsr_mode = 6; // FSR quality input, 720p output, same FSR 3.1 fallback.
+    if (setenv("DC_LITE", lite ? (fsr_mode % 2 == 0 ? "npu" : "gpu") : "off", 1)) return errno;
+    if (fsr_mode >= 9) fsr_mode = 6 + (fsr_mode - 9) / 2; // Match the selected scale even on fallback.
     const char* temporal = fsr_mode == 0 ? "off" : "fsr3";
     const int scale = fsr_mode == 0 ? 0 : fsr_mode - fsr_native_aa + 1;
     if (setenv("BB_AA", temporal, 1) ||
         setenv("BB_AA_SCALE", scales[scale], 1) ||
         setenv("BB_UPSCALER", "none", 1) || setenv("BB_FRAME_GEN", "off", 1)) return errno;
-    std::printf("GPU_TEMPORAL backend=%s mode=%s\n", temporal, fsr_mode ? scales[scale] : "off");
+    std::printf("GPU_TEMPORAL backend=%s mode=%s\n", lite ? "lite720" : temporal, fsr_mode ? scales[scale] : "off");
 #ifdef DRIVECLUB_ANDROID_AOT
     const auto effects = std::to_string(options.graphics_patches);
     const int flags = (options.disable_motion_blur ? 1 : 0) |

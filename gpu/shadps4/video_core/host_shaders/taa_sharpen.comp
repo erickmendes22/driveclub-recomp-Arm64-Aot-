@@ -53,6 +53,29 @@ void main() {
     float amount = clamp(strength, 0.0, 2.0);
 
 #ifdef HALF_INPUT
+    // Lite: reject history outside the current jitter-corrected footprint.
+    // Keep detail inside the envelope. Motion controls only the safety margin.
+    if (pad > 0.5) {
+        ivec2 sz = textureSize(gbuffer_tex, 0); // Lite binds render-resolution motion
+        vec2 q = (vec2(p) + 0.5) * vec2(sz) / vec2(imageSize(result_img)) - 0.5 + jitter;
+        ivec2 hi = min(sz, textureSize(input_color_tex, 0)) - 1;
+        ivec2 a = clamp(ivec2(floor(q)), ivec2(0), hi);
+        ivec2 b = clamp(ivec2(floor(q)) + 1, ivec2(0), hi);
+        vec3 c0 = texelFetch(input_color_tex, a, 0).rgb;
+        vec3 c1 = texelFetch(input_color_tex, ivec2(b.x,a.y), 0).rgb;
+        vec3 c2 = texelFetch(input_color_tex, ivec2(a.x,b.y), 0).rgb;
+        vec3 c3 = texelFetch(input_color_tex, b, 0).rgb;
+        vec3 lo = min(min(c0,c1), min(c2,c3));
+        vec3 topColor = max(max(c0,c1), max(c2,c3));
+        vec2 mv = texelFetch(gbuffer_tex, clamp(ivec2(floor(q+0.5)), ivec2(0), hi), 0).xy;
+        float moving = smoothstep(0.5, 6.0, length(mv));
+        vec3 margin = 0.001 + mix(0.22,0.04,moving) * (topColor-lo) + 0.015*topColor;
+        vec3 clipped = clamp(center, lo-margin, topColor+margin);
+        vec3 color = mix(center, clipped, mix(0.55,1.0,moving));
+        if (any(isnan(color)) || any(isinf(color))) color = center;
+        imageStore(result_img, p, vec4(clamp(color, vec3(0), max_float), 1));
+        return;
+    }
     vec3 left   = loadColor(p + ivec2(-1,  0));
     vec3 right  = loadColor(p + ivec2( 1,  0));
     vec3 top    = loadColor(p + ivec2( 0, -1));

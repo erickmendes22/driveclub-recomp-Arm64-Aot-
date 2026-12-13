@@ -201,13 +201,23 @@ final class PerformanceSettings {
         static final int FSR_NATIVE_AA = 5, FSR_PERFORMANCE = 8, LITE_GPU = 9, LITE_NPU = 10;
 
         static int canonicalFsrMode(int mode) {
-            if (mode < 0 || mode > LITE_NPU) throw new IllegalArgumentException("Modo de reconstrução inválido");
+            if (mode < 0 || mode > 14) throw new IllegalArgumentException("Modo de reconstrução inválido");
             return mode > 0 && mode < FSR_NATIVE_AA ? mode + FSR_NATIVE_AA - 1 : mode;
         }
 
         static int fsrSelection(int mode) {
             int canonical = canonicalFsrMode(mode);
+            if (canonical >= LITE_GPU) return 5 + (canonical - LITE_GPU) % 2;
             return canonical == 0 ? 0 : canonical - FSR_NATIVE_AA + 1;
+        }
+
+        static int litePreset(int mode) {
+            return mode < LITE_GPU ? 0 : (mode - LITE_GPU) / 2;
+        }
+
+        static int fsrModeForSelection(int position, int preset) {
+            if (preset < 0 || preset > 2) throw new IllegalArgumentException("Lite preset");
+            return fsrModeForSelection(position) + (position >= 5 ? 2 * preset : 0);
         }
 
         static int fsrModeForSelection(int position) {
@@ -258,7 +268,7 @@ final class PerformanceSettings {
                 labels[i + 1] = context.getString(R.string.fsr_option, "FSR 3.1", preset);
             }
             labels[5] = "FSR 4.1.2 Lite · GPU · 720p";
-            labels[6] = "FSR 4.1.2 Lite · NPU → GPU · 720p";
+            labels[6] = "FSR 4.1.2 Lite · NPU · 720p";
             return labels;
         }
 
@@ -274,7 +284,7 @@ final class PerformanceSettings {
         try {
             String value = new String(renderOptionsFile(context).readFully(), StandardCharsets.US_ASCII);
             boolean legacyMode = value.startsWith("fsr31:");
-            if (value.matches("(?:fsr31:[01]:[0-5]|temp2:[01]:[0-9a])(:[01](:[01](:[01]:[01](:[01](:[0-9a-f])?)?)?)?)?"))
+            if (value.matches("(?:fsr31:[01]:[0-5]|temp2:[01]:[0-9a-e])(:[01](:[01](:[01]:[01](:[01](:[0-9a-f])?)?)?)?)?"))
                 return new RenderOptions(value.charAt(6) == '1',
                         legacyMode ? Math.min(value.charAt(8) - '0', 4)
                                 : Character.digit(value.charAt(8),16),

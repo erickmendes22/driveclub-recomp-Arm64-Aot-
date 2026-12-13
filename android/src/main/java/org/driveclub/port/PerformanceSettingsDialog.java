@@ -77,12 +77,18 @@ final class PerformanceSettingsDialog {
         label(form, activity.getString(R.string.temporal_reconstruction), true);
         Spinner fsr = spinner(form, PerformanceSettings.RenderOptions.fsrLabels(activity), PerformanceSettings.RenderOptions.fsrSelection(render.fsrMode),
                 activity.getString(R.string.select_fsr));
+        Spinner preset = spinner(form, new String[]{
+                activity.getString(R.string.available_fsr_quality) + " · 856 × 480",
+                activity.getString(R.string.available_fsr_balanced) + " · 752 × 424",
+                activity.getString(R.string.available_fsr_performance) + " · 640 × 360"},
+                PerformanceSettings.RenderOptions.litePreset(render.fsrMode), "FSR 4.1.2 Lite");
+        ((View) preset.getParent()).setVisibility(render.fsrMode >= 9 ? View.VISIBLE : View.GONE);
         label(form, activity.getString(R.string.fsr_hint), false);
 
-        label(form, activity.getString(R.string.internal_resolution), true);
+        TextView internalTitle = label(form, activity.getString(R.string.internal_resolution), true);
         Spinner internal = resolution(form, PerformanceSettings.INTERNAL_HEIGHTS, current.internalHeight,
                 activity.getString(R.string.select_internal));
-        label(form, activity.getString(R.string.internal_hint), false);
+        TextView internalHint = label(form, activity.getString(R.string.internal_hint), false);
         label(form, activity.getString(R.string.game_output), true);
         Spinner output = resolution(form, PerformanceSettings.OUTPUT_HEIGHTS, current.outputHeight,
                 activity.getString(R.string.select_output));
@@ -102,13 +108,18 @@ final class PerformanceSettingsDialog {
         pack.setText(LitePack.ready(activity) ? "NPU · QAIRT 2.48.40 ✓" : "NPU · Download QAIRT (43 MB)");
         pack.setOnClickListener(v -> LitePack.request(activity, pack));
         form.addView(pack);
-        pack.setVisibility(render.fsrMode == PerformanceSettings.RenderOptions.LITE_NPU ? View.VISIBLE : View.GONE);
+        pack.setVisibility(PerformanceSettings.RenderOptions.fsrSelection(render.fsrMode) == 6 ? View.VISIBLE : View.GONE);
         internal.setEnabled(!render.fsrScalesScene());
         fsr.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
                 int selected = PerformanceSettings.RenderOptions.fsrModeForSelection(position);
                 boolean lite = selected >= PerformanceSettings.RenderOptions.LITE_GPU;
                 pack.setVisibility(selected == PerformanceSettings.RenderOptions.LITE_NPU ? View.VISIBLE : View.GONE);
+                ((View) preset.getParent()).setVisibility(lite ? View.VISIBLE : View.GONE);
+                int visibility = lite ? View.GONE : View.VISIBLE;
+                internalTitle.setVisibility(visibility);
+                internalHint.setVisibility(visibility);
+                ((View) internal.getParent()).setVisibility(visibility);
                 if (lite) output.setSelection(0);
                 output.setEnabled(!lite);
                 internal.setEnabled(!PerformanceSettings.RenderOptions.fsrScalesScene(selected));
@@ -118,7 +129,7 @@ final class PerformanceSettingsDialog {
         return new AlertDialog.Builder(activity).setTitle(R.string.graphics).setView(scroll)
                 .setNegativeButton(R.string.cancel, null)
                 .setPositiveButton(R.string.apply, (dialog, which) -> {
-                    int fsrMode = PerformanceSettings.RenderOptions.fsrModeForSelection(fsr.getSelectedItemPosition());
+                    int fsrMode = PerformanceSettings.RenderOptions.fsrModeForSelection(fsr.getSelectedItemPosition(), Math.max(0, preset.getSelectedItemPosition()));
                     try {
                         PerformanceSettings.saveRenderOptions(activity,
                                 new PerformanceSettings.RenderOptions(vrs.isChecked(), fsrMode,

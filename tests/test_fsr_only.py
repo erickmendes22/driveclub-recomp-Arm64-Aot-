@@ -20,7 +20,10 @@ assert "options.output_height == 720" in bridge
 assert '"GSR 2", preset' not in settings
 assert "this.fsrMode = canonicalFsrMode(fsrMode)" in settings
 assert "fsrSelection(render.fsrMode)" in dialog
-assert "fsrModeForSelection(fsr.getSelectedItemPosition())" in dialog
+assert "fsrModeForSelection(fsr.getSelectedItemPosition()," in dialog
+assert "preset.getSelectedItemPosition()" in dialog
+assert "6 + (fsr_mode - 9) / 2" in bridge
+assert "fsr_mode % 2 == 0" in bridge
 assert 'fsr_mode == 0 ? "off" : "fsr3"' in bridge
 assert "fsr_mode += fsr_native_aa - 1" in bridge
 assert "options.disable_motion_blur" in bridge
