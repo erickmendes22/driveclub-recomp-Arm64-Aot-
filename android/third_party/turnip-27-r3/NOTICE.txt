@@ -23,7 +23,7 @@ license and exceptions. Other Android system libraries remain supplied by
 the device, including libhardware, libsync and libnativewindow.
 
 Compatibility metadata: meta.json says minApi 28; the ELF Android ABI note
-says API 34, and strong C11-thread imports require LIBC_R (API 30). Device
+says API 36, and strong C11-thread imports require LIBC_R (API 30). Device
 support must be established by loading the driver and checking its Vulkan
 identity/features. The driver exposes the Android Vulkan HAL HMI entry and
 needs AdrenoTools integration; it is not a standalone libvulkan loader.

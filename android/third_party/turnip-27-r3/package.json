@@ -17,7 +17,7 @@
   "mesaVersion": "27.0.0-devel",
   "vulkanVersion": "1.4.368",
   "metadataMinApi": 28,
-  "androidBuildApi": 34,
+  "androidBuildApi": 36,
   "requiredBionicSymbolApi": 30,
   "elfLoadAlignment": 16384,
   "needed": [

@@ -78,7 +78,7 @@ def inspect_elf(data: bytes) -> dict:
             at += (descsz + 3) & ~3
             if owner == b"Android" and typ == 1:
                 api = struct.unpack_from("<I", desc)[0]
-    require(api == PIN["androidBuildApi"], "Unexpected Android ABI note")
+    require(api == PIN["androidBuildApi"], f"Unexpected Android ABI note: {api}")
     sections = [struct.unpack_from("<IIQQQQIIQQ", data, shoff + i * shsize) for i in range(shnum)]
     exports = set()
     for s in sections:
