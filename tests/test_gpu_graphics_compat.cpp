@@ -6,6 +6,14 @@
 #include "shader_recompiler/backend/spirv/empty_fragment.h"
 #include "video_core/renderer_vulkan/vk_graphics_compat.h"
 using namespace Vulkan::GraphicsCompat;
+static_assert(MaskSceneColor("Turnip Adreno (TM) 735", 0));
+static_assert(MaskSceneColor("Adreno (TM) 830", 0));
+static_assert(MaskSceneColor("Turnip Adreno 830", 0));
+static_assert(MaskSceneColor("Adreno (TM) 840", 0));
+static_assert(!MaskSceneColor("Adreno (TM) 830", 3));
+static_assert(!MaskSceneColor("Adreno (TM) 8300", 0));
+static_assert(!MaskSceneColor("Mali-G735", 0));
+static_assert(MaskSceneColor("Other", 4));
 static_assert(!RangeBarriers(nullptr, true));
 static_assert(RangeBarriers(nullptr, false));
 static_assert(RangeBarriers("1", true));

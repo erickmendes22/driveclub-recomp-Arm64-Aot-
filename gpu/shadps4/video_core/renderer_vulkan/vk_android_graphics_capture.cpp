@@ -2,6 +2,7 @@
 #include "video_core/renderer_vulkan/vk_android_graphics_capture.h"
 
 #ifdef __ANDROID__
+#include "video_core/renderer_vulkan/vk_graphics_compat.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -245,7 +246,7 @@ bool AndroidGraphicsCapture::BypassTemporal() {
 
 bool AndroidGraphicsCapture::MaskCorruptColor(std::string_view gpu) {
     const int mode = trial.load(std::memory_order_relaxed);
-    return mode == 4 || (mode != 3 && gpu == "Adreno (TM) 840");
+    return GraphicsCompat::MaskSceneColor(gpu, mode);
 }
 
 bool AndroidGraphicsCapture::BypassPerformanceChanges() {

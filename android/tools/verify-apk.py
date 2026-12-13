@@ -234,11 +234,11 @@ def audit_turnip(archive: zipfile.ZipFile) -> dict:
             "Bundled Turnip metadata identifies a different driver")
     require(hashlib.sha256(library).hexdigest() == TURNIP_LIBRARY_SHA256,
             "Bundled Turnip ELF SHA-256 mismatch")
-    # The pinned external HAL was built with an API 36 note. It is an asset
+    # The pinned external HAL was built with an API 35 note. It is an asset
     # loaded by AdrenoTools, not an app JNI library linked at the API 30 minimum.
     # Keep the ordinary JNI/library rule strict and check this exact asset separately.
-    elf = inspect_elf(library, TURNIP_LIBRARY, android_api_ceiling=36, required_exports={"HMI"})
-    require(elf["android_api"] == 36, "Bundled Turnip Android ABI note differs from the pinned asset")
+    elf = inspect_elf(library, TURNIP_LIBRARY, android_api_ceiling=35, required_exports={"HMI"})
+    require(elf["android_api"] == 35, "Bundled Turnip Android ABI note differs from the pinned asset")
     require(set(elf["needed"]) == TURNIP_HAL_LIBRARIES,
             "Bundled Turnip HAL dependencies differ from the pinned asset")
     require("vkGetInstanceProcAddr" not in elf["exports"],
