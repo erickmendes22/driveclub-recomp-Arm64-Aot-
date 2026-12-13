@@ -145,7 +145,18 @@ phase 'Checking custom Vulkan driver selection and the ZIP picker'
 scroll_to 'Selecionar driver' tap
 node 'Drivers Vulkan'
 grep -Fq 'Turnip v27.0.0-R3' /tmp/launcher-window.xml
-grep -Fq 'Driver do sistema' /tmp/launcher-window.xml
+if grep -Fq 'Controlador do sistema' /tmp/launcher-window.xml; then
+    test_controls='Testar controlos no ecrã'
+    save_wheel='Guardar posição'
+    framing='Ecrã e enquadramento'
+    fill_screen='Preencher ecrã (esticar)'
+else
+    grep -Fq 'Driver do sistema' /tmp/launcher-window.xml
+    test_controls='Testar controle na tela'
+    save_wheel='Salvar posição'
+    framing='Tela e enquadramento'
+    fill_screen='Preencher tela (esticar)'
+fi
 adb exec-out screencap -p >out/launcher-preview/drivers-instalados.png
 node 'Fechar' tap
 scroll_to 'Adicionar driver (.zip)' tap
@@ -195,7 +206,7 @@ fi
 node 'Indicador Oculto; toque para compacto' tap
 node 'Voltar à garagem' tap
 phase 'Checking racing controls'
-scroll_to 'Testar controle na tela' tap
+scroll_to "$test_controls" tap
 node 'Mostrar botões de menu'
 adb exec-out screencap -p > out/launcher-preview/controles-corrida.png
 phase 'Checking menu controls'
@@ -207,27 +218,27 @@ phase 'Checking the wheel layout editor'
 scroll_to 'Editar posição do volante' tap
 node 'Posição do volante'
 node 'Restaurar posição' tap
-node 'Salvar posição' tap
+node "$save_wheel" tap
 node 'Voltar à garagem' tap
 phase 'Checking screen framing choices'
 scroll_top
-scroll_to 'Tela e enquadramento' tap
-node 'Preencher tela (esticar)' tap
+scroll_to "$framing" tap
+node "$fill_screen" tap
 adb shell run-as org.driveclub.port cat files/fill-screen | grep -qx '1'
-scroll_to 'Tela e enquadramento' tap
+scroll_to "$framing" tap
 node 'Manter proporção' tap
 adb shell run-as org.driveclub.port cat files/fill-screen | grep -qx '0'
 phase 'Checking launcher language changes'
-scroll_to 'Idioma do aplicativo · Português (Brasil)' tap
-node 'English' tap
+scroll_to 'Idioma · Português (Brasil)' tap
+node 'English (US)' tap
 scroll_top
 node 'System'
-scroll_to 'App language · English' tap
-node 'Español' tap
+scroll_to 'Language · English (US)' tap
+node 'Español (España)' tap
 scroll_top
 node 'Sistema'
-scroll_to 'Idioma de la aplicación · Español' tap
-node 'Português (Brasil)' tap
+scroll_to 'Idioma · Español (España)' tap
+scroll_to 'Português (Brasil)' tap
 scroll_top
 node 'Biblioteca'
 phase 'Checking persistent diagnostics'
