@@ -244,9 +244,9 @@ bool AndroidGraphicsCapture::BypassTemporal() {
     return trial.load(std::memory_order_relaxed) == 2;
 }
 
-bool AndroidGraphicsCapture::MaskCorruptColor(std::string_view gpu) {
+bool AndroidGraphicsCapture::MaskCorruptColor() {
     const int mode = trial.load(std::memory_order_relaxed);
-    return GraphicsCompat::MaskSceneColor(gpu, mode);
+    return GraphicsCompat::MaskSceneColor(mode);
 }
 
 bool AndroidGraphicsCapture::BypassPerformanceChanges() {

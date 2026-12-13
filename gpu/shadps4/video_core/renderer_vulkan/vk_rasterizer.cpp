@@ -1691,7 +1691,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         if (scene_capture) {
             scene_capture->SetTemporalTrial(bypasses, AndroidGraphicsCapture::BypassTemporal());
             scene_capture->SetSceneColorFix(
-                AndroidGraphicsCapture::MaskCorruptColor(instance.GetModelName()),
+                AndroidGraphicsCapture::MaskCorruptColor(),
                 color_draws, color_masked);
             capture_context = fmt::format("display={:#x} ps={:#x} draw_tick={} vertices={} "
                                           "local_light_lists_original={} local_light_lists_empty={}",

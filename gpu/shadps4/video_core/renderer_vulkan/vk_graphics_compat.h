@@ -24,13 +24,8 @@ constexpr bool AndroidMaterialTextureSets(const char* env, std::string_view mode
 }
 // Pipeline selection separately checks the shader, target address, format,
 // attachment mask and vertex count. Mode 3 is the unmodified comparison.
-constexpr bool MaskSceneColor(std::string_view model, int mode) {
-    if (mode == 3 || mode == 4) return mode == 4;
-    if (model.starts_with("Turnip ")) model.remove_prefix(7);
-    if (model.starts_with("Adreno (TM) ")) model.remove_prefix(12);
-    else if (model.starts_with("Adreno ")) model.remove_prefix(7);
-    else return false;
-    return model == "735" || model == "830" || model == "840";
+constexpr bool MaskSceneColor(int mode) {
+    return mode != 3;
 }
 inline constexpr std::uint32_t ReferenceDrawBatch = 96;
 constexpr bool IsScaledVrsScene(unsigned width, unsigned height, int planned_height,

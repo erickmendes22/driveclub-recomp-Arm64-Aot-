@@ -755,7 +755,7 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
         LiverpoolToVK::TrySurfaceFormat(key.color_buffers[0].data_format,
                                        key.color_buffers[0].num_format) ==
             vk::Format::eB10G11R11UfloatPack32 &&
-        AndroidGraphicsCapture::MaskCorruptColor(instance.GetModelName())) {
+        AndroidGraphicsCapture::MaskCorruptColor()) {
         // Frame 5150 first shows the band after this four-vertex HDR draw. Use
         // the existing static/dynamic write-mask paths and keep the draw itself.
         key.write_masks[0] = {};

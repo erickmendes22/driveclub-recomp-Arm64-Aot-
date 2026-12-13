@@ -8,7 +8,6 @@
 #include <mutex>
 #include <optional>
 #include <string>
-#include <string_view>
 #include <vector>
 
 #include "common/types.h"
@@ -58,7 +57,7 @@ public:
     static void SetTrial(int mode);
     static bool IgnoreLocalLights();
     static bool BypassTemporal();
-    static bool MaskCorruptColor(std::string_view gpu);
+    static bool MaskCorruptColor();
     static bool BypassPerformanceChanges();
     static bool RepeatSuboptimalRecreation();
     static bool UseReferenceDrawBatch();
