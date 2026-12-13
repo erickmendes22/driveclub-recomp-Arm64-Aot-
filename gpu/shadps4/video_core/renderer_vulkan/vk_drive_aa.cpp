@@ -775,12 +775,7 @@ bool DriveAA::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool dlss) {
          vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled |
              vk::ImageUsageFlagBits::eTransferSrc,
          ow, oh);
-    bool need_raw = dlss;
-#ifdef __ANDROID__
-    if (const char* mode = std::getenv("DC_LITE"); mode && std::string_view(mode) != "off")
-        need_raw = true;
-#endif
-    if (need_raw) {
+    if (dlss) {
         make(raw_image, raw_view, vk::Format::eR16G16B16A16Sfloat,
              vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled, ow, oh);
     }
@@ -1235,12 +1230,7 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
     // DLSS ignores its sharpness since 2.5.1: RCAS sharpens its result afterwards (FSR has its own).
     // Always route DLSS through raw_image so sharpen_pipeline sanitizes and clamps its output.
     const bool dlss_sanitize = dlss && raw_image;
-    bool clip_lite = false;
-#ifdef __ANDROID__
-    if (!lite) lite = std::make_unique<Lite>(instance, scheduler);
-    clip_lite = raw_image && lite->context && !lite->failed;
-#endif
-    if (dlss_sanitize || clip_lite) {
+    if (dlss_sanitize) {
         barrier(vk::Image(raw_image), vk::ImageLayout::eUndefined, all, vk::AccessFlagBits2::eNone,
                 all, rw);
     }
@@ -1249,13 +1239,30 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
                            ? -1.0f
                            : 1.0f;
 #ifdef __ANDROID__
-    if (clip_lite && lite->record(cmdbuf, color.GetImage(), color_view, color_format,
+    if (!lite) lite = std::make_unique<Lite>(instance, scheduler);
+    const bool lite_active = lite->context && !lite->failed;
+    using CaptureStage = AndroidGraphicsCapture::Stage;
+    if (fsr_capture && fsr_capture->Reserve(CaptureStage::FsrInput)) {
+        if (can_read_color) {
+            fsr_capture->Read(CaptureStage::FsrInput, instance, scheduler, cmdbuf, color.GetImage(),
+                              vk::ImageLayout::eGeneral, color_format, {w, h},
+                              lite_active ? "Lite current HDR input" : "FSR 3.1 color before reconstruction");
+            barrier(color.GetImage(), vk::ImageLayout::eGeneral,
+                    vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead,
+                    vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
+        } else {
+            fsr_capture->Skip(CaptureStage::FsrInput, "scene image cannot be copied to a buffer");
+        }
+    }
+    const auto lite_timing = lite_active ? scheduler.BeginTemporalTiming(Scheduler::SampledWork::Fsr31Dispatch) : std::nullopt;
+    const bool ran_lite = lite->record(cmdbuf, color.GetImage(), color_view, color_format,
                      depth.GetImage(), depth_view, depth_format, vk::Image(motion_image),
-                     *motion_view, vk::Image(raw_image), *raw_view, w, h, ow, oh,
-                     sign * frame_jitter[0], sign * frame_jitter[1], reset, sharpness)) {
+                     *motion_view, vk::Image(result_image), *result_view, w, h, ow, oh,
+                     sign * frame_jitter[0], sign * frame_jitter[1], reset, sharpness, has_dc_inputs);
+    if (lite_timing) scheduler.EndTemporalTiming(*lite_timing);
+    if (ran_lite) {
         dispatched = true;
-    } else { clip_lite = false; }
-    if (!dispatched)
+    } else
 #endif
     if (dlss) {
         bool ok = true;
@@ -1424,19 +1431,6 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
             return;
         }
 #ifdef __ANDROID__
-        using CaptureStage = AndroidGraphicsCapture::Stage;
-        if (fsr_capture && fsr_capture->Reserve(CaptureStage::FsrInput)) {
-            if (can_read_color) {
-                fsr_capture->Read(CaptureStage::FsrInput, instance, scheduler, cmdbuf, color.GetImage(),
-                                  vk::ImageLayout::eGeneral, color_format, {w, h},
-                                  "FSR 3.1 color before reconstruction");
-                barrier(color.GetImage(), vk::ImageLayout::eGeneral,
-                        vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead,
-                        vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
-            } else {
-                fsr_capture->Skip(CaptureStage::FsrInput, "scene image cannot be copied to a buffer");
-            }
-        }
         const auto timing = scheduler.BeginTemporalTiming(Scheduler::SampledWork::Fsr31Dispatch);
 #endif
         const auto recorded = ffxVkPortableUpscaleContextRecordDispatch(context, &info);
@@ -1450,17 +1444,6 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
             return;
         }
 #ifdef __ANDROID__
-        if (fsr_capture && fsr_capture->Reserve(CaptureStage::FsrOutput)) {
-            const vk::Image result{result_image};
-            barrier(result, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
-                    vk::AccessFlagBits2::eShaderWrite, vk::PipelineStageFlagBits2::eTransfer,
-                    vk::AccessFlagBits2::eTransferRead);
-            fsr_capture->Read(CaptureStage::FsrOutput, instance, scheduler, cmdbuf, result,
-                              vk::ImageLayout::eGeneral, vk::Format::eR16G16B16A16Sfloat, {ow, oh},
-                              "FSR 3.1 reconstructed color before HUD");
-            barrier(result, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eTransfer,
-                    vk::AccessFlagBits2::eTransferRead, all, rw);
-        }
         if (upscale_frame_id == 0) {
             std::printf("GPU_FSR31 recorded render=%ux%u output=%ux%u motion=%s stage=%s\n", w, h, ow, oh,
                         has_dc_inputs ? "game-temporal" : "camera", upscale ? "before-hud" : "native-aa");
@@ -1471,12 +1454,27 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
     if (!dispatched) {
         return;
     }
+#ifdef __ANDROID__
+    if (fsr_capture && fsr_capture->Reserve(CaptureStage::FsrOutput)) {
+        const vk::Image result{result_image};
+        barrier(result, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
+                vk::AccessFlagBits2::eShaderWrite, vk::PipelineStageFlagBits2::eTransfer,
+                vk::AccessFlagBits2::eTransferRead);
+        fsr_capture->Read(CaptureStage::FsrOutput, instance, scheduler, cmdbuf, result,
+                          vk::ImageLayout::eGeneral, vk::Format::eR16G16B16A16Sfloat, {ow, oh},
+                          lite_active && !lite->failed
+                              ? (lite->last == 1 ? "Lite async HTP before HUD (previous scene)" : "Lite GPU before HUD")
+                              : "FSR 3.1 reconstructed color before HUD");
+        barrier(result, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eTransfer,
+                vk::AccessFlagBits2::eTransferRead, all, rw);
+    }
+#endif
     const bool was_reset = reset;
     reset = false;
     last_run = std::chrono::steady_clock::now();
     BbSettings::Get().aa_running = true;
 
-    if (dlss_sanitize || clip_lite) {
+    if (dlss_sanitize) {
         barrier(vk::Image(raw_image), vk::ImageLayout::eGeneral, all, rw,
                 vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
         const vk::DescriptorImageInfo raw_info{.imageView = *raw_view,
@@ -1486,7 +1484,7 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
         const vk::DescriptorImageInfo input_color_info{.imageView = color_view,
                                                        .imageLayout = vk::ImageLayout::eGeneral};
         const vk::DescriptorImageInfo gbuffer_desc_info{
-            .imageView = clip_lite ? *motion_view : (gbuffer_view ? gbuffer_view : color_view),
+            .imageView = gbuffer_view ? gbuffer_view : color_view,
             .imageLayout = vk::ImageLayout::eGeneral,
         };
         const std::array<vk::WriteDescriptorSet, 4> writes = {{
@@ -1515,9 +1513,9 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
             float jitter_y;
         } sharpen_push{
             .strength = active_sharpness,
-            .pad = clip_lite ? 1.0f : 0.0f,
-            .jitter_x = (clip_lite ? sign : 1.0f) * frame_jitter[0],
-            .jitter_y = (clip_lite ? sign : 1.0f) * frame_jitter[1],
+            .pad = 0.0f,
+            .jitter_x = frame_jitter[0],
+            .jitter_y = frame_jitter[1],
         };
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *sharpen_pipeline);
         cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *sharpen_pipeline_layout, 0, writes);

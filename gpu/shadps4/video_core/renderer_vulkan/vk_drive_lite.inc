@@ -41,7 +41,7 @@ struct DriveAA::Lite {
     bool record(vk::CommandBuffer cb, vk::Image color, vk::ImageView cv, vk::Format cf,
                 vk::Image depth, vk::ImageView dv, vk::Format df, vk::Image motion,
                 vk::ImageView mv, vk::Image output, vk::ImageView ov, u32 w, u32 h,
-                u32 ow, u32 oh, float jx, float jy, bool reset, float sharpness) {
+                u32 ow, u32 oh, float jx, float jy, bool reset, float sharpness, bool game_motion) {
         if (!context || failed) return false;
         if (ow != 1280 || oh != 720 || w > ow || h > oh || w < 426 || h < 240) {
             wl_fsr412_lite_reset(context);
@@ -49,8 +49,8 @@ struct DriveAA::Lite {
             last = -2;
             return false;
         }
-        // Only two HTP event pairs. Wait for retirement before resetting either pair.
-        if (pending.size() >= (npu ? 2u : 4u)) {
+        // Up to three descriptor/constant slots per dispatch including NPU warmup.
+        if (pending.size() >= 4) {
             if (pending.front() == scheduler.CurrentTick()) {
                 wl_fsr412_lite_reset(context);
                 return false;
@@ -85,7 +85,7 @@ struct DriveAA::Lite {
         const int result = wl_fsr412_lite_dispatch(context, cb, &frame, color, VkFormat(cf), w, h,
             depth, VkFormat(df), motion, VK_FORMAT_R16G16_SFLOAT, VK_NULL_HANDLE, VK_FORMAT_UNDEFINED,
             output, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT, ow, oh,
-            npu, 1, sharpness, &used, &gpu, &htp, &passes, &reason);
+            npu, 0, sharpness, &used, &gpu, &htp, &passes, &reason);
         pending.push_back(scheduler.CurrentTick());
         if (result != 2) {
             std::printf("GPU_LITE fallback=FSR31 status=%s\n", reason ? reason : "failed");
@@ -93,8 +93,8 @@ struct DriveAA::Lite {
             return false;
         }
         if (used != last || count % 240 == 0) {
-            std::printf("GPU_LITE render=%ux%u output=1280x720 path=%s htp=%s htp_us=%u current_frame=1 history_clip=1\n",
-                        w,h,used ? "HTP" : "GPU",wl_fsr412_lite_npu_state(context),htp);
+            std::printf("GPU_LITE render=%ux%u output=1280x720 path=%s htp=%s htp_us=%u async=%d motion=%s\n",
+                        w,h,used ? "HTP" : "GPU",wl_fsr412_lite_npu_state(context),htp,used,game_motion ? "game" : "camera");
             last = used;
         }
         return true;

@@ -33,8 +33,8 @@ struct IntervalHistory {
     return interval;
   }
 };
-inline bool Correct(void *data, std::size_t size, float simulated_dt,
-                    int reference_fps) {
+inline bool ApplyExposure(void *data, std::size_t size, float simulated_dt,
+                          int reference_fps, bool suppress) {
   if (size != Bytes || !data || (reference_fps != 30 && reference_fps != 60) ||
       !std::isfinite(simulated_dt) || simulated_dt < 0.001f ||
       simulated_dt > 0.1f)
@@ -51,9 +51,16 @@ inline bool Correct(void *data, std::size_t size, float simulated_dt,
   const float original = constants[ExposureWord];
   if (!std::isfinite(original) || original < 0.0f || original > 1.0f)
     return false;
-  const float corrected = original / (float(reference_fps) * simulated_dt);
+  const float corrected = suppress ? 0.0f : original / (float(reference_fps) * simulated_dt);
   std::memcpy(static_cast<unsigned char *>(data) + ExposureWord * sizeof(float),
               &corrected, sizeof(corrected));
   return true;
+}
+inline bool Correct(void *data, std::size_t size, float simulated_dt,
+                    int reference_fps) {
+  return ApplyExposure(data, size, simulated_dt, reference_fps, false);
+}
+inline bool NoExposure(void *data, std::size_t size) {
+  return ApplyExposure(data, size, 1.0f / 60.0f, 60, true);
 }
 } // namespace DriveMotionBlur

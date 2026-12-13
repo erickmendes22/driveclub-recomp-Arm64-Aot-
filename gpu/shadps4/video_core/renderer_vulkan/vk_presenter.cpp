@@ -614,7 +614,9 @@ void ReportDrawBudget(Scheduler& scheduler, u32 batch_limit,
     previous_vrs_scaled_draws = vrs_scaled_draws;
     previous_vrs_scaled_candidates = vrs_scaled_candidates;
     if (const u64 fsr_samples = samples(Work::Fsr31Dispatch)) {
-        std::printf("PERF_FSR31 frames=%u samples=%llu gpu_ms_per_sample=%.3f\n", frames,
+        const char* lite_mode = std::getenv("DC_LITE");
+        std::printf("%s frames=%u samples=%llu gpu_ms_per_sample=%.3f\n",
+                    lite_mode && (*lite_mode == 'n' || *lite_mode == 'g') ? "PERF_LITE_ROUTE" : "PERF_FSR31", frames,
                     static_cast<unsigned long long>(fsr_samples), sample_ms(Work::Fsr31Dispatch));
     }
     const u64 guest_temporal_samples = samples(Work::GuestTemporalDispatch);

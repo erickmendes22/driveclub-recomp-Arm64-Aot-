@@ -118,8 +118,19 @@ void NoteTaaBuffer(u64 hash, u32 slot, const void* data, u32 size) {
 }
 // Validate the motion-blur pass independently of resolution / shader permutation.
 // It consumes camera constants, post-process constants, and 64 object motion matrices.
+bool LiteNoBlur() {
+#ifdef __ANDROID__
+    static const bool enabled = [] {
+        const char* m = std::getenv("DC_LITE");
+        return m && (!std::strcmp(m, "gpu") || !std::strcmp(m, "npu"));
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
 bool MotionBlurConstants(const Shader::Info& stage, u32 index, u64 size) {
-    if (BbSettings::Get().motion_blur_reference.load() == 0 ||
+    if ((!LiteNoBlur() && BbSettings::Get().motion_blur_reference.load() == 0) ||
         stage.sw_stage != Shader::SwStage::Fragment || index != 1 ||
         size != DriveMotionBlur::Bytes || stage.buffers.size() < 3) return false;
     return !stage.buffers[0].IsSpecial() && !stage.buffers[2].IsSpecial() &&
@@ -127,6 +138,14 @@ bool MotionBlurConstants(const Shader::Info& stage, u32 index, u64 size) {
            stage.buffers[2].GetSharp(stage).GetSize() == 12288;
 }
 bool CorrectMotionBlur(const Shader::Info& stage, void* data, u64 size) {
+    if (LiteNoBlur()) {
+        // Preserve the pass and its depth/motion inputs. Edit only the private exposure.
+        if (!DriveMotionBlur::NoExposure(data, size)) return false;
+        static std::atomic<bool> logged{};
+        if (!logged.exchange(true))
+            std::printf("GPU_LITE motion_blur_exposure=0 shader=%08x\n", u32(stage.pgm_hash));
+        return true;
+    }
     const int reference = BbSettings::Get().motion_blur_reference.load();
     float raw_dt=0; uint64_t stamp=0;
     runtime_motion_blur_clock(&raw_dt,&stamp);

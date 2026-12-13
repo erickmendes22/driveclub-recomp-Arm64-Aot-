@@ -108,12 +108,6 @@ def native(name, data):
                     ('60u, 34u','40u, 23u')]:
             if '{'+a+', 1u}' not in s: raise ValueError(a)
             s = s.replace('{'+a+', 1u}', '{'+b+', 1u}')
-        # Driveclub consumes the reconstructed scene before the current HUD.
-        # Never mix frame N-1 color with frame N effects or motion.
-        if s.count('npu_sync = 0;') != 1: raise ValueError('Lite timing contract')
-        s = s.replace('npu_sync = 0;', """if (active_npu && npu_sync && !(vk->CmdSetEvent && vk->CmdWaitEvents &&
-            vk->GetEventStatus && vk->SetEvent && vk->ResetEvent &&
-            c->ev_e1[0] && c->ev_e1[1] && c->ev_e2[0] && c->ev_e2[1])) active_npu = 0;""")
         s = s.replace('v81/fsr412_lite_', 'cache720/fsr412_lite_')
     if name.endswith('fsr4_qnn.h'):
         for old,new in [(8342464,hi*16),(16687104,out),(25030656,stride)]:
