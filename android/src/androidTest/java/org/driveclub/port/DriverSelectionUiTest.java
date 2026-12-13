@@ -115,9 +115,7 @@ public final class DriverSelectionUiTest extends ActivityInstrumentationTestCase
                 assertTrue("Cancellation must not leave a driver operation running", select.isEnabled());
                 assertTrue(select.performClick());
             });
-            assertTrue("Installed drivers must open through the asynchronous launcher path", waitForText("Drivers Vulkan"));
-            assertTrue("The bundled driver must remain listed", waitForText(DriverManager.TURNIP_LABEL));
-            assertTrue("The system driver must remain listed", waitForText("Driver do sistema"));
+            awaitDriverDialog(activity);
             getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
             getInstrumentation().waitForIdleSync();
             assertEquals("Browsing the installed list must not change the selected driver", previous, DriverManager.selected(activity));
@@ -197,6 +195,34 @@ public final class DriverSelectionUiTest extends ActivityInstrumentationTestCase
             SystemClock.sleep(50);
         } while (SystemClock.uptimeMillis() < deadline);
         fail("Driver action did not become enabled after launcher startup: " + label);
+    }
+
+    private static void collectVisibleText(AccessibilityNodeInfo node, List<String> labels) {
+        if (node.isVisibleToUser() && node.getText() != null) labels.add(node.getText().toString());
+        for (int i = 0; i < node.getChildCount(); i++) {
+            AccessibilityNodeInfo child = node.getChild(i);
+            if (child == null) continue;
+            try { collectVisibleText(child, labels); }
+            finally { child.recycle(); }
+        }
+    }
+
+    private void awaitDriverDialog(PortActivity activity) {
+        List<String> expected = java.util.Arrays.asList(activity.getString(R.string.driver_list),
+                DriverManager.TURNIP_LABEL, activity.getString(R.string.system_driver));
+        List<String> visible = new java.util.ArrayList<>();
+        long deadline = SystemClock.uptimeMillis() + 10000;
+        do {
+            AccessibilityNodeInfo root = getInstrumentation().getUiAutomation().getRootInActiveWindow();
+            if (root != null) {
+                visible.clear();
+                try { collectVisibleText(root, visible); }
+                finally { root.recycle(); }
+                if (visible.containsAll(expected)) return;
+            }
+            SystemClock.sleep(100);
+        } while (SystemClock.uptimeMillis() < deadline);
+        fail("Expected both driver entries in the same dialog: " + expected + ", visible: " + visible);
     }
 
     private boolean waitForText(String text) {
