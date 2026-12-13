@@ -97,10 +97,21 @@ final class PerformanceSettingsDialog {
         adpf.setOnCheckedChangeListener((button, checked) -> affinity.setEnabled(!checked));
         affinity.setEnabled(!adpf.isChecked());
         label(form, activity.getString(R.string.adpf_hint), false);
+        android.widget.Button pack = new android.widget.Button(activity);
+        pack.setAllCaps(false);
+        pack.setText(LitePack.ready(activity) ? "NPU · QAIRT 2.48.40 ✓" : "NPU · Download QAIRT (43 MB)");
+        pack.setOnClickListener(v -> LitePack.request(activity, pack));
+        form.addView(pack);
+        pack.setVisibility(render.fsrMode == PerformanceSettings.RenderOptions.LITE_NPU ? View.VISIBLE : View.GONE);
         internal.setEnabled(!render.fsrScalesScene());
         fsr.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
-                internal.setEnabled(!PerformanceSettings.RenderOptions.fsrScalesScene(PerformanceSettings.RenderOptions.fsrModeForSelection(position)));
+                int selected = PerformanceSettings.RenderOptions.fsrModeForSelection(position);
+                boolean lite = selected >= PerformanceSettings.RenderOptions.LITE_GPU;
+                pack.setVisibility(selected == PerformanceSettings.RenderOptions.LITE_NPU ? View.VISIBLE : View.GONE);
+                if (lite) output.setSelection(0);
+                output.setEnabled(!lite);
+                internal.setEnabled(!PerformanceSettings.RenderOptions.fsrScalesScene(selected));
             }
             @Override public void onNothingSelected(AdapterView<?> parent) {}
         });
@@ -123,7 +134,7 @@ final class PerformanceSettingsDialog {
                     for (int i = 0; i < ids.length; ++i) if (modes.getCheckedRadioButtonId() == ids[i]) mode = i;
                     apply.apply(new PerformanceSettings(mode,
                             PerformanceSettings.INTERNAL_HEIGHTS[internal.getSelectedItemPosition()],
-                            PerformanceSettings.OUTPUT_HEIGHTS[output.getSelectedItemPosition()],
+                            fsrMode >= PerformanceSettings.RenderOptions.LITE_GPU ? 720 : PerformanceSettings.OUTPUT_HEIGHTS[output.getSelectedItemPosition()],
                             fsrMode == 0 && current.disableMotionBlur,
                             PerformanceSettings.VARIABLE_FPS_LIMITS[limit.getSelectedItemPosition()],
                             current.disablePhotomodeProcessing, current.freePhotomodeCamera, current.graphicsPatches));

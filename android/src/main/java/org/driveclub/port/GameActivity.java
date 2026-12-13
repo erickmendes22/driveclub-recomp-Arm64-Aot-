@@ -243,8 +243,9 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                 }
                 int gameLanguage = GameLanguage.resolve(
                         getIntent().getIntExtra(GameLanguage.INTENT_KEY, GameLanguage.AUTO), files, log);
+                int backend = LitePack.prepare(this, render.fsrMode, log);
                 int result = runNative(prepared.toString(), user.toString(), current.toString(), aot,
-                        files, holder.getSurface(), render.sceneVrs, render.fsrMode,
+                        files, holder.getSurface(), render.sceneVrs, backend,
                         render.alternateMirrorDraws, render.originalShadowCulling, render.originalObjectCulling,
                         render.adpf, render.recordingAffinity, applied.fpsLimit(), gameLanguage, profilePath);
                 runOnUiThread(() -> {

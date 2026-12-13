@@ -198,10 +198,10 @@ final class PerformanceSettings {
 
     static final class RenderOptions {
         // Preserve the persisted FSR 3.1 and JNI mode IDs; 1..4 are retired GSR presets.
-        static final int FSR_NATIVE_AA = 5, FSR_PERFORMANCE = 8;
+        static final int FSR_NATIVE_AA = 5, FSR_PERFORMANCE = 8, LITE_GPU = 9, LITE_NPU = 10;
 
         static int canonicalFsrMode(int mode) {
-            if (mode < 0 || mode > FSR_PERFORMANCE) throw new IllegalArgumentException("Modo de reconstrução inválido");
+            if (mode < 0 || mode > LITE_NPU) throw new IllegalArgumentException("Modo de reconstrução inválido");
             return mode > 0 && mode < FSR_NATIVE_AA ? mode + FSR_NATIVE_AA - 1 : mode;
         }
 
@@ -211,7 +211,7 @@ final class PerformanceSettings {
         }
 
         static int fsrModeForSelection(int position) {
-            if (position < 0 || position > 4) throw new IllegalArgumentException("Modo de reconstrução inválido");
+            if (position < 0 || position > 6) throw new IllegalArgumentException("Modo de reconstrução inválido");
             return position == 0 ? 0 : position + FSR_NATIVE_AA - 1;
         }
         final boolean sceneVrs;
@@ -249,7 +249,7 @@ final class PerformanceSettings {
         }
 
         static String[] fsrLabels(Context context) {
-            String[] labels = new String[5];
+            String[] labels = new String[7];
             labels[0] = context.getString(R.string.available_fsr_off);
             int[] presets = {R.string.available_fsr_native, R.string.available_fsr_quality,
                     R.string.available_fsr_balanced, R.string.available_fsr_performance};
@@ -257,6 +257,8 @@ final class PerformanceSettings {
                 String preset = context.getString(presets[i]);
                 labels[i + 1] = context.getString(R.string.fsr_option, "FSR 3.1", preset);
             }
+            labels[5] = "FSR 4.1.2 Lite · GPU · 720p";
+            labels[6] = "FSR 4.1.2 Lite · NPU → GPU · 720p";
             return labels;
         }
 
@@ -272,10 +274,10 @@ final class PerformanceSettings {
         try {
             String value = new String(renderOptionsFile(context).readFully(), StandardCharsets.US_ASCII);
             boolean legacyMode = value.startsWith("fsr31:");
-            if (value.matches("(?:fsr31:[01]:[0-5]|temp2:[01]:[0-8])(:[01](:[01](:[01]:[01](:[01](:[0-9a-f])?)?)?)?)?"))
+            if (value.matches("(?:fsr31:[01]:[0-5]|temp2:[01]:[0-9a])(:[01](:[01](:[01]:[01](:[01](:[0-9a-f])?)?)?)?)?"))
                 return new RenderOptions(value.charAt(6) == '1',
                         legacyMode ? Math.min(value.charAt(8) - '0', 4)
-                                : value.charAt(8) - '0',
+                                : Character.digit(value.charAt(8),16),
                         value.length() >= 11 && value.charAt(10) == '1',
                         value.length() >= 13 && value.charAt(12) == '1',
                         value.length() >= 17 && value.charAt(14) == '1',
@@ -296,7 +298,7 @@ final class PerformanceSettings {
         FileOutputStream output = null;
         try {
             output = file.startWrite();
-            String value = "temp2:" + (options.sceneVrs ? "1:" : "0:") + options.fsrMode
+            String value = "temp2:" + (options.sceneVrs ? "1:" : "0:") + Integer.toHexString(options.fsrMode)
                     + (options.alternateMirrorDraws ? ":1" : ":0") + (options.originalShadowCulling ? ":1" : ":0")
                     + (options.adpf ? ":1" : ":0") + (options.recordingAffinity ? ":1" : ":0")
                     + (options.originalObjectCulling ? ":1" : ":0")

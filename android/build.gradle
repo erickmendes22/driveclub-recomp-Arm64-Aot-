@@ -39,7 +39,7 @@ android {
         manifestPlaceholders = [driveclubLabel: 'Daedalus Driveclub']
         minSdk 30
         targetSdk 35
-        versionCode 105
+        versionCode 106
         versionName '0.1.0'
         testInstrumentationRunner 'android.test.InstrumentationTestRunner'
         buildConfigField 'boolean', 'GAME_RUNTIME', (targetAbi == 'arm64-v8a').toString()
@@ -79,6 +79,7 @@ if (reused != null) {
 android.sourceSets.main.assets.srcDir('../patches')
 android.sourceSets.main.assets.srcDir('../out/android-driver/assets')
 android.sourceSets.androidTest.assets.srcDir('../out/pkg-fixtures')
+if (targetAbi == 'arm64-v8a') android.sourceSets.main.assets.srcDir('../out/android-lite/assets')
 if (aotEnabled) {
     android.sourceSets.main.jniLibs.srcDir('../out/android-aot/jniLibs')
     android.sourceSets.main.assets.srcDirs('src/aot/assets', '../out/android-aot/assets')

@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "video_core/renderer_vulkan/vk_drive_aa.h"
+#ifdef __ANDROID__
+#include "fsr412_lite.h"
+#include <deque>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -377,6 +381,10 @@ int DlssCaptureFrame(bool dlss, const char* user_dir, std::string& directory) {
 
 } // namespace
 
+
+#ifdef __ANDROID__
+#include "vk_drive_lite.inc"
+#endif
 
 DriveAA::DriveAA(const Instance& instance_, Scheduler& scheduler_,
                  VideoCore::TextureCache& texture_cache_, Runtime& runtime_, DriveMotion& motion_,
@@ -1230,6 +1238,15 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
     const float sign = BbToggle::Disabled(1u << 26) != BbSettings::Get().fsr4_invert_jitter.load()
                            ? -1.0f
                            : 1.0f;
+#ifdef __ANDROID__
+    if (!lite) lite = std::make_unique<Lite>(instance, scheduler);
+    if (lite->record(cmdbuf, color.GetImage(), color_view, color_format,
+                     depth.GetImage(), depth_view, depth_format, vk::Image(motion_image),
+                     *motion_view, vk::Image(result_image), *result_view, w, h, ow, oh,
+                     sign * frame_jitter[0], sign * frame_jitter[1], reset, sharpness)) {
+        dispatched = true;
+    } else
+#endif
     if (dlss) {
         bool ok = true;
         if (new_feature) {

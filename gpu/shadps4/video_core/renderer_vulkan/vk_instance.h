@@ -340,6 +340,13 @@ public:
     /// Returns true when the shaderSubgroupClock feature of
     /// bbport: the FSR 4 v07 INT8/DOT4 shaders can run (Float16, Int8, Int16, packed int8 dot
     /// products, linear compute derivatives, extended storage image formats).
+    bool LiteHardwareBuffer() const { return lite_ahb; }
+    bool SupportsLite() const {
+        return vk12_features.shaderFloat16 && vk13_features.shaderIntegerDotProduct &&
+               compute_shader_derivatives && compute_shader_derivatives_features.computeDerivativeGroupLinear &&
+               features.shaderStorageImageWriteWithoutFormat;
+    }
+
     bool IsFsr4Int8Supported() const {
         return vk12_features.shaderFloat16 && vk12_features.shaderInt8 && features.shaderInt16 &&
                vk13_features.shaderIntegerDotProduct && compute_shader_derivatives &&
@@ -669,6 +676,7 @@ private:
     bool image_2d_view_of_3d{};
     bool image_view_min_lod{};
     bool shader_clock{};
+    bool lite_ahb{};
     bool compute_shader_derivatives{};
     bool mixed_float_dot_product{}; // bbport: VK_VALVE_shader_mixed_float_dot_product (FSR 4.1.1)
     bool scene_vrs{};

@@ -13,8 +13,10 @@ header = (vk / "vk_drive_aa.h").read_text()
 rasterizer = (vk / "vk_rasterizer.cpp").read_text()
 cmake = (root / "gpu/CMakeLists.txt").read_text()
 
-assert "new String[5]" in settings
+assert "new String[7]" in settings
 assert '"FSR 3.1", preset' in settings
+assert settings.count("FSR 4.1.2 Lite") == 2
+assert "options.output_height == 720" in bridge
 assert '"GSR 2", preset' not in settings
 assert "this.fsrMode = canonicalFsrMode(fsrMode)" in settings
 assert "fsrSelection(render.fsrMode)" in dialog

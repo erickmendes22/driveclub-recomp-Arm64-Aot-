@@ -129,6 +129,10 @@ private:
     CameraMotion& camera_motion;
     std::unique_ptr<NeuralRendering> neural;
     /// FSR 4 (BB_UPSCALER=fsr4 / fsr411): the same inputs as FSR 3.1; assets missing or unsupported hardware fall back to FSR 3.1.
+#ifdef __ANDROID__
+    struct Lite;
+    std::unique_ptr<Lite> lite;
+#endif
     std::unique_ptr<Fsr4Upscaler> fsr4;
     /// AMD's own FSR 4.1 through its Vulkan DLLs (BB_UPSCALER=fsr_amd); a failure falls back to FSR 4 (INT8) or FSR 3.1.
     std::unique_ptr<AmdFfxUpscaler> amd_ffx;

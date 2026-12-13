@@ -138,8 +138,8 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
 
     public void testRetiredTemporalPresetsMigrateToFsrWithoutChangingOtherOptions() throws Exception {
         Path file = context.getNoBackupFilesDir().toPath().resolve("performance-render-options");
-        for (int old = 0; old <= 8; ++old) {
-            Files.write(file, ("temp2:0:" + old + ":1:1:1:0:0:a").getBytes(StandardCharsets.US_ASCII));
+        for (int old = 0; old <= 10; ++old) {
+            Files.write(file, ("temp2:0:" + Integer.toHexString(old) + ":1:1:1:0:0:a").getBytes(StandardCharsets.US_ASCII));
             PerformanceSettings.RenderOptions options = PerformanceSettings.readRenderOptions(context);
             int expected = old > 0 && old < 5 ? old + 4 : old;
             assertEquals(expected, options.fsrMode);

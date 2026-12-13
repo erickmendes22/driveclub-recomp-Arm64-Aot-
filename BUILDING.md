@@ -1397,3 +1397,22 @@ records the exact asset, upstream source links and compatibility caveats; Mesa,
 LLVM/libc++ and publisher recipe license notices are included in the same
 directory. The release is pinned by binary hash; the publisher's recipe is not
 claimed to reproduce it byte for byte.
+
+### Android FSR 4.1.2 Lite (experimental)
+
+Run `python3 android/tools/lite720.py` with Python 3.12 and spirv-tools before
+configuring the ARM64 build. The script verifies Git blobs against
+`android/tools/lite-pins.json` and builds a single 1280 × 720 tier. The runtime
+uses the Vulkan recorder and QNN adapter from [Bannerlator 3.3.2](https://github.com/The412Banner/Bannerlator/tree/8c19d0876b65e382fc9cb8b186ac9f108c7ab2b7/app/src/main/cpp/neuralscale)
+and [Winlator-NeuralScale v6](https://github.com/michaelisomer-cyber/Winlator-NeuralScale/tree/6d102e3386093368311ae5a1592a44b04d535591)
+by michaelisomer-cyber (GPL-3.0). The 720p transformation follows their
+build_fsr412_lite_tiers.py, adjusted for page-aligned v6 assets. The APK carries
+the upstream notices, AMD license and zstd license. The optional Qualcomm AI
+Runtime pack is supplied separately under its own terms by the Bannerlator
+content repository. Downloading it is not required for GPU mode.
+
+Select Lite GPU or NPU in the graphics settings. Both use the quality input
+and lock output to 720p. The optional HTP path runs asynchronously. Check
+GPU_LITE in the exported log for actual backend and output. Test both paths
+on the same race with the same driver, including camera cuts and high-speed
+motion. Compare against FSR 3.1 Quality with the output also set to 720p.

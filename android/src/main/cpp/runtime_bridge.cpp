@@ -51,7 +51,7 @@ jmethodID apply_screenshot_policy;
 int configure_performance(const std::string& prepared, jint fsr_mode) {
     static constexpr jint fsr_native_aa = 5;
     static constexpr const char* scales[] = {"native", "native", "quality", "balanced", "performance"};
-    if (fsr_mode < 0 || fsr_mode > 8) return EINVAL;
+    if (fsr_mode < 0 || fsr_mode > 10) return EINVAL;
     // Map retired GSR mode IDs before configuring the native renderer.
     if (fsr_mode > 0 && fsr_mode < fsr_native_aa) fsr_mode += fsr_native_aa - 1;
     const std::string path = prepared + "/work/prep/android-options.txt";
@@ -68,6 +68,9 @@ int configure_performance(const std::string& prepared, jint fsr_mode) {
         std::puts("GPU_TEMPORAL disabled: prepared profile removes motion blur and depth of field");
         fsr_mode = 0;
     }
+    const bool lite = fsr_mode >= 9 && options.output_height == 720;
+    if (setenv("DC_LITE", lite ? (fsr_mode == 10 ? "npu" : "gpu") : "off", 1)) return errno;
+    if (fsr_mode >= 9) fsr_mode = 6; // FSR quality input, 720p output, same FSR 3.1 fallback.
     const char* temporal = fsr_mode == 0 ? "off" : "fsr3";
     const int scale = fsr_mode == 0 ? 0 : fsr_mode - fsr_native_aa + 1;
     if (setenv("BB_AA", temporal, 1) ||
