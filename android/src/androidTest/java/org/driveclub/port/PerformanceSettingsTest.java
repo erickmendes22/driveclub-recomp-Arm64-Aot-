@@ -276,12 +276,24 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
             Spinner gsr = findDescription(root, activity.getString(R.string.select_fsr));
             assertNotNull("The temporal reconstruction selector must be present", gsr);
             assertEquals("Selecionar reconstrução temporal", gsr.getContentDescription().toString());
-            assertEquals(5, gsr.getCount());
+            assertEquals(7, gsr.getCount());
             assertEquals("Desativado", gsr.getItemAtPosition(0).toString());
             assertEquals("FSR 3.1 · AA nativo", gsr.getItemAtPosition(1).toString());
             assertEquals("FSR 3.1 · Qualidade", gsr.getItemAtPosition(2).toString());
             assertEquals("FSR 3.1 · Equilibrado", gsr.getItemAtPosition(3).toString());
             assertEquals("FSR 3.1 · Desempenho", gsr.getItemAtPosition(4).toString());
+            assertEquals("FSR 4.1.2 Lite · GPU · 720p", gsr.getItemAtPosition(5).toString());
+            assertEquals("FSR 4.1.2 Lite · NPU → GPU · 720p", gsr.getItemAtPosition(6).toString());
+            for (int position : new int[]{5, 6}) {
+                output.setSelection(1);
+                gsr.getOnItemSelectedListener().onItemSelected(gsr, null, position, position);
+                assertFalse(output.isEnabled());
+                assertEquals(720, PerformanceSettings.OUTPUT_HEIGHTS[output.getSelectedItemPosition()]);
+                assertEquals(position, PerformanceSettings.RenderOptions.fsrSelection(
+                        PerformanceSettings.RenderOptions.fsrModeForSelection(position)));
+                gsr.getOnItemSelectedListener().onItemSelected(gsr, null, 0, 0);
+                assertTrue(output.isEnabled());
+            }
             gsr.setSelection(0);
             formScroll.set(scrollAncestor(gsr));
             assertNotNull(formScroll.get());
