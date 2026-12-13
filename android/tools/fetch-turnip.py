@@ -12,6 +12,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import shutil
 import struct
 import tempfile
@@ -91,8 +92,11 @@ def inspect_elf(data: bytes) -> dict:
             if name and index and info >> 4 in (1, 2):
                 exports.add(string(table, name))
     require("HMI" in exports, "Missing Android Vulkan HAL entry")
-    require(b"Mesa 27.0.0-devel (git-2648b2059f)" in data, "Unexpected Mesa revision")
-    return {"architecture": "AArch64", "androidAbiNote": api,
+    # The complete ELF is already pinned by SHA-256. Record its own Mesa commit.
+    revision = re.search(b"Mesa " + re.escape(PIN["mesaVersion"].encode()) +
+                         rb" [(]git-([0-9a-f]{7,40})[)]", data)
+    require(revision is not None, "Missing Mesa build identifier")
+    return {"architecture": "AArch64", "androidAbiNote": api, "mesaRevision": revision[1].decode(),
             "loadAlignment": min(p[7] for p in loads), "needed": needed, "halEntry": "HMI"}
 
 
@@ -152,6 +156,7 @@ def main() -> None:
         staging.replace(args.output / name)
     print(f"Verified and bundled {PIN['displayName']}: {args.output}")
     print(f"ZIP SHA-256: {PIN['assetSha256']}")
+    print(f"Mesa revision: {elf['mesaRevision']}")
     print(f"Driver SHA-256: {PIN['librarySha256']}")
     print("HAL driver requires AdrenoTools; actual device loading and Vulkan features still require validation.")
 
