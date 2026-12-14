@@ -48,6 +48,10 @@ VkImage dc_lite_post_input(''')
         if (pass == 10u) pipe = pipe == c->pipe_k2 ? c->fast_k2 : c->fast_k1;
     }
     c->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);''')
+    once('        c->vk.CmdDispatch(cb, g[0], g[1], g[2]);', '''        if (pass == 10u && (pipe == c->fast_k1 || pipe == c->fast_k2))
+            c->vk.CmdDispatch(cb, 40u, 90u, 1u);
+        else
+            c->vk.CmdDispatch(cb, g[0], g[1], g[2]);''')
     once('    if (c->pipe_k2) vk->DestroyPipeline', '''    if (c->fast_pre) vk->DestroyPipeline(vk->device,c->fast_pre,NULL);
     if (c->fast_k1) vk->DestroyPipeline(vk->device,c->fast_k1,NULL);
     if (c->fast_k2) vk->DestroyPipeline(vk->device,c->fast_k2,NULL);

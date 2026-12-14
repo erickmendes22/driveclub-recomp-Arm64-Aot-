@@ -54,6 +54,9 @@ struct DriveAA::Lite {
 
     int benchmark{-1};
     u32 trials{};
+    u64 last_draws{};
+    std::array<u32, 60> draw_window{};
+    u32 draw_cursor{}, draw_sum{}, busy_frames{};
     bool record(vk::CommandBuffer cb, vk::Image color, vk::ImageView cv, vk::Format cf,
                 vk::Image depth, vk::ImageView dv, vk::Format df, vk::Image motion,
                 vk::ImageView mv, vk::Image output, vk::ImageView ov, u32 w, u32 h,
@@ -80,7 +83,24 @@ struct DriveAA::Lite {
         dc_lite_frame(context, saved, saved_view, this, &Mark);
         const bool eligible = npu && w == 640 && h == 360 && saved_view && !reset && last == 1;
         const int choice = scheduler.LiteChoice();
-        const bool trial = eligible && choice < 0 && trials < 1360;
+        // Only sample sustained race-like loads. Skip startup, low-draw menus
+        // and partial frames on camera cuts. One draw counter read per frame.
+        const u64 draws = BbStats::draws.load(std::memory_order_relaxed);
+        const u64 delta = last_draws && draws >= last_draws ? draws - last_draws : 0;
+        last_draws = draws;
+        if (!eligible || delta < 750) {
+            draw_cursor = draw_sum = busy_frames = 0;
+        } else {
+            if (busy_frames == draw_window.size()) draw_sum -= draw_window[draw_cursor];
+            else ++busy_frames;
+            draw_window[draw_cursor] = u32(std::min<u64>(delta, 4000));
+            draw_sum += draw_window[draw_cursor];
+            draw_cursor = (draw_cursor + 1) % draw_window.size();
+        }
+        const bool trial = busy_frames == draw_window.size() && draw_sum >= 1500 * draw_window.size() &&
+                           choice < 0 && trials < 1360;
+        if (trial && trials == 0)
+            std::printf("PERF_LITE_START sustained=60 draws=%llu\n", static_cast<unsigned long long>(delta));
         // Interleave ABBA blocks of 17 frames at the aggregate timer cadence.
         const u32 block = (trials / 17) % 4;
         const bool request = eligible && (choice == 1 || (trial && (block == 1 || block == 2)));
@@ -122,9 +142,9 @@ struct DriveAA::Lite {
         if (trial && used && dc_lite_shared(context) && perf == int(request))
             benchmark = perf;
         if (used != last || count % 240 == 0) {
-            std::printf("GPU_LITE render=%ux%u output=1280x720 path=%s htp=%s htp_us=%u async=%d motion=%s split=1 perf=%d shared=%d\n",
+            std::printf("GPU_LITE render=%ux%u output=1280x720 path=%s htp=%s htp_us=%u async=%d motion=%s split=1 perf=%d shared=%d trials=%u busy=%u\n",
                         w,h,used ? "HTP" : "GPU",wl_fsr412_lite_npu_state(context),htp,used,game_motion ? "game" : "camera",
-                        perf, dc_lite_shared(context));
+                        perf, dc_lite_shared(context), trials, busy_frames);
             last = used;
         }
         return true;

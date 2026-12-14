@@ -2,6 +2,7 @@
 #include "video_core/renderer_vulkan/vk_drive_aa.h"
 #ifdef __ANDROID__
 #include "fsr412_lite.h"
+#include "bbport_toggles.h"
 #include <deque>
 #endif
 

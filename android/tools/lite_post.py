@@ -58,6 +58,59 @@ def direct_dot(code):
     return changed
 
 
+def encode(header, code):
+    words = header.copy()
+    for x in code:
+        words.extend([(len(x)<<16)|x[0], *x[1:]])
+    return struct.pack('<%dI'%len(words),*words)
+
+
+def unpack_pairs(data):
+    # In optimized SSA the original code extracts each half separately,
+    # converts it to float, builds a vec2 and converts it back to f16vec2.
+    # Both components already occupy the desired two lanes of one word.
+    h, code = decode(data)
+    scalars = {x[2]:x[3] for x in code if x[0]==43}
+    types = {x[1]:x for x in code if x[0] in (21,22,23)}
+    defs = {x[2]:x for x in code if x[0] in (12,80,81,194,199)}
+    def lane(arg, op, value):
+        extract = defs.get(arg)
+        if not extract or extract[0]!=81 or extract[4:]!=[0]: return None
+        unpack = defs.get(extract[3])
+        if not unpack or unpack[0]!=12 or unpack[4]!=62: return None
+        shift = defs.get(unpack[5])
+        if not shift or shift[0]!=op or scalars.get(shift[4])!=value: return None
+        return shift[3]
+    replaced = 0
+    for x in code:
+        if x[0]!=115: continue
+        t = types[x[1]]
+        if t[0]!=23 or t[3]!=2 or types[t[2]][2]!=16: continue
+        pair = defs.get(x[3])
+        if not pair or pair[0]!=80 or len(pair)!=5: continue
+        word = lane(pair[3],199,65535)
+        if word is None or word!=lane(pair[4],194,16): continue
+        x[:] = [124,x[1],x[2],word]
+        replaced += 1
+    print('Lite paired FP16 unpack',replaced)
+    return encode(h,code)
+
+
+def retile(code, index, h):
+    # The pinned K1 and K2 lane mapping places eight 2x2 quads per
+    # row. Each 64-lane group covers 16x4 instead of 16x16. No shared
+    # state, barriers or cross-quad operations in these two kernels.
+    assert not any(x[0] in (224,225) or (x[0]==59 and x[3]==4) for x in code)
+    local = code[code.index([16,2,17,256,1,1])]
+    local[3] = 64
+    uint, vec, stride, sixteen = (45,48,70,69) if index==9 else (103,106,128,127)
+    assert [43,uint,sixteen,16] in code
+    i = code.index([44,vec,stride,sixteen,sixteen])
+    code[i][-1] = h[3]
+    code.insert(i,[43,uint,h[3],4])
+    h[3] += 1
+
+
 def specialize(data, index):
     # L4OptConsts. Keep jitter, exposure, reset and motion fully dynamic.
     h, code = decode(data)
@@ -93,15 +146,14 @@ def specialize(data, index):
         x[:] = [83,x[1],x[2],const(x[1],val)]
         count += 1
     if index in (9,13):
+        retile(code,index,h)
         dots = direct_dot(code)
         print('Signed dots',index,dots)
     print('Specialized geometry loads',index,count)
     assert count >= 2
     i = next(i for i,x in enumerate(code) if x[0]==54)
     code[i:i] = added
-    for x in code:
-        h.extend([(len(x)<<16)|x[0], *x[1:]])
-    return struct.pack('<%dI'%len(h),*h)
+    return encode(h,code)
 
 
 def build(folder):
@@ -113,3 +165,8 @@ def build(folder):
         subprocess.run(['spirv-opt','--target-env=vulkan1.3','-O','--compact-ids',
                         str(dest),'-o',str(dest)],check=True)
         subprocess.run(validate,check=True)
+        if index==0:
+            dest.write_bytes(unpack_pairs(dest.read_bytes()))
+            subprocess.run(['spirv-opt','--target-env=vulkan1.3','--eliminate-dead-code-aggressive',
+                            '--compact-ids',str(dest),'-o',str(dest)],check=True)
+            subprocess.run(validate,check=True)

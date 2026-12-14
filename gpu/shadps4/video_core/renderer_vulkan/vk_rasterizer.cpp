@@ -2877,14 +2877,47 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
 
     const auto run_temporal_upscaler = [&](bool copy_only) {
         const auto binds_base_color = [&](u32 slot) {
+            if (copy_only) {
+                // Check the actual descriptor, which may have been normalized or
+                // rebound after the guest image description was prepared.
+                if (slot >= image_infos.size() || !image_infos[slot].imageView ||
+                    cs.images[slot].mip_fallback_mode != Shader::MipStorageFallbackMode::None)
+                    return false;
+                const auto& image = texture_cache.GetImage(bound_images[slot]);
+                const auto& ids = image.backing->image_view_ids;
+                const auto handle = image_infos[slot].imageView;
+                static thread_local std::array<u32, 8> attempts{};
+                const bool report = slot < attempts.size() && ++attempts[slot] % 240 == 1;
+                for (const auto id : ids) {
+                    const auto& view = texture_cache.GetImageView(id);
+                    if (*view.image_view != handle) continue;
+                    const auto& info = view.info;
+                    const auto& range = info.range;
+                    // Only the base source texel plane is read. The destination
+                    // must cover precisely one level and one layer.
+                    const bool shape = info.type == AmdGpu::ImageType::Color2D ||
+                        info.type == AmdGpu::ImageType::Color2DArray ||
+                        info.type == AmdGpu::ImageType::Color2DMsaa;
+                    const bool ok = shape && range.base == VideoCore::SubresourceBase{} &&
+                        range.extent.layers == 1 && range.extent.levels >= 1 &&
+                        (slot == 0 || range.extent.levels == 1) &&
+                        info.format == vk::Format::eB10G11R11UfloatPack32;
+                    if (report)
+                        std::printf("PERF_TEMPORAL_VIEW slot=%u valid=%d type=%u base=%u/%u count=%u/%u fmt=%u\n",
+                            slot, int(ok), u32(info.type), range.base.level, range.base.layer,
+                            range.extent.levels, range.extent.layers, u32(info.format));
+                    return ok;
+                }
+                if (report) std::printf("PERF_TEMPORAL_VIEW slot=%u foreign=1\n", slot);
+                return false;
+            }
             if (image_bindings.size() != cs.images.size() ||
                 cs.images[slot].mip_fallback_mode != Shader::MipStorageFallbackMode::None) {
                 return false;
             }
             const auto& [id, desc] = image_bindings[slot];
             return id == bound_images[slot] && desc->view_info.type == AmdGpu::ImageType::Color2D &&
-                   desc->view_info.range.base == VideoCore::SubresourceBase{} &&
-                   (!copy_only || desc->view_info.range.extent == VideoCore::SubresourceExtent{});
+                   desc->view_info.range.base == VideoCore::SubresourceBase{};
         };
         DriveAA::DcInputs dc_inputs{};
         bool dc_ok = false;

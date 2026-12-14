@@ -36,7 +36,10 @@ assert "Reconstruct(color_id, depth_id, output_id, jitter, false)" in cpp
 assert "const bool copy_color = forward && base_color_bound" in cpp
 assert "binds_base_color(0) && binds_base_color(aa_out)" in rasterizer
 assert "desc->view_info.range.base == VideoCore::SubresourceBase{}" in rasterizer
-assert "(!copy_only || desc->view_info.range.extent == VideoCore::SubresourceExtent{})" in rasterizer
+assert "if (*view.image_view != handle) continue;" in rasterizer
+assert "range.base == VideoCore::SubresourceBase{}" in rasterizer
+assert "range.extent.layers == 1" in rasterizer
+assert "(slot == 0 || range.extent.levels == 1)" in rasterizer
 assert "if (copy_only && (!copy_color || !dc_inputs ||" in cpp
 assert "src.extent != vk::Extent3D{w, h, 1} || dst.extent != src.extent" in cpp
 assert ".srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1}" in cpp
