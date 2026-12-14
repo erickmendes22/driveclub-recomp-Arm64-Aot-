@@ -54,6 +54,7 @@ struct DriveAA::Lite {
 
     int benchmark{-1};
     u32 trials{};
+    bool previous_in_range{};
     u64 last_draws{};
     std::array<u32, 60> draw_window{};
     u32 draw_cursor{}, draw_sum{}, busy_frames{};
@@ -97,13 +98,17 @@ struct DriveAA::Lite {
             draw_sum += draw_window[draw_cursor];
             draw_cursor = (draw_cursor + 1) % draw_window.size();
         }
-        const bool trial = busy_frames == draw_window.size() && draw_sum >= 1500 * draw_window.size() &&
-                           choice < 0 && trials < 1360;
+        const bool in_range = std::abs(jx) <= 0.5f && std::abs(jy) <= 0.5f;
+        const bool can_tile = in_range && previous_in_range;
+        previous_in_range = in_range;
+        const bool trial = can_tile && busy_frames == draw_window.size() && draw_sum >= 1500 * draw_window.size() &&
+                           choice < 0 && trials < 2720;
         if (trial && trials == 0)
             std::printf("PERF_LITE_START sustained=60 draws=%llu\n", static_cast<unsigned long long>(delta));
-        // Interleave ABBA blocks of 17 frames at the aggregate timer cadence.
-        const u32 block = (trials / 17) % 4;
-        const bool request = eligible && (choice == 1 || (trial && (block == 1 || block == 2)));
+        // Balanced 17-frame blocks. 0 = build 112, bit 0 = tile pre, bit 1 = tile post.
+        constexpr int order[] = {0,1,3,2,2,3,1,0};
+        const int variant = trial ? order[(trials / 17) % 8] : (can_tile && choice > 0 ? choice : 0);
+        const int request = eligible ? 1 + variant : 0;
         const int perf = dc_lite_select(context, request);
         if (trial) ++trials;
         WlFsr4FrameDesc frame{};
@@ -140,9 +145,9 @@ struct DriveAA::Lite {
             return false;
         }
         if (trial && used && dc_lite_shared(context) && perf == int(request))
-            benchmark = perf;
+            benchmark = variant;
         if (used != last || count % 240 == 0) {
-            std::printf("GPU_LITE render=%ux%u output=1280x720 path=%s htp=%s htp_us=%u async=%d motion=%s split=1 perf=%d shared=%d trials=%u busy=%u\n",
+            std::printf("GPU_LITE render=%ux%u output=1280x720 path=%s htp=%s htp_us=%u async=%d motion=%s split=1 kernel=%d shared=%d trials=%u busy=%u\n",
                         w,h,used ? "HTP" : "GPU",wl_fsr412_lite_npu_state(context),htp,used,game_motion ? "game" : "camera",
                         perf, dc_lite_shared(context), trials, busy_frames);
             last = used;

@@ -117,22 +117,27 @@ public:
 
     // Harvest the same timestamps as PERF_LITE_ROUTE. No extra queue reads or waits.
     int lite_choice{-1};
-    std::array<std::array<double, 21>, 2> lite_ms{};
-    std::array<u32, 2> lite_n{};
+    std::array<std::array<double, 21>, 4> lite_ms{};
+    std::array<u32, 4> lite_n{};
     void TagLite(u32 slot, int variant) {
         if (lite_choice < 0) samples[slot].lite_variant = variant;
     }
     void MeasureLite(int variant, double ms) {
-        if (lite_choice >= 0 || variant < 0 || variant > 1 || !(ms > 0.0)) return;
+        if (lite_choice >= 0 || variant < 0 || variant > 3 || !(ms > 0.0)) return;
         auto& n = lite_n[variant];
         if (n < lite_ms[variant].size()) lite_ms[variant][n++] = ms;
-        if (lite_n[0] != 21 || lite_n[1] != 21) return;
+        for (auto count : lite_n) if (count < 21) return;
         for (auto& values : lite_ms) std::ranges::sort(values);
-        const double base = lite_ms[0][10], opt = lite_ms[1][10];
-        // Prefer original shaders within noise or when the upper quartile regresses.
-        lite_choice = int(opt < base * 0.98 && lite_ms[1][15] <= lite_ms[0][15]);
-        std::printf("PERF_LITE_AB samples_each=21 base_ms=%.4f opt_ms=%.4f base_p75=%.4f opt_p75=%.4f selected=%d\n",
-                    base, opt, lite_ms[0][15], lite_ms[1][15], lite_choice);
+        lite_choice = 0;
+        for (int i = 1; i < 4; ++i) {
+            if (lite_ms[i][10] < lite_ms[0][10] * 0.98 &&
+                lite_ms[i][10] < lite_ms[lite_choice][10] &&
+                lite_ms[i][15] <= lite_ms[0][15]) lite_choice = i;
+        }
+        std::printf("PERF_LITE_AB samples_each=21 base112=%.4f pre=%.4f post=%.4f both=%.4f "
+                    "p75=%.4f/%.4f/%.4f/%.4f selected_mask=%d\n",
+                    lite_ms[0][10], lite_ms[1][10], lite_ms[2][10], lite_ms[3][10],
+                    lite_ms[0][15], lite_ms[1][15], lite_ms[2][15], lite_ms[3][15], lite_choice);
     }
     void NamePass(u32 slot, PassKey pass) {
         samples[slot].pass = pass;

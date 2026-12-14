@@ -111,7 +111,7 @@ def retile(code, index, h):
     h[3] += 1
 
 
-def specialize(data, index):
+def specialize(data, index, tile=False):
     # L4OptConsts. Keep jitter, exposure, reset and motion fully dynamic.
     h, code = decode(data)
     members = {0:(1/1280,1/720), 1:(2.,2.), 2:(.5,.5), 5:(1280.,720.),
@@ -153,13 +153,16 @@ def specialize(data, index):
     assert count >= 2
     i = next(i for i,x in enumerate(code) if x[0]==54)
     code[i:i] = added
+    if tile and index!=9:
+        from lite_tile import cache_hdr
+        cache_hdr(h,code,index)
     return encode(h,code)
 
 
 def build(folder):
-    for index in (0,9,13):
-        dest = folder/('perf%d.spv'%index)
-        dest.write_bytes(specialize((folder/('%04d.spv'%index)).read_bytes(),index))
+    for name,index in [('perf',0),('perf',9),('perf',13),('tile',0),('tile',9),('tile',13)]:
+        dest = folder/(name+'%d.spv'%index)
+        dest.write_bytes(specialize((folder/('%04d.spv'%index)).read_bytes(),index,name=='tile'))
         validate = ['spirv-val','--target-env','vulkan1.3',str(dest)]
         subprocess.run(validate,check=True)
         subprocess.run(['spirv-opt','--target-env=vulkan1.3','-O','--compact-ids',
@@ -169,4 +172,22 @@ def build(folder):
             dest.write_bytes(unpack_pairs(dest.read_bytes()))
             subprocess.run(['spirv-opt','--target-env=vulkan1.3','--eliminate-dead-code-aggressive',
                             '--compact-ids',str(dest),'-o',str(dest)],check=True)
+            subprocess.run(validate,check=True)
+
+        if index==9 and name=='tile':
+            # The four signed-byte extracts share one unmodified storage word.
+            h,code=decode(dest.read_bytes())
+            seen={}
+            hits=0
+            for x in code:
+                if x[0] in (248,62,224,225,99,57):
+                    seen.clear()
+                if x[0]!=61 or len(x)!=4: continue
+                key=x[1],x[3]
+                if key in seen:
+                    x[:]=[83,x[1],x[2],seen[key]]
+                    hits+=1
+                else: seen[key]=x[2]
+            print('Lite K1 repeated reads',hits)
+            dest.write_bytes(encode(h,code))
             subprocess.run(validate,check=True)

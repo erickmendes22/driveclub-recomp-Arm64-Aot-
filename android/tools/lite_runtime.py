@@ -14,7 +14,7 @@ VkImage dc_lite_post_input''')
     once('    VkImage post_input;', '''    VkImage post_input, saved_color, shared_img[2];
     VkImageView saved_view, shared_view[2];
     int shared_post, perf;
-    VkPipeline fast_pre, fast_k1, fast_k2;
+    VkPipeline fast_pre, fast_k1, fast_k2, tile_pre, tile_k1, tile_k2;
     void *dc_user;
     void (*dc_mark)(void*,int);
     uint64_t dc_wait_us, dc_calls, dc_events, dc_ready, dc_shared;''')
@@ -28,7 +28,9 @@ VkImage dc_lite_post_input''')
 }
 int dc_lite_shared(WlFsr412Lite* c) { return c->shared_post; }
 int dc_lite_select(WlFsr412Lite* c, int request) {
-    c->perf = request && c->fast_pre && c->fast_k1 && c->fast_k2;
+    c->perf = 0;
+    if (request && c->fast_pre && c->fast_k1 && c->fast_k2)
+        c->perf = (c->tile_pre && c->tile_k1 && c->tile_k2) ? request : 1;
     return c->perf;
 }
 static void dc_timing(WlFsr412Lite *c, int stage) {
@@ -38,21 +40,33 @@ VkImage dc_lite_post_input(''')
     # The two output stages stay separate to limit simultaneous live registers.
     once('        c->pipe[i] = l4_load_pipe', '''        if (i == 1u)
             c->fast_pre = l4_load_pipe(vk, fsr4_dir, "perf0.spv", pd->entry, c->pl[i], pass_sg32);
+        if (i == 1u)
+            c->tile_pre = l4_load_pipe(vk, fsr4_dir, "tile0.spv", pd->entry, c->pl[i], pass_sg32);
         if (i == 10u) {
+            c->tile_k1 = l4_load_pipe(vk, fsr4_dir, "tile9.spv", pd->entry, c->pl[i], 0);
+            c->tile_k2 = l4_load_pipe(vk, fsr4_dir, "tile13.spv", pd->entry, c->pl[i], 0);
             c->fast_k1 = l4_load_pipe(vk, fsr4_dir, "perf9.spv", pd->entry, c->pl[i], 0);
             c->fast_k2 = l4_load_pipe(vk, fsr4_dir, "perf13.spv", pd->entry, c->pl[i], 0);
         }
         c->pipe[i] = l4_load_pipe''')
-    once('    c->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);', '''    if (c->perf && rw == 640u && rh == 360u) {
-        if (pass == 1u) pipe = c->fast_pre;
-        if (pass == 10u) pipe = pipe == c->pipe_k2 ? c->fast_k2 : c->fast_k1;
+    once('    c->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);', '''    if (c->perf && rw == 640u && rh == 360u && (pass == 1u || pass == 10u)) {
+        // K2 may be consuming the preceding frame. Check its own jitter.
+        float j[2];
+        memcpy(j, c->ubo.mapped + ((VkDeviceSize)slot * L4_PASSES + pass) * c->ubo_stride + 24u, sizeof j);
+        const int mask = j[0]>=-0.5f && j[0]<=0.5f && j[1]>=-0.5f && j[1]<=0.5f ? c->perf - 1 : 0;
+        if (pass == 1u) pipe = (mask & 1) ? c->tile_pre : c->fast_pre;
+        if (pass == 10u) pipe = pipe == c->pipe_k2 ? ((mask & 2) ? c->tile_k2 : c->fast_k2)
+                                                    : ((mask & 2) ? c->tile_k1 : c->fast_k1);
     }
     c->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);''')
-    once('        c->vk.CmdDispatch(cb, g[0], g[1], g[2]);', '''        if (pass == 10u && (pipe == c->fast_k1 || pipe == c->fast_k2))
+    once('        c->vk.CmdDispatch(cb, g[0], g[1], g[2]);', '''        if (pass == 10u && (pipe == c->fast_k1 || pipe == c->fast_k2 || pipe == c->tile_k1 || pipe == c->tile_k2))
             c->vk.CmdDispatch(cb, 40u, 90u, 1u);
         else
             c->vk.CmdDispatch(cb, g[0], g[1], g[2]);''')
-    once('    if (c->pipe_k2) vk->DestroyPipeline', '''    if (c->fast_pre) vk->DestroyPipeline(vk->device,c->fast_pre,NULL);
+    once('    if (c->pipe_k2) vk->DestroyPipeline', '''    if (c->tile_pre) vk->DestroyPipeline(vk->device,c->tile_pre,NULL);
+    if (c->tile_k1) vk->DestroyPipeline(vk->device,c->tile_k1,NULL);
+    if (c->tile_k2) vk->DestroyPipeline(vk->device,c->tile_k2,NULL);
+    if (c->fast_pre) vk->DestroyPipeline(vk->device,c->fast_pre,NULL);
     if (c->fast_k1) vk->DestroyPipeline(vk->device,c->fast_k1,NULL);
     if (c->fast_k2) vk->DestroyPipeline(vk->device,c->fast_k2,NULL);
     if (c->pipe_k2) vk->DestroyPipeline''')
