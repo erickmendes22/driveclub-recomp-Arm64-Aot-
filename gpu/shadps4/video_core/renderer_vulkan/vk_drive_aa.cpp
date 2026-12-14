@@ -1310,7 +1310,6 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
                      guard ? *lite_history_view[lite_write] : vk::ImageView{});
     if (lite_timing) {
         scheduler.EndTemporalTiming(*lite_timing);
-        if (ran_lite && lite->benchmark >= 0) scheduler.TagLite(*lite_timing, lite->benchmark);
     }
     const vk::Image post_input = ran_lite ? vk::Image(dc_lite_post_input(lite->context)) : color.GetImage();
     const bool delayed_input = post_input != color.GetImage();

@@ -1,0 +1,78 @@
+#include "dc_k1_weights.inc"
+
+int dc_lite_k1(WlFsr412Lite *c) {
+    return __atomic_load_n(&c->dc_k1, __ATOMIC_ACQUIRE);
+}
+
+static int dc_round_s8(int v, int div) {
+    int mag = v < 0 ? -v : v;
+    int a = mag / div, r = mag % div;
+    a += r * 2 > div || (r * 2 == div && (a & 1));
+    if (v < 0) a = -a;
+    return a < -128 ? -128 : a > 127 ? 127 : a;
+}
+
+// Integer reference of 0009.spv on one pixel of padded HTP output.
+static void dc_reference(const int8_t *base, int x, int y, int8_t *out) {
+    int a[16], b[32];
+    for (int j = 0; j < 16; j++) {
+        int v = dc_b0[j];
+        for (int t = 0; t < 9; t++) {
+            const int8_t *p = base + ((y + t/3)*642 + x + t%3)*16;
+            for (int i = 0; i < 16; i++) v += p[i]*dc_w0[(t*16+i)*16+j];
+        }
+        a[j] = dc_round_s8(v, 256);
+    }
+    for (int j = 0; j < 32; j++) {
+        int v = dc_b1[j];
+        for (int i = 0; i < 16; i++) v += a[i]*dc_w1[i*32+j];
+        b[j] = dc_round_s8(v > 0 ? v : 0, 256);
+    }
+    for (int j = 0; j < 16; j++) {
+        int v = dc_b2[j] + 32*base[((y+1)*642+x+1)*16+j];
+        for (int i = 0; i < 32; i++) v += b[i]*dc_w2[i*16+j];
+        out[j] = (int8_t)dc_round_s8(v, 64);
+    }
+}
+
+// Run once in the init worker before either graph is visible to Vulkan.
+static int dc_check_k1(wl_fsr4_qnn *orig, wl_fsr4_qnn *candidate,
+                       const uint64_t in[2], const uint64_t out[2]) {
+    int8_t *a = wl_fsr4_qnn_mapped(orig);
+    int8_t *b = candidate ? wl_fsr4_qnn_mapped(candidate) : NULL;
+    unsigned compared = 0, errors = 0, peak = 0, nonzero = 0;
+    uint32_t seed = 1234567;
+    for (int slot = 0; a && b && slot < 2; slot++) {
+        int8_t *src = a + in[slot];
+        memset(src, 0, WL_FSR4_LITE_IN_BYTES);
+        for (int y = 1; y <= 360; y++)
+            for (int i = 0; i < 640*16; i++) {
+                seed = seed*1664525u + 1013904223u;
+                src[(y*642+1)*16+i] = (int)(seed >> (27-slot)) - (16 << slot);
+            }
+        memcpy(b + in[slot], src, WL_FSR4_LITE_IN_BYTES);
+        double ms = 0;
+        if (!wl_fsr4_qnn_exec_offsets_zc(orig, slot, in[slot], WL_FSR4_LITE_IN_BYTES,
+                out[slot], WL_FSR4_LITE_OUT_BYTES, 0, &ms) ||
+            !wl_fsr4_qnn_exec_offsets_zc(candidate, slot, in[slot], WL_FSR4_LITE_IN_BYTES,
+                out[slot], WL_FSR4_LITE_OUT_BYTES, 0, &ms)) break;
+        for (int n = 0; n < 128; n++) {
+            int x = n < 4 ? (n&1)*639 : (n*193+slot*311)%640;
+            int y = n < 4 ? (n/2)*359 : (n*137+slot*113)%360;
+            int8_t ref[16];
+            dc_reference(a + out[slot], x, y, ref);
+            for (int j = 0; j < 16; j++) {
+                int d = ref[j] - b[out[slot]+(y*640+x)*16+j];
+                unsigned diff = (unsigned)(d < 0 ? -d : d);
+                if (diff > peak) peak = diff;
+                errors += diff != 0;
+                nonzero += ref[j] != 0;
+                compared++;
+            }
+        }
+    }
+    int ok = compared == 4096 && nonzero && !errors;
+    printf("PERF_K1_CHECK compiled=%d compared=%u mismatches=%u max_error=%u selected=%s\n",
+           candidate != NULL, compared, errors, peak, ok ? "HTP" : "GPU");
+    return ok;
+}

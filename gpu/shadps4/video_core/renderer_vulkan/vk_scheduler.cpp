@@ -115,30 +115,6 @@ public:
         return slot;
     }
 
-    // Harvest the same timestamps as PERF_LITE_ROUTE. No extra queue reads or waits.
-    int lite_choice{-1};
-    std::array<std::array<double, 21>, 4> lite_ms{};
-    std::array<u32, 4> lite_n{};
-    void TagLite(u32 slot, int variant) {
-        if (lite_choice < 0) samples[slot].lite_variant = variant;
-    }
-    void MeasureLite(int variant, double ms) {
-        if (lite_choice >= 0 || variant < 0 || variant > 3 || !(ms > 0.0)) return;
-        auto& n = lite_n[variant];
-        if (n < lite_ms[variant].size()) lite_ms[variant][n++] = ms;
-        for (auto count : lite_n) if (count < 21) return;
-        for (auto& values : lite_ms) std::ranges::sort(values);
-        lite_choice = 0;
-        for (int i = 1; i < 4; ++i) {
-            if (lite_ms[i][10] < lite_ms[0][10] * 0.98 &&
-                lite_ms[i][10] < lite_ms[lite_choice][10] &&
-                lite_ms[i][15] <= lite_ms[0][15]) lite_choice = i;
-        }
-        std::printf("PERF_LITE_AB samples_each=21 base112=%.4f pre=%.4f post=%.4f both=%.4f "
-                    "p75=%.4f/%.4f/%.4f/%.4f selected_mask=%d\n",
-                    lite_ms[0][10], lite_ms[1][10], lite_ms[2][10], lite_ms[3][10],
-                    lite_ms[0][15], lite_ms[1][15], lite_ms[2][15], lite_ms[3][15], lite_choice);
-    }
     void NamePass(u32 slot, PassKey pass) {
         samples[slot].pass = pass;
     }
@@ -187,8 +163,6 @@ public:
                                     period_ns / 1e6;
             stats.work_ms[mode] += duration;
             ++stats.work_samples[mode];
-            if (samples[sample_tail].lite_variant >= 0)
-                MeasureLite(samples[sample_tail].lite_variant, duration);
             if (const auto& pass = samples[sample_tail].pass; pass) {
                 const auto it = std::ranges::find(pass_timings, *pass, &PassTiming::pass);
                 if (it != pass_timings.end()) {
@@ -245,7 +219,6 @@ private:
         u64 tick;
         Scheduler::SampledWork work;
         std::optional<PassKey> pass;
-        int lite_variant{-1};
     };
     struct PassTiming {
         PassKey pass;
@@ -258,13 +231,6 @@ private:
     u32 sample_tail{}, samples_pending{};
     std::vector<PassTiming> pass_timings;
 };
-
-int Scheduler::LiteChoice() const {
-    return queue_timing ? queue_timing->lite_choice : 0;
-}
-void Scheduler::TagLite(u32 slot, int variant) {
-    if (queue_timing) queue_timing->TagLite(slot, variant);
-}
 
 void Scheduler::EnableQueueTiming() {
     BbAndroidPerf::enabled.store(true, std::memory_order_relaxed);

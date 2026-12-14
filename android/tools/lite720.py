@@ -148,6 +148,8 @@ def stage(validate=True):
             subprocess.run(['spirv-val','--target-env','vulkan1.3',str(dest)],check=True)
     from lite_post import build
     build(ASSETS / "fsr412_lite")
+    from lite_k1 import build as build_k1
+    build_k1(ASSETS / "fsr412_lite")
     # Resolve through the selected Vulkan driver, never through the system loader.
     dispatch = (OUT/'layer/fsr4_pipeline.h').read_text()
     with (OUT/'layer/dispatch.inc').open('w') as f:

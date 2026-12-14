@@ -1,0 +1,103 @@
+"""Lower the pinned Lite post-convolution block to a signed QNN graph."""
+import hashlib
+import struct
+from lite_post import decode
+
+
+def layers(blob):
+    if hashlib.sha256(blob).hexdigest() != '249810588f49bb61c187fee8072735876d71ad74e0820ee8785da3a6403605f5':
+        raise ValueError('K1 module changed')
+    _, ops = decode(blob)
+    nodes = {x[2]:x for x in ops if x[0] in (43,80,128,130,198,245,4452)}
+    dots = [x for x in ops if x[0]==4452]
+    assert len(dots)==832
+    # Lower each linear accumulator independently. Follow the interior
+    # branch for each of nine taps. Skipped taps are zero padding.
+    def expression(i, terms, sign=1):
+        x=nodes[i]
+        if x[0]==43:
+            return sign*struct.unpack('<i',struct.pack('<I',x[3]))[0]
+        if x[0]==245:
+            return expression(x[5],terms,sign)
+        if x[0] in (128,130):
+            return expression(x[3],terms,sign)+expression(x[4],terms,sign if x[0]==128 else -sign)
+        assert x[0]==4452 and sign==1
+        xor=nodes[x[4]]
+        assert xor[0]==198 and nodes[xor[4]][3]==0x80808080
+        w=struct.unpack('<4b',struct.pack('<I',nodes[x[3]][3]))
+        terms.append((x[2],xor[3],w))
+        return 128*sum(w)
+    result=[]
+    for start,groups,k,channels in [(3588,4,3,16),(3768,8,1,16),(4517,4,1,32)]:
+        out=groups*4
+        weights=[0]*(k*k*channels*out)
+        biases=[]
+        roots=[n for j in range(groups) for n in nodes[start+j*({3588:32,3768:85,4517:155}[start])][3:]]
+        for oc,root in enumerate(roots):
+            terms=[]
+            biases.append(expression(root,terms))
+            terms.sort()
+            assert len(terms)==k*k*channels//4
+            for tap in range(k*k):
+                block=terms[tap*channels//4:(tap+1)*channels//4]
+                # K1 packs all four lanes low byte first. Its two 1x1
+                # convolutions issue packed inputs in descending order.
+                block.sort(key=lambda x:x[1])
+                assert len(set(x[1] for x in block))==channels//4
+                for j,(_,_,word) in enumerate(block):
+                    for lane,v in enumerate(word):
+                        weights[(tap*channels+j*4+lane)*out+oc]=v
+        result.append((weights,biases))
+    return result
+
+
+def build(folder):
+    parsed=layers((folder/'0009.spv').read_bytes())
+    data=(folder/'fsr412_lite_zc_s8.wpack').read_bytes()
+    header=struct.Struct('<Q10Iff2I')
+    tensor=struct.Struct('<7IfiII')
+    op=struct.Struct('<10I')
+    h=list(header.unpack_from(data))
+    assert h[2:10]==[362,642,16,362,642,16,64,33] and h[13]==63
+    t=[tensor.unpack_from(data,1120+i*44) for i in range(64)]
+    pos=1120+64*44
+    ops=[op.unpack_from(data,pos+40*i) for i in range(33)]
+    payload=bytearray(data[pos+33*40:])
+    assert len(payload)==h[-1] and ops[-1]==(9,62,0,0,1,63,1,1,1,1)
+    assert t[62][1:9]==(7,1,360,640,16,4,2.,0)
+    # Consume the last unpadded tensor. Keep the original graph untouched.
+    t.pop()
+    ops.pop()
+    def add(kind,dims,scale,raw=b''):
+        i=len(t)
+        t.append((i,kind,*dims,*([0]*(4-len(dims))),len(dims),scale,0,len(payload) if raw else 0,len(raw)))
+        payload.extend(raw)
+        return i
+    def node(kind,inputs,out,params=()):
+        ops.append((kind,*inputs,*([0]*(3-len(inputs))),len(inputs),out,*params,*([0]*(4-len(params)))))
+        return out
+    def conv(src,part,k,ci,co,div,final=False):
+        w,b=parsed[part]
+        if final:
+            # roundEven((acc + 32 * shortcut) / 64) in one requantization.
+            w=w+[32*int(i==j) for i in range(16) for j in range(16)]
+        assert len(w)==k*k*ci*co and len(b)==co
+        wt=add(8,[k,k,ci,co],1/div,struct.pack('<%db'%len(w),*w))
+        bias=add(4,[co],2/div,struct.pack('<%di'%co,*b))
+        dest=add(6 if final else 7,[1,360,640,co],2.)
+        return node(1,[src,wt,bias],dest,[1,k//2])
+    first=conv(62,0,3,16,16,256)
+    second=conv(first,1,1,16,32,256)
+    relu=node(2,[second],add(7,[1,360,640,32],2.))
+    cat=node(4,[relu,62],add(7,[1,360,640,48],2.),[3])
+    h[13]=conv(cat,2,1,48,16,64,True)
+    h[5:7]=[360,640]
+    h[8:10]=[len(t),len(ops)]
+    h[-1]=len(payload)
+    output=header.pack(*h)+data[64:1120]+b''.join(tensor.pack(*x) for x in t)+b''.join(op.pack(*x) for x in ops)+payload
+    (folder/'k1_v1.wpack').write_bytes(output)
+    # Reference coefficients for the device-side test before switching graphs.
+    with (folder.parent.parent/'layer/dc_k1_weights.inc').open('w') as f:
+        for i,(w,b) in enumerate(parsed):
+            for name,typ,a in [('w','int8_t',w),('b','int32_t',b)]:
+                f.write('static const %s dc_%s%d[] = {%s};\n'%(typ,name,i,','.join(map(str,a))))

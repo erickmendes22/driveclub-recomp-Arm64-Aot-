@@ -52,18 +52,11 @@ struct DriveAA::Lite {
         }
     }
 
-    int benchmark{-1};
-    u32 trials{};
-    bool previous_in_range{};
-    u64 last_draws{};
-    std::array<u32, 60> draw_window{};
-    u32 draw_cursor{}, draw_sum{}, busy_frames{};
     bool record(vk::CommandBuffer cb, vk::Image color, vk::ImageView cv, vk::Format cf,
                 vk::Image depth, vk::ImageView dv, vk::Format df, vk::Image motion,
                 vk::ImageView mv, vk::Image output, vk::ImageView ov, u32 w, u32 h,
                 u32 ow, u32 oh, float jx, float jy, bool reset, float sharpness, bool game_motion,
                 vk::Image saved, vk::ImageView saved_view) {
-        benchmark = -1;
         if (!context || failed) return false;
         if (ow != 1280 || oh != 720 || w > ow || h > oh || w < 426 || h < 240) {
             wl_fsr412_lite_reset(context);
@@ -83,34 +76,7 @@ struct DriveAA::Lite {
         if (reset) wl_fsr412_lite_reset(context);
         dc_lite_frame(context, saved, saved_view, this, &Mark);
         const bool eligible = npu && w == 640 && h == 360 && saved_view && !reset && last == 1;
-        const int choice = scheduler.LiteChoice();
-        // Only sample sustained race-like loads. Skip startup, low-draw menus
-        // and partial frames on camera cuts. One draw counter read per frame.
-        const u64 draws = BbStats::draws.load(std::memory_order_relaxed);
-        const u64 delta = last_draws && draws >= last_draws ? draws - last_draws : 0;
-        last_draws = draws;
-        if (!eligible || delta < 750) {
-            draw_cursor = draw_sum = busy_frames = 0;
-        } else {
-            if (busy_frames == draw_window.size()) draw_sum -= draw_window[draw_cursor];
-            else ++busy_frames;
-            draw_window[draw_cursor] = u32(std::min<u64>(delta, 4000));
-            draw_sum += draw_window[draw_cursor];
-            draw_cursor = (draw_cursor + 1) % draw_window.size();
-        }
-        const bool in_range = std::abs(jx) <= 0.5f && std::abs(jy) <= 0.5f;
-        const bool can_tile = in_range && previous_in_range;
-        previous_in_range = in_range;
-        const bool trial = can_tile && busy_frames == draw_window.size() && draw_sum >= 1500 * draw_window.size() &&
-                           choice < 0 && trials < 2720;
-        if (trial && trials == 0)
-            std::printf("PERF_LITE_START sustained=60 draws=%llu\n", static_cast<unsigned long long>(delta));
-        // Balanced 17-frame blocks. 0 = build 112, bit 0 = tile pre, bit 1 = tile post.
-        constexpr int order[] = {0,1,3,2,2,3,1,0};
-        const int variant = trial ? order[(trials / 17) % 8] : (can_tile && choice > 0 ? choice : 0);
-        const int request = eligible ? 1 + variant : 0;
-        const int perf = dc_lite_select(context, request);
-        if (trial) ++trials;
+        const int perf = dc_lite_select(context, eligible);
         WlFsr4FrameDesc frame{};
         frame.seq = ++count;
         frame.render_w = w;
@@ -144,12 +110,10 @@ struct DriveAA::Lite {
             failed = true;
             return false;
         }
-        if (trial && used && dc_lite_shared(context) && perf == int(request))
-            benchmark = variant;
         if (used != last || count % 240 == 0) {
-            std::printf("GPU_LITE render=%ux%u output=1280x720 path=%s htp=%s htp_us=%u async=%d motion=%s split=1 kernel=%d shared=%d trials=%u busy=%u\n",
+            std::printf("GPU_LITE render=%ux%u output=1280x720 path=%s htp=%s htp_us=%u async=%d motion=%s split=1 perf=%d shared=%d k1=%s\n",
                         w,h,used ? "HTP" : "GPU",wl_fsr412_lite_npu_state(context),htp,used,game_motion ? "game" : "camera",
-                        perf, dc_lite_shared(context), trials, busy_frames);
+                        perf, dc_lite_shared(context), used && dc_lite_k1(context) ? "HTP" : "GPU");
             last = used;
         }
         return true;

@@ -1005,8 +1005,6 @@ public:
         bool available{};
     };
     void EnableQueueTiming();
-    int LiteChoice() const;
-    void TagLite(u32 slot, int variant);
     QueueTimingStats ReadQueueTiming();
     u64 TimelineWaitNanoseconds() const;
     void ReportSampledRenderPasses(u32 frames);
