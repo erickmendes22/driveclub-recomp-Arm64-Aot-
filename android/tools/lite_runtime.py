@@ -127,16 +127,23 @@ VkImage dc_lite_post_input(''')
     once(marker, Path(__file__).with_name('lite_k1_check.inc').read_text() + '\n' + marker)
     marker = '    if (!q) {\n        L4_LOGW("FSR 4.1.2 Lite native S8'
     once(marker, '''    if (q) {
-        wl_fsr4_qnn *candidate = wl_fsr4_qnn_init_wpack_layout(
-            c->dir, "fsr412_lite/k1_v1.wpack", "cache720/k1_v1.bin", "dc_k1_v1",
-            c->power_mode, WL_FSR4_LITE_AHB_BYTES, in_offs, out_offs);
-        if (dc_check_k1(q, candidate, in_offs, out_offs)) {
-            wl_fsr4_qnn_free(q);
-            q = candidate;
-            used_graph = "S8 + K1";
-            __atomic_store_n(&c->dc_k1, 1, __ATOMIC_RELEASE);
-        } else if (candidate) {
-            wl_fsr4_qnn_free(candidate);
+        const char *modes[] = {"even", "odd"};
+        int accepted = 0;
+        for (int i = 0; i < 2; i++) {
+            wl_fsr4_qnn *candidate = dc_load_k1(c, modes[i], 0, in_offs, out_offs);
+            if (dc_check_k1(modes[i], q, candidate, in_offs, out_offs)) {
+                wl_fsr4_qnn_free(q);
+                q = candidate;
+                used_graph = i ? "S8 + K1 odd" : "S8 + K1 even";
+                __atomic_store_n(&c->dc_k1, 1, __ATOMIC_RELEASE);
+                accepted = 1;
+                break;
+            }
+            if (candidate) wl_fsr4_qnn_free(candidate);
+        }
+        if (!accepted) {
+            dc_probe_k1(c, modes[0]);
+            dc_probe_k1(c, modes[1]);
         }
     }
 ''' + marker)

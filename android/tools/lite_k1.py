@@ -51,7 +51,7 @@ def layers(blob):
     return result
 
 
-def build(folder):
+def graph(folder, mode, probe):
     parsed=layers((folder/'0009.spv').read_bytes())
     data=(folder/'fsr412_lite_zc_s8.wpack').read_bytes()
     header=struct.Struct('<Q10Iff2I')
@@ -76,26 +76,68 @@ def build(folder):
     def node(kind,inputs,out,params=()):
         ops.append((kind,*inputs,*([0]*(3-len(inputs))),len(inputs),out,*params,*([0]*(4-len(params)))))
         return out
+    height,width = (32,32) if probe else (360,640)
+    src_id=62
+    if probe:
+        # Diagnostic graph outputs the three stages in a single 64-channel tensor.
+        t.clear()
+        ops.clear()
+        payload.clear()
+        src_id=add(5,[1,height,width,16],2.)
+        h[2:5]=[height,width,16]
+        h[10]=src_id
+        h[11]=2.
+    def feature(ch,kind=7):
+        return add(kind,[1,height,width,ch],2.)
     def conv(src,part,k,ci,co,div,final=False):
         w,b=parsed[part]
         if final:
             # roundEven((acc + 32 * shortcut) / 64) in one requantization.
             w=w+[32*int(i==j) for i in range(16) for j in range(16)]
         assert len(w)==k*k*ci*co and len(b)==co
-        wt=add(8,[k,k,ci,co],1/div,struct.pack('<%db'%len(w),*w))
-        bias=add(4,[co],2/div,struct.pack('<%di'%co,*b))
-        dest=add(6 if final else 7,[1,360,640,co],2.)
-        return node(1,[src,wt,bias],dest,[1,k//2])
-    first=conv(62,0,3,16,16,256)
+        # Exact ties to even for integer accumulator x:
+        # floor((x+3D/2-1)/(2D)) + floor((x+D/2)/(2D)).
+        # Each term changes at alternate thresholds. Saturate on the sum.
+        if mode == 'even':
+            shifts=(div//2-1,-div//2)
+            denom=2*div
+            mult=1
+        else:
+            # Odd numerators put both branches strictly between ties even
+            # when the backend rounds half values differently.
+            src=node(4,[src,src],feature(2*ci),[3])
+            w=[v for start in range(0,len(w),ci*co)
+               for v in w[start:start+ci*co]*2]
+            ci*=2
+            shifts=(div-1,1-div)
+            denom=4*div
+            mult=2
+        wt=add(8,[k,k,ci,co],1/denom,struct.pack('<%db'%len(w),*w))
+        halves=[]
+        for shift in shifts:
+            values=[mult*v+shift for v in b]
+            bias=add(4,[co],2/denom,struct.pack('<%di'%co,*values))
+            halves.append(node(1,[src,wt,bias],feature(co),[1,k//2]))
+        return node(3,halves,feature(co,6 if final and not probe else 7))
+    first=conv(src_id,0,3,16,16,256)
     second=conv(first,1,1,16,32,256)
-    relu=node(2,[second],add(7,[1,360,640,32],2.))
-    cat=node(4,[relu,62],add(7,[1,360,640,48],2.),[3])
-    h[13]=conv(cat,2,1,48,16,64,True)
-    h[5:7]=[360,640]
+    relu=node(2,[second],feature(32))
+    cat=node(4,[relu,src_id],feature(48),[3])
+    last=conv(cat,2,1,48,16,64,True)
+    h[13]=node(4,[first,relu,last],feature(64,6),[3]) if probe else last
+    h[5:8]=[height,width,64 if probe else 16]
     h[8:10]=[len(t),len(ops)]
     h[-1]=len(payload)
     output=header.pack(*h)+data[64:1120]+b''.join(tensor.pack(*x) for x in t)+b''.join(op.pack(*x) for x in ops)+payload
-    (folder/'k1_v1.wpack').write_bytes(output)
+    name='k1_'+mode+('_probe' if probe else '')+'_v2.wpack'
+    (folder/name).write_bytes(output)
+
+
+def build(folder):
+    for mode in ('even','odd'):
+        for probe in (False,True):
+            graph(folder,mode,probe)
+    parsed=layers((folder/'0009.spv').read_bytes())
     # Reference coefficients for the device-side test before switching graphs.
     with (folder.parent.parent/'layer/dc_k1_weights.inc').open('w') as f:
         for i,(w,b) in enumerate(parsed):

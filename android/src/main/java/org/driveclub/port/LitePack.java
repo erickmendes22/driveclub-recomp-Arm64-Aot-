@@ -127,7 +127,7 @@ final class LitePack {
             Files.createDirectories(dir.resolve("cache720"));
             Path shaders=Files.createDirectories(dir.resolve("fsr412_lite"));
             String[] names=c.getAssets().list("fsr412_lite");
-            if (names==null || names.length!=19) throw new IOException("Lite assets");
+            if (names==null || names.length!=22) throw new IOException("Lite assets");
             for (String name:names) {
                 try (InputStream data=c.getAssets().open("fsr412_lite/"+name)) {
                     Files.copy(data,shaders.resolve(name),StandardCopyOption.REPLACE_EXISTING);
