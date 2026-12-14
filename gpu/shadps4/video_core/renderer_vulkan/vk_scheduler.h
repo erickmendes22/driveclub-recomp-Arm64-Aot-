@@ -988,7 +988,7 @@ public:
 #ifdef __ANDROID__
     enum class SampledWork : u32 {
         DepthCopy, ReusedDepthCopy, VisibleDepthCopy, NoColorPass, ColorPass, MultiColorPass,
-        Fsr31Dispatch, GuestTemporalDispatch, FsrMotionPreparation, Count
+        Fsr31Dispatch, GuestTemporalDispatch, FsrMotionPreparation, LiteWait, LitePost, LiteExposure, LitePre, LiteRetire, Count
     };
     static constexpr u32 SampledWorkCount = u32(SampledWork::Count);
     struct QueueTimingStats {

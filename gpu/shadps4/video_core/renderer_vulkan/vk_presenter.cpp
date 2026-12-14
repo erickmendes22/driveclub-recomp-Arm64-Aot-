@@ -619,6 +619,16 @@ void ReportDrawBudget(Scheduler& scheduler, u32 batch_limit,
                     lite_mode && (*lite_mode == 'n' || *lite_mode == 'g') ? "PERF_LITE_ROUTE" : "PERF_FSR31", frames,
                     static_cast<unsigned long long>(fsr_samples), sample_ms(Work::Fsr31Dispatch));
     }
+    const auto lite_samples = [&](Work w) { return static_cast<unsigned long long>(samples(w)); };
+    if (samples(Work::LitePost) || samples(Work::LitePre) || samples(Work::LiteWait)) {
+        std::printf("PERF_LITE_PHASE gpu_ms/samples exposure=%.4f/%llu pre=%.4f/%llu "
+                    "htp_sync=%.4f/%llu post=%.4f/%llu retire=%.4f/%llu\n",
+                    sample_ms(Work::LiteExposure), lite_samples(Work::LiteExposure),
+                    sample_ms(Work::LitePre), lite_samples(Work::LitePre),
+                    sample_ms(Work::LiteWait), lite_samples(Work::LiteWait),
+                    sample_ms(Work::LitePost), lite_samples(Work::LitePost),
+                    sample_ms(Work::LiteRetire), lite_samples(Work::LiteRetire));
+    }
     const u64 guest_temporal_samples = samples(Work::GuestTemporalDispatch);
     const u64 motion_prep_samples = samples(Work::FsrMotionPreparation);
     const auto temporal_replaced = take(BbAndroidPerf::guest_temporal_replaced);

@@ -783,7 +783,8 @@ bool DriveAA::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool dlss) {
         temporal_name = "FSR 4.1.2 Lite";
         for (u32 i = 0; i < 2; ++i)
             make(lite_history[i], lite_history_view[i], vk::Format::eR16G16B16A16Sfloat,
-                 vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled, w, h);
+                 vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled |
+                     vk::ImageUsageFlagBits::eTransferSrc, w, h);
     }
 #endif
     make(motion_image, motion_view, vk::Format::eR16G16Sfloat,
@@ -1081,7 +1082,8 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
             lite_history_view[0] && lite_history_view[1];
 #endif
     const u32 prev = lite_write ^ 1u;
-    const bool compare_history = guard && lite_history_valid && !reset;
+    const bool had_guard = lite_history_valid;
+    const bool compare_history = guard && had_guard && !reset;
     if (guard) {
         const auto compute = vk::PipelineStageFlagBits2::eComputeShader;
         const std::array deps{
@@ -1295,7 +1297,9 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
     const bool ran_lite = lite->record(cmdbuf, color.GetImage(), color_view, color_format,
                      depth.GetImage(), depth_view, depth_format, vk::Image(motion_image),
                      *motion_view, vk::Image(result_image), *result_view, w, h, ow, oh,
-                     sign * frame_jitter[0], sign * frame_jitter[1], reset, sharpness, has_dc_inputs);
+                     sign * frame_jitter[0], sign * frame_jitter[1], reset || guard != had_guard, sharpness, has_dc_inputs,
+                     guard ? vk::Image(lite_history[lite_write]) : vk::Image{},
+                     guard ? *lite_history_view[lite_write] : vk::ImageView{});
     if (lite_timing) scheduler.EndTemporalTiming(*lite_timing);
     const vk::Image post_input = ran_lite ? vk::Image(dc_lite_post_input(lite->context)) : color.GetImage();
     const bool delayed_input = post_input != color.GetImage();
@@ -1305,8 +1309,9 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
                     vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eMemoryRead,
                     vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead);
             fsr_capture->Read(CaptureStage::FsrInput, instance, scheduler, cmdbuf, post_input,
-                              vk::ImageLayout::eGeneral, color_format, {w, h},
-                              delayed_input ? "Lite HTP matched postpass input" :
+                              vk::ImageLayout::eGeneral,
+                              ran_lite && dc_lite_shared(lite->context) ? vk::Format::eR16G16B16A16Sfloat : color_format,
+                              {w, h}, delayed_input ? "Lite HTP matched postpass input" :
                               ran_lite ? "Lite current HDR input" : "FSR 3.1 color before reconstruction");
             barrier(post_input, vk::ImageLayout::eGeneral,
                     vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead,

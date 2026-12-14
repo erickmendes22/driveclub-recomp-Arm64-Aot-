@@ -38,10 +38,25 @@ struct DriveAA::Lite {
         }
     }
 
+    std::optional<u32> timing;
+    static void Mark(void* opaque, int phase) {
+        using Work = Scheduler::SampledWork;
+        auto& l = *static_cast<Lite*>(opaque);
+        if (phase == 0) {
+            if (l.timing) l.scheduler.EndTemporalTiming(*l.timing);
+            l.timing.reset();
+        } else {
+            constexpr Work stages[] = {Work::LiteWait, Work::LitePost, Work::LiteExposure,
+                                       Work::LitePre, Work::LiteRetire};
+            l.timing = l.scheduler.BeginTemporalTiming(stages[phase - 1]);
+        }
+    }
+
     bool record(vk::CommandBuffer cb, vk::Image color, vk::ImageView cv, vk::Format cf,
                 vk::Image depth, vk::ImageView dv, vk::Format df, vk::Image motion,
                 vk::ImageView mv, vk::Image output, vk::ImageView ov, u32 w, u32 h,
-                u32 ow, u32 oh, float jx, float jy, bool reset, float sharpness, bool game_motion) {
+                u32 ow, u32 oh, float jx, float jy, bool reset, float sharpness, bool game_motion,
+                vk::Image saved, vk::ImageView saved_view) {
         if (!context || failed) return false;
         if (ow != 1280 || oh != 720 || w > ow || h > oh || w < 426 || h < 240) {
             wl_fsr412_lite_reset(context);
@@ -59,6 +74,7 @@ struct DriveAA::Lite {
             pending.pop_front();
         }
         if (reset) wl_fsr412_lite_reset(context);
+        dc_lite_frame(context, saved, saved_view, this, &Mark);
         WlFsr4FrameDesc frame{};
         frame.seq = ++count;
         frame.render_w = w;
@@ -93,8 +109,9 @@ struct DriveAA::Lite {
             return false;
         }
         if (used != last || count % 240 == 0) {
-            std::printf("GPU_LITE render=%ux%u output=1280x720 path=%s htp=%s htp_us=%u async=%d motion=%s\n",
-                        w,h,used ? "HTP" : "GPU",wl_fsr412_lite_npu_state(context),htp,used,game_motion ? "game" : "camera");
+            std::printf("GPU_LITE render=%ux%u output=1280x720 path=%s htp=%s htp_us=%u async=%d motion=%s fused=%d shared=%d\n",
+                        w,h,used ? "HTP" : "GPU",wl_fsr412_lite_npu_state(context),htp,used,game_motion ? "game" : "camera",
+                        dc_lite_fused(context), dc_lite_shared(context));
             last = used;
         }
         return true;

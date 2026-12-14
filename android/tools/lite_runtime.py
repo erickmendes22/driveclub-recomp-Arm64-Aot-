@@ -1,0 +1,103 @@
+"""Driveclub adapter for the pinned NeuralScale layer. No change to model dimensions."""
+def tune(name, s):
+    if name.endswith('fsr412_lite.h'):
+        return s.replace('VkImage dc_lite_post_input', '''void dc_lite_frame(WlFsr412Lite*, VkImage, VkImageView, void*, void (*)(void*,int));
+int dc_lite_shared(WlFsr412Lite*);
+int dc_lite_fused(WlFsr412Lite*);
+VkImage dc_lite_post_input''')
+    if not name.endswith('fsr412_lite.c'):
+        return s
+    def once(a,b):
+        nonlocal s
+        if s.count(a)!=1: raise ValueError(('Lite runtime drift',a,s.count(a)))
+        s=s.replace(a,b)
+    once('    VkImage post_input;', '''    VkImage post_input, saved_color, shared_img[2];
+    VkImageView saved_view, shared_view[2];
+    int shared_post, fused;
+    void *dc_user;
+    void (*dc_mark)(void*,int);
+    uint64_t dc_wait_us, dc_calls, dc_events, dc_ready, dc_shared;''')
+    once('VkImage dc_lite_post_input(', '''void dc_lite_frame(WlFsr412Lite* c, VkImage img, VkImageView view,
+                   void* user, void (*mark)(void*,int)) {
+    c->saved_color = img;
+    c->saved_view = view;
+    c->dc_user = user;
+    c->dc_mark = mark;
+    c->shared_post = 0;
+}
+int dc_lite_shared(WlFsr412Lite* c) { return c->shared_post; }
+int dc_lite_fused(WlFsr412Lite* c) { return c->fused; }
+static void dc_timing(WlFsr412Lite *c, int stage) {
+    if (c->dc_mark) c->dc_mark(c->dc_user,stage);
+}
+VkImage dc_lite_post_input(''')
+    # K1 and K2 share their layout. Use the split shaders if pipeline creation fails.
+    once('        c->pipe[i] = l4_load_pipe', '''        if (i == 10u) {
+            c->pipe[i] = l4_load_pipe(vk, fsr4_dir, "post.spv", pd->entry, c->pl[i], 0);
+            if (c->pipe[i]) { c->fused = 1; continue; }
+        }
+        c->pipe[i] = l4_load_pipe''')
+    once('    c->pipe_k2 = l4_load_pipe','    if (!c->fused) c->pipe_k2 = l4_load_pipe')
+    once('    if (!c->pipe_k2) {','    if (!c->fused && !c->pipe_k2) {')
+    s=s.replace('l4_run_pass(c, cb, c->pipe_k2,','if (!c->fused) l4_run_pass(c, cb, c->pipe_k2,')
+    # DriveAA already transitions its three inputs to GENERAL and synchronizes writes.
+    s=s.replace('VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL','VK_IMAGE_LAYOUT_GENERAL')
+    # Reuse the motion validator's unfiltered HDR+depth image. Only RGB is sampled.
+    once('if (prev_ready && c->npu_color_copy[prev].view) {', '''if (prev_ready && (c->shared_view[prev] || c->npu_color_copy[prev].view)) {
+            c->shared_post = c->shared_view[prev] != VK_NULL_HANDLE;''')
+    once('c->post_input = c->npu_color_copy[prev].img;', '''c->post_input = c->shared_post ? c->shared_img[prev] : c->npu_color_copy[prev].img;''')
+    once('c->npu_color_copy[prev].view, VK_IMAGE_LAYOUT_GENERAL, (1u << 10)',
+         '(c->shared_post ? c->shared_view[prev] : c->npu_color_copy[prev].view), VK_IMAGE_LAYOUT_GENERAL, (1u << 10)')
+    once('        l4_ensure_color_copy(c, cb, cur, color_fmt, rw, rh);', '''        c->shared_img[cur] = c->saved_color;
+        c->shared_view[cur] = c->saved_view;
+        if (!c->saved_view) {
+        l4_ensure_color_copy(c, cb, cur, color_fmt, rw, rh);''')
+    once('        c->npu_prev_c[cur] = k;', '''        }
+        c->npu_prev_c[cur] = k;''')
+    # A completed host write predating submission only needs visibility. Keep the GPU
+    # event for outstanding inferences. Never read the slot before worker completion.
+    once('        int prev_ready = 0;', '        int prev_ready = 0, done_before_submit = 0;')
+    once('            prev_ready = (c->npu_slot_submitted[prev] && c->npu_slot_meta_valid[prev]);','''            prev_ready = (c->npu_slot_submitted[prev] && c->npu_slot_meta_valid[prev]);
+            if (prev_ready) {
+                pthread_mutex_lock(&c->npu_mu);
+                done_before_submit = c->npu_slot_done[prev];
+                pthread_mutex_unlock(&c->npu_mu);
+            }''')
+    once('            if (use_gpu_event_async) {\n                wl_gpu_timer_pause', '''            dc_timing(c, 1);
+            if (use_gpu_event_async && !done_before_submit) {
+                ++c->dc_events;
+                wl_gpu_timer_pause''')
+    once('            l4_run_pass(c, cb, c->pipe[10], 10u, pslot', '''            dc_timing(c, 0);
+            if (done_before_submit) ++c->dc_ready;
+            if (c->shared_post) ++c->dc_shared;
+            dc_timing(c, 2);
+            l4_run_pass(c, cb, c->pipe[10], 10u, pslot''')
+    once('            wrote_out = 1;\n        }\n\n        // Reset ev_async_done', '''            dc_timing(c, 0);
+            wrote_out = 1;
+        }
+
+        // Reset ev_async_done''')
+    once('        c->diag_cpu_wait_us += cw_us;', '''        c->diag_cpu_wait_us += cw_us;
+        c->dc_wait_us += cw_us;
+        if (++c->dc_calls == 240) {
+            printf("PERF_HTP frames=240 sync_cpu_us_avg=%.2f event_waits=%u already_done=%u reused=%u fused=%d\\n",
+                   c->dc_wait_us / 240.0, (unsigned)c->dc_events, (unsigned)c->dc_ready,
+                   (unsigned)c->dc_shared, c->fused);
+            c->dc_wait_us = c->dc_calls = c->dc_events = c->dc_ready = c->dc_shared = 0;
+        }''')
+    start=s.index('        // 2. Run prepass(N)')
+    i=s.index('        if (run_spd) l4_run_pass',start)
+    j=s.index('        l4_mem_bar',i)
+    s=s[:i]+'''        if (run_spd) {
+            dc_timing(c, 3);
+            l4_run_pass(c, cb, c->pipe[0], 0u, slot, rw, rh, 0);
+            dc_timing(c, 0);
+        }
+        dc_timing(c, 4);
+        l4_run_pass(c, cb, c->pipe[1], 1u, slot, rw, rh, run_spd ? 1 : 0);
+        dc_timing(c, 0);
+        dc_timing(c, 5);
+'''+s[j:]
+    once('        c->npu_prev_c[cur] = k;', '''        dc_timing(c, 0);
+        c->npu_prev_c[cur] = k;''')
+    return s

@@ -270,7 +270,9 @@ void Scheduler::EndDepthCopyTiming(u32 slot) {
 }
 
 std::optional<u32> Scheduler::BeginTemporalTiming(SampledWork work) {
-    return queue_timing ? queue_timing->BeginSample(*this, work, 17) : std::nullopt;
+    // Stagger detailed samples so the 17-frame aggregate is normally uninstrumented.
+    return queue_timing ? queue_timing->BeginSample(*this, work, work >= SampledWork::LiteWait ? 61 : 17)
+                        : std::nullopt;
 }
 
 void Scheduler::EndTemporalTiming(u32 slot) {

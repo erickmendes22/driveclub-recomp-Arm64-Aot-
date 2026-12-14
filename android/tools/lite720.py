@@ -127,7 +127,8 @@ def native(name, data):
     if name.endswith('fsr4_qnn.h'):
         for old,new in [(8342464,hi*16),(16687104,out),(25030656,stride)]:
             s = s.replace(str(old)+'u',str(new)+'u')
-    return s.encode()
+    from lite_runtime import tune
+    return tune(name, s).encode()
 
 def stage(validate=True):
     for name in PINS:
@@ -145,6 +146,8 @@ def stage(validate=True):
         dest.write_bytes(data)
         if validate and name.endswith('.spv'):
             subprocess.run(['spirv-val','--target-env','vulkan1.3',str(dest)],check=True)
+    from lite_post import build
+    build(ASSETS / "fsr412_lite")
     # Resolve through the selected Vulkan driver, never through the system loader.
     dispatch = (OUT/'layer/fsr4_pipeline.h').read_text()
     with (OUT/'layer/dispatch.inc').open('w') as f:

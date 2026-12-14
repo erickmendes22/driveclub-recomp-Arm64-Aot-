@@ -2927,8 +2927,12 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
 #ifdef __ANDROID__
     // Only the two observed variants whose sole effect is a write to the
     // color image can be replaced by the FSR experiment's full-color copy.
+    // Android uses BB_AA=fsr3 and BB_UPSCALER=none for both reconstruction backends.
+    const int standalone = BbSettings::Get().upscaler.load(std::memory_order_relaxed);
     const bool replaceable_temporal = upscaler_temporal && main_temporal &&
-        BbSettings::Get().upscaler.load(std::memory_order_relaxed) == BbSettings::UpscalerFsr3 &&
+        drive_aa->Upscaling() &&
+        BbSettings::Get().aa_mode.load(std::memory_order_relaxed) == BbSettings::AaFsr3 &&
+        (standalone == BbSettings::UpscalerOff || standalone == BbSettings::UpscalerFsr3) &&
         !trace_temporal && !temporal_test && !FrameCapture::Active() &&
         cs_program.dim_x != 0 && cs_program.dim_y != 0 && cs_program.dim_z == 1 &&
         !cs.images[aa_out].is_array && !cs.images[aa_out].is_atomic &&
