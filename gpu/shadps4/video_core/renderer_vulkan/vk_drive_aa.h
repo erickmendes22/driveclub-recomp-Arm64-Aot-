@@ -165,6 +165,11 @@ private:
     FfxVkPortableUpscaleContext* context = nullptr;
     VideoCore::UniqueImage motion_image, result_image;
     vk::UniqueImageView motion_view, result_view;
+    VideoCore::UniqueImage lite_history[2];
+    vk::UniqueImageView lite_history_view[2];
+    u32 lite_write = 0;
+    bool lite_history_valid = false;
+    std::array<float, 2> lite_previous_jitter{};
     /// DLSS writes here when the result is sharpened into result_image afterwards.
     VideoCore::UniqueImage raw_image;
     vk::UniqueImageView raw_view;

@@ -36,7 +36,11 @@ final class PatchSettingsDialog {
         Group photo = new Group(form, R.string.photo_mode, R.string.group_photo_hint,
                 current.disablePhotomodeProcessing || current.freePhotomodeCamera);
         TextView note = new TextView(activity);
-        note.setText(render.fsrMode == 0 ? R.string.next_launch : R.string.group_fsr_hint);
+        if (render.fsrMode >= PerformanceSettings.RenderOptions.LITE_GPU) {
+            note.setText(activity.getString(R.string.group_fsr_hint).replace("FSR 3.1", "FSR 4.1.2 Lite"));
+        } else {
+            note.setText(render.fsrMode == 0 ? R.string.next_launch : R.string.group_fsr_hint);
+        }
         note.setTextSize(13);
         note.setTextColor(0xffb8b9c6);
         form.addView(note);

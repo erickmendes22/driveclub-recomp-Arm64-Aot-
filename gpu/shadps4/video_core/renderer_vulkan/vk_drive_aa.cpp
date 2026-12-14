@@ -619,7 +619,7 @@ void DriveAA::CreatePipeline() {
             }));
     device.destroyShaderModule(sharpen_module);
 
-    const std::array<vk::DescriptorSetLayoutBinding, 6> dc_bindings = {{
+    const std::array<vk::DescriptorSetLayoutBinding, 9> dc_bindings = {{
         {.binding = 0,
          .descriptorType = vk::DescriptorType::eStorageBuffer,
          .descriptorCount = 1,
@@ -644,6 +644,12 @@ void DriveAA::CreatePipeline() {
          .descriptorType = vk::DescriptorType::eStorageImage,
          .descriptorCount = 1,
          .stageFlags = vk::ShaderStageFlagBits::eCompute},
+        {.binding = 6, .descriptorType = vk::DescriptorType::eSampledImage,
+         .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
+        {.binding = 7, .descriptorType = vk::DescriptorType::eSampledImage,
+         .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
+        {.binding = 8, .descriptorType = vk::DescriptorType::eStorageImage,
+         .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
     }};
     dc_motion_desc_layout = Check(device.createDescriptorSetLayoutUnique({
         .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
@@ -652,7 +658,7 @@ void DriveAA::CreatePipeline() {
     }));
     const vk::PushConstantRange dc_range{.stageFlags = vk::ShaderStageFlagBits::eCompute,
                                          .offset = 0,
-                                         .size = 8 * sizeof(u32)};
+                                         .size = 10 * sizeof(u32)};
     dc_motion_pipeline_layout = Check(device.createPipelineLayoutUnique({
         .setLayoutCount = 1,
         .pSetLayouts = &*dc_motion_desc_layout,
@@ -745,6 +751,8 @@ bool DriveAA::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool dlss) {
         }
     }
     const char* temporal_name = "FSR 3.1";
+    lite_history_valid = false;
+    lite_write = 0;
     const auto device = instance.GetDevice();
     const auto allocator = instance.GetAllocator();
     const auto make = [&](VideoCore::UniqueImage& image, vk::UniqueImageView& view,
@@ -769,6 +777,15 @@ bool DriveAA::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool dlss) {
             .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
         }));
     };
+#ifdef __ANDROID__
+    if (!lite) lite = std::make_unique<Lite>(instance, scheduler);
+    if (lite->context && !lite->failed && ow == 1280 && oh == 720) {
+        temporal_name = "FSR 4.1.2 Lite";
+        for (u32 i = 0; i < 2; ++i)
+            make(lite_history[i], lite_history_view[i], vk::Format::eR16G16B16A16Sfloat,
+                 vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled, w, h);
+    }
+#endif
     make(motion_image, motion_view, vk::Format::eR16G16Sfloat,
          vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled, w, h);
     make(result_image, result_view, vk::Format::eR16G16B16A16Sfloat,
@@ -1057,6 +1074,25 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
                                ? View(depth, depth.info.pixel_format, vk::ImageAspectFlagBits::eStencil)
                                : depth_view;
 
+    bool guard = false;
+#ifdef __ANDROID__
+    guard = lite && lite->context && !lite->failed && has_dc_inputs && current_gbuffer_id &&
+            ow == 1280 && oh == 720 && w >= 426 && h >= 240 && w <= ow && h <= oh &&
+            lite_history_view[0] && lite_history_view[1];
+#endif
+    const u32 prev = lite_write ^ 1u;
+    const bool compare_history = guard && lite_history_valid && !reset;
+    if (guard) {
+        const auto compute = vk::PipelineStageFlagBits2::eComputeShader;
+        const std::array deps{
+            image_barrier(vk::Image(lite_history[lite_write]), vk::ImageLayout::eUndefined,
+                          compute, vk::AccessFlagBits2::eNone, compute, vk::AccessFlagBits2::eShaderWrite),
+            image_barrier(vk::Image(lite_history[prev]), compare_history ? vk::ImageLayout::eGeneral :
+                          vk::ImageLayout::eUndefined, compute, vk::AccessFlagBits2::eShaderWrite,
+                          compute, vk::AccessFlagBits2::eShaderRead)};
+        cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 2, .pImageMemoryBarriers = deps.data()});
+    }
+    lite_history_valid = false;
     vk::ImageView gbuffer_view{};
     if (has_dc_inputs && current_gbuffer_id) {
         auto& gbuffer = texture_cache.GetImage(current_gbuffer_id);
@@ -1089,7 +1125,12 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
             .imageView = *motion_view,
             .imageLayout = vk::ImageLayout::eGeneral,
         };
-        const std::array<vk::WriteDescriptorSet, 6> writes = {{
+        const vk::DescriptorImageInfo scene{.imageView = color_view, .imageLayout = vk::ImageLayout::eGeneral};
+        const vk::DescriptorImageInfo old_scene{.imageView = guard ? *lite_history_view[prev] : color_view,
+                                                 .imageLayout = vk::ImageLayout::eGeneral};
+        const vk::DescriptorImageInfo new_scene{.imageView = guard ? *lite_history_view[lite_write] : *result_view,
+                                                 .imageLayout = vk::ImageLayout::eGeneral};
+        const std::array<vk::WriteDescriptorSet, 9> writes = {{
             {.dstBinding = 0,
              .descriptorCount = 1,
              .descriptorType = vk::DescriptorType::eStorageBuffer,
@@ -1114,11 +1155,18 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
              .descriptorCount = 1,
              .descriptorType = vk::DescriptorType::eStorageImage,
              .pImageInfo = &motion_desc_info},
+            {.dstBinding = 6, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage,
+             .pImageInfo = &scene},
+            {.dstBinding = 7, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage,
+             .pImageInfo = &old_scene},
+            {.dstBinding = 8, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage,
+             .pImageInfo = &new_scene},
         }};
         const struct {
             float size_x, size_y;
             float jitter_x, jitter_y;
-            u32 offset_frame, offset_camera, offset_objects, pad;
+            u32 offset_frame, offset_camera, offset_objects, history_mode;
+            float prev_x, prev_y;
         } dc_push{
             .size_x = float(w),
             .size_y = float(h),
@@ -1127,7 +1175,9 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
             .offset_frame = current_dc_inputs.dword_offsets[0],
             .offset_camera = current_dc_inputs.dword_offsets[1],
             .offset_objects = current_dc_inputs.dword_offsets[2],
-            .pad = 0,
+            .history_mode = compare_history ? 2u : (guard ? 1u : 0u),
+            .prev_x = lite_previous_jitter[0],
+            .prev_y = lite_previous_jitter[1],
         };
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *dc_motion_pipeline);
         cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *dc_motion_pipeline_layout, 0,
@@ -1239,28 +1289,41 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
                            ? -1.0f
                            : 1.0f;
 #ifdef __ANDROID__
-    if (!lite) lite = std::make_unique<Lite>(instance, scheduler);
     const bool lite_active = lite->context && !lite->failed;
     using CaptureStage = AndroidGraphicsCapture::Stage;
-    if (fsr_capture && fsr_capture->Reserve(CaptureStage::FsrInput)) {
-        if (can_read_color) {
-            fsr_capture->Read(CaptureStage::FsrInput, instance, scheduler, cmdbuf, color.GetImage(),
-                              vk::ImageLayout::eGeneral, color_format, {w, h},
-                              lite_active ? "Lite current HDR input" : "FSR 3.1 color before reconstruction");
-            barrier(color.GetImage(), vk::ImageLayout::eGeneral,
-                    vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead,
-                    vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
-        } else {
-            fsr_capture->Skip(CaptureStage::FsrInput, "scene image cannot be copied to a buffer");
-        }
-    }
     const auto lite_timing = lite_active ? scheduler.BeginTemporalTiming(Scheduler::SampledWork::Fsr31Dispatch) : std::nullopt;
     const bool ran_lite = lite->record(cmdbuf, color.GetImage(), color_view, color_format,
                      depth.GetImage(), depth_view, depth_format, vk::Image(motion_image),
                      *motion_view, vk::Image(result_image), *result_view, w, h, ow, oh,
                      sign * frame_jitter[0], sign * frame_jitter[1], reset, sharpness, has_dc_inputs);
     if (lite_timing) scheduler.EndTemporalTiming(*lite_timing);
+    const vk::Image post_input = ran_lite ? vk::Image(dc_lite_post_input(lite->context)) : color.GetImage();
+    const bool delayed_input = post_input != color.GetImage();
+    if (fsr_capture && fsr_capture->Reserve(CaptureStage::FsrInput)) {
+        if (delayed_input || can_read_color) {
+            barrier(post_input, vk::ImageLayout::eGeneral, all,
+                    vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eMemoryRead,
+                    vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead);
+            fsr_capture->Read(CaptureStage::FsrInput, instance, scheduler, cmdbuf, post_input,
+                              vk::ImageLayout::eGeneral, color_format, {w, h},
+                              delayed_input ? "Lite HTP matched postpass input" :
+                              ran_lite ? "Lite current HDR input" : "FSR 3.1 color before reconstruction");
+            barrier(post_input, vk::ImageLayout::eGeneral,
+                    vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead,
+                    all, vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite);
+        } else {
+            fsr_capture->Skip(CaptureStage::FsrInput, "scene image cannot be copied to a buffer");
+        }
+    }
     if (ran_lite) {
+        if (guard && lite->count % 240 == 0)
+            std::printf("GPU_LITE guard=%s post_input=%s\n", compare_history ? "active" : "seed",
+                        delayed_input ? "previous" : "current");
+        if (guard) {
+            lite_write = prev;
+            lite_previous_jitter = frame_jitter;
+            lite_history_valid = true;
+        }
         dispatched = true;
     } else
 #endif
@@ -1462,8 +1525,8 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
                 vk::AccessFlagBits2::eTransferRead);
         fsr_capture->Read(CaptureStage::FsrOutput, instance, scheduler, cmdbuf, result,
                           vk::ImageLayout::eGeneral, vk::Format::eR16G16B16A16Sfloat, {ow, oh},
-                          lite_active && !lite->failed
-                              ? (lite->last == 1 ? "Lite async HTP before HUD (previous scene)" : "Lite GPU before HUD")
+                          ran_lite
+                              ? (delayed_input ? "Lite async HTP before HUD (previous scene)" : "Lite GPU before HUD")
                               : "FSR 3.1 reconstructed color before HUD");
         barrier(result, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eTransfer,
                 vk::AccessFlagBits2::eTransferRead, all, rw);

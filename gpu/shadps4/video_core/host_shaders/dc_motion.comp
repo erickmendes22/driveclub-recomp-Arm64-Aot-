@@ -17,10 +17,15 @@ layout(binding = 3) uniform texture2D gbuffer_tex; // RGBA8; alpha * 255, low 6 
 layout(binding = 4) uniform texture2D depth_tex;   // D32, reversed (1 = near)
 layout(binding = 5, rg16f) uniform writeonly image2D motion_img;
 
+layout(binding = 6) uniform texture2D scene_tex;
+layout(binding = 7) uniform texture2D prev_tex;
+layout(binding = 8, rgba16f) uniform writeonly image2D next_img;
+
 layout(push_constant) uniform Constants {
     vec2 size;      // pixels
     vec2 jitter;    // this frame's viewport shift in pixels (x right, y down)
-    uvec4 offsets;  // dwords from each binding's (aligned) start to the game's buffer
+    uvec4 offsets;  // xyz: dword offsets, w: 0 off, 1 seed only, 2 validate
+    vec2 prev_jitter;
 };
 
 float F(uint v) {
@@ -78,5 +83,33 @@ void main() {
         motion = vec2(0.0);
     }
     motion = clamp(motion, -size, size);
+    if (offsets.w != 0u) {
+        // Reject disocclusions before the Lite prepass samples recurrent history.
+        // Never feed filtered output back into the test.
+        vec3 rgb = texelFetch(scene_tex, pixel, 0).rgb;
+        imageStore(next_img, pixel, vec4(rgb, depth));
+        if (offsets.w == 2u) {
+            vec2 pos = vec2(pixel) + motion + prev_jitter - jitter;
+            ivec2 base = ivec2(floor(pos));
+            ivec2 last = ivec2(size) - 1;
+            ivec2 lo = clamp(base, ivec2(0), last);
+            ivec2 hi = clamp(base + 1, ivec2(0), last);
+            vec4 a = texelFetch(prev_tex, lo, 0);
+            vec4 b = texelFetch(prev_tex, ivec2(hi.x, lo.y), 0);
+            vec4 c = texelFetch(prev_tex, ivec2(lo.x, hi.y), 0);
+            vec4 d = texelFetch(prev_tex, hi, 0);
+            vec4 mn = min(min(a,b),min(c,d));
+            vec4 mx = max(max(a,b),max(c,d));
+            vec3 error = abs(rgb - clamp(rgb, mn.rgb, mx.rgb));
+            vec3 tolerance = 0.012 + 0.28 * max(rgb, mx.rgb);
+            bool changed = any(greaterThan(error, tolerance));
+            float dz = abs(depth - clamp(depth, mn.a, mx.a));
+            bool uncovered = dz > max(0.000015, depth * 0.18);
+            // A finite UV outside [0,1] selects the model's no-history path.
+            if (uncovered || (changed && (dot(motion,motion) > 0.25 ||
+                                         any(greaterThan(error, tolerance * 2.0)))))
+                motion = 2.0 * size;
+        }
+    }
     imageStore(motion_img, pixel, vec4(motion, 0.0, 0.0));
 }

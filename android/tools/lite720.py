@@ -109,6 +109,21 @@ def native(name, data):
             if '{'+a+', 1u}' not in s: raise ValueError(a)
             s = s.replace('{'+a+', 1u}', '{'+b+', 1u}')
         s = s.replace('v81/fsr412_lite_', 'cache720/fsr412_lite_')
+        # Match a diagnostic readback to the exact K1/K2 source, including async HTP.
+        for before, after in [
+            ('struct WlFsr412Lite {', 'struct WlFsr412Lite {\n    VkImage post_input;'),
+            ('VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {',
+             'VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {'),
+            ('int wl_fsr412_lite_dispatch(', 'VkImage dc_lite_post_input(WlFsr412Lite *c) { return c->post_input; }\nint wl_fsr412_lite_dispatch('),
+            ('    uint32_t rw = frame->render_w, rh = frame->render_h;', '    c->post_input = color_img;\n    uint32_t rw = frame->render_w, rh = frame->render_h;'),
+            ('if (prev_ready && c->npu_color_copy[prev].view) {',
+             'if (prev_ready && c->npu_color_copy[prev].view) {\n            c->post_input = c->npu_color_copy[prev].img;')
+        ]:
+            if s.count(before) != 1: raise ValueError('Lite capture source: ' + before)
+            s = s.replace(before, after)
+    if name.endswith('fsr412_lite.h'):
+        s = s.replace('typedef struct WlFsr412Lite WlFsr412Lite;',
+                      'typedef struct WlFsr412Lite WlFsr412Lite;\nVkImage dc_lite_post_input(WlFsr412Lite *c);')
     if name.endswith('fsr4_qnn.h'):
         for old,new in [(8342464,hi*16),(16687104,out),(25030656,stride)]:
             s = s.replace(str(old)+'u',str(new)+'u')
