@@ -127,3 +127,56 @@ static void dc_probe_k1(WlFsr412Lite *c, const char *mode) {
            mode, pixels, err[0], err[1], err[2]);
     if (q) wl_fsr4_qnn_free(q);
 }
+
+// Only the HTP K2 variant needs the wider layout. Keep all offsets 4 KiB aligned.
+enum { DC_HEAD_BYTES = 640*360*32*2,
+       DC_HEAD_STRIDE = WL_FSR4_LITE_OUT_OFFSET + DC_HEAD_BYTES };
+
+static wl_fsr4_qnn *dc_try_head(WlFsr412Lite *c, wl_fsr4_qnn *k1, const char *mode,
+                                 const uint64_t in[2], const uint64_t out[2]) {
+    const uint64_t hi[2] = {0, DC_HEAD_STRIDE};
+    const uint64_t ho[2] = {WL_FSR4_LITE_OUT_OFFSET, DC_HEAD_STRIDE + WL_FSR4_LITE_OUT_OFFSET};
+    char model[80], cache[80], name[48];
+    snprintf(name, sizeof name, "k2_%s_v1", mode);
+    snprintf(model, sizeof model, "fsr412_lite/%s.wpack", name);
+    snprintf(cache, sizeof cache, "cache720/%s.bin", name);
+    wl_fsr4_qnn *q = wl_fsr4_qnn_init_wpack_layout(c->dir, model, cache, name,
+            c->power_mode, 2u*DC_HEAD_STRIDE, hi, ho);
+    int8_t *a = wl_fsr4_qnn_mapped(k1);
+    int8_t *b = q ? wl_fsr4_qnn_mapped(q) : NULL;
+    unsigned compared = 0, errors = 0, peak = 0, clipped = 0;
+    double ms = 0;
+    for (int slot = 0; a && b && slot < 2; slot++) {
+        // Reuse the two K1 test inputs and verified outputs before Vulkan binding.
+        memcpy(b+hi[slot], a+in[slot], WL_FSR4_LITE_IN_BYTES);
+        if (!wl_fsr4_qnn_exec_offsets_zc(q, slot, hi[slot], WL_FSR4_LITE_IN_BYTES,
+                                        ho[slot], DC_HEAD_BYTES, 0, &ms)) break;
+        for (int n = 0; n < 128; n++) {
+            int x = n < 4 ? (n&1)*639 : (n*193+slot*311)%640;
+            int y = n < 4 ? (n/2)*359 : (n*137+slot*113)%360;
+            const int8_t *src = a+out[slot]+(y*640+x)*16;
+            const uint16_t *dst = (const uint16_t *)(b+ho[slot])+(y*640+x)*32;
+            for (int j = 0; j < 32; j++) {
+                int v = dc_b3[j];
+                for (int i = 0; i < 16; i++) v += src[i]*dc_w3[i*32+j];
+                if (v < -32768 || v > 32767) clipped++;
+                int d = v - ((int)dst[j]-32768);
+                unsigned diff = (unsigned)(d < 0 ? -d : d);
+                if (diff > peak) peak = diff;
+                errors += diff != 0;
+                compared++;
+            }
+        }
+    }
+    int ok = compared == 8192 && !errors;
+    printf("PERF_K2_CHECK mode=%s compiled=%d compared=%u mismatches=%u max_error=%u clipped=%u htp_ms=%.3f selected=%s reason=%s\n",
+           mode, q != NULL, compared, errors, peak, clipped, ms, ok ? "HTP" : "GPU",
+           q ? "checked" : wl_fsr4_qnn_last_error());
+    if (ok) return q;
+    if (q) wl_fsr4_qnn_free(q);
+    return NULL;
+}
+
+int dc_lite_head(WlFsr412Lite *c) {
+    return __atomic_load_n(&c->dc_head, __ATOMIC_ACQUIRE);
+}

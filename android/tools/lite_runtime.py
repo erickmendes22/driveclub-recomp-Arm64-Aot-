@@ -4,8 +4,16 @@ def tune(name, s):
         return s.replace('VkImage dc_lite_post_input', '''void dc_lite_frame(WlFsr412Lite*, VkImage, VkImageView, void*, void (*)(void*,int));
 int dc_lite_shared(WlFsr412Lite*);
 int dc_lite_k1(WlFsr412Lite*);
+int dc_lite_head(WlFsr412Lite*);
 int dc_lite_select(WlFsr412Lite*, int);
 VkImage dc_lite_post_input''')
+    if name.endswith('fsr4_qnn.c'):
+        tag = '        if (td.kind == WPK_TK_APP_WRITE) {'
+        if s.count(tag)!=1: raise ValueError('QNN tensor adapter changed')
+        return s.replace(tag, '''        if (td.kind == 10 || td.kind == 11) {
+            t->v1.type = td.kind == 10 ? QNN_TENSOR_TYPE_NATIVE : QNN_TENSOR_TYPE_APP_READ;
+            t->v1.dataType = 0x0416; // QNN_DATATYPE_UFIXED_POINT_16
+        } else if (td.kind == WPK_TK_APP_WRITE) {''')
     if not name.endswith('fsr412_lite.c'):
         return s
     def once(a,b):
@@ -14,8 +22,8 @@ VkImage dc_lite_post_input''')
         s=s.replace(a,b)
     once('    VkImage post_input;', '''    VkImage post_input, saved_color, shared_img[2];
     VkImageView saved_view, shared_view[2];
-    int shared_post, perf, dc_k1;
-    VkPipeline fast_pre, fast_k1, fast_k2;
+    int shared_post, perf, dc_k1, dc_head;
+    VkPipeline fast_pre, fast_k1, fast_k2, compact_pre, compose;
     void *dc_user;
     void (*dc_mark)(void*,int);
     uint64_t dc_wait_us, dc_calls, dc_events, dc_ready, dc_shared;''')
@@ -39,28 +47,35 @@ VkImage dc_lite_post_input(''')
     # The two output stages stay separate to limit simultaneous live registers.
     once('        c->pipe[i] = l4_load_pipe', '''        if (i == 1u)
             c->fast_pre = l4_load_pipe(vk, fsr4_dir, "perf0.spv", pd->entry, c->pl[i], pass_sg32);
+        if (i == 1u)
+            c->compact_pre = l4_load_pipe(vk, fsr4_dir, "compact0.spv", pd->entry, c->pl[i], pass_sg32);
         if (i == 10u) {
+            c->compose = l4_load_pipe(vk, fsr4_dir, "htp13.spv", pd->entry, c->pl[i], 0);
             c->fast_k1 = l4_load_pipe(vk, fsr4_dir, "perf9.spv", pd->entry, c->pl[i], 0);
             c->fast_k2 = l4_load_pipe(vk, fsr4_dir, "perf13.spv", pd->entry, c->pl[i], 0);
         }
         c->pipe[i] = l4_load_pipe''')
     once('    c->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);', '''    if (c->perf && rw == 640u && rh == 360u) {
-        if (pass == 1u) pipe = c->fast_pre;
-        if (pass == 10u) pipe = pipe == c->pipe_k2 ? c->fast_k2 : c->fast_k1;
+        if (pass == 1u) pipe = c->compact_pre ? c->compact_pre : c->fast_pre;
+        if (pass == 10u && pipe != c->compose) pipe = pipe == c->pipe_k2 ? c->fast_k2 : c->fast_k1;
     }
     c->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);''')
-    once('        c->vk.CmdDispatch(cb, g[0], g[1], g[2]);', '''        if (pass == 10u && (pipe == c->fast_k1 || pipe == c->fast_k2))
+    once('        c->vk.CmdDispatch(cb, g[0], g[1], g[2]);', '''        if (pass == 1u && pipe == c->compact_pre)
+            c->vk.CmdDispatch(cb, g[0], (g[1]+1u)/2u, g[2]);
+        else if (pass == 10u && (pipe == c->fast_k1 || pipe == c->fast_k2 || pipe == c->compose))
             c->vk.CmdDispatch(cb, 40u, 90u, 1u);
         else
             c->vk.CmdDispatch(cb, g[0], g[1], g[2]);''')
     once('    if (c->pipe_k2) vk->DestroyPipeline', '''    if (c->fast_pre) vk->DestroyPipeline(vk->device,c->fast_pre,NULL);
+    if (c->compact_pre) vk->DestroyPipeline(vk->device,c->compact_pre,NULL);
+    if (c->compose) vk->DestroyPipeline(vk->device,c->compose,NULL);
     if (c->fast_k1) vk->DestroyPipeline(vk->device,c->fast_k1,NULL);
     if (c->fast_k2) vk->DestroyPipeline(vk->device,c->fast_k2,NULL);
     if (c->pipe_k2) vk->DestroyPipeline''')
     once('            l4_run_pass(c, cb, c->pipe_k2,  10u, pslot', '''                dc_timing(c, 0);
             }
             dc_timing(c, 6);
-            l4_run_pass(c, cb, c->pipe_k2,  10u, pslot''')
+            l4_run_pass(c, cb, dc_lite_head(c) ? c->compose : c->pipe_k2, 10u, pslot''')
     # DriveAA already transitions its three inputs to GENERAL and synchronizes writes.
     s=s.replace('VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL','VK_IMAGE_LAYOUT_GENERAL')
     # Reuse the motion validator's unfiltered HDR+depth image. Only RGB is sampled.
@@ -136,6 +151,15 @@ VkImage dc_lite_post_input(''')
                 q = candidate;
                 used_graph = i ? "S8 + K1 odd" : "S8 + K1 even";
                 __atomic_store_n(&c->dc_k1, 1, __ATOMIC_RELEASE);
+                if (c->compose) {
+                    wl_fsr4_qnn *combined = dc_try_head(c, q, modes[i], in_offs, out_offs);
+                    if (combined) {
+                        wl_fsr4_qnn_free(q);
+                        q = combined;
+                        used_graph = "S8 + K1 + K2 projection";
+                        __atomic_store_n(&c->dc_head, 1, __ATOMIC_RELEASE);
+                    }
+                }
                 accepted = 1;
                 break;
             }
@@ -153,6 +177,15 @@ VkImage dc_lite_post_input(''')
                 if (pass_mask == (1u << 10) && bn == 141u && dc_lite_k1(c) &&
                     (scratch_buf == c->npu_scratch_buf[0] || scratch_buf == c->npu_scratch_buf[1])) {
                     bi[nb].offset = WL_FSR4_LITE_OUT_OFFSET;
-                    bi[nb].range = 640u * 360u * 16u;
+                    bi[nb].range = dc_lite_head(c) ? DC_HEAD_BYTES : 640u * 360u * 16u;
                 }''')
+    once('const VkDeviceSize slot_sz = (VkDeviceSize)WL_FSR4_LITE_SLOT_STRIDE;',
+         'const VkDeviceSize slot_sz = dc_lite_head(c) ? DC_HEAD_STRIDE : WL_FSR4_LITE_SLOT_STRIDE;')
+    once('const VkDeviceSize ahb_sz  = (VkDeviceSize)WL_FSR4_LITE_AHB_BYTES;',
+         'const VkDeviceSize ahb_sz = 2u * slot_sz;')
+    once('slot * (uint64_t)WL_FSR4_LITE_SLOT_STRIDE;',
+         '''slot * (uint64_t)(dc_lite_head(c) ? DC_HEAD_STRIDE : WL_FSR4_LITE_SLOT_STRIDE);
+            const uint32_t result_bytes = dc_lite_head(c) ? DC_HEAD_BYTES : WL_FSR4_LITE_OUT_BYTES;''')
+    once('off_out, WL_FSR4_LITE_OUT_BYTES,','off_out, result_bytes,')
+    once('qptr + off_out, WL_FSR4_LITE_OUT_BYTES);','qptr + off_out, result_bytes);')
     return s

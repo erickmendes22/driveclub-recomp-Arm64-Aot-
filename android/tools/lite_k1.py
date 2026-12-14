@@ -51,7 +51,7 @@ def layers(blob):
     return result
 
 
-def graph(folder, mode, probe):
+def graph(folder, mode, probe, head=None):
     parsed=layers((folder/'0009.spv').read_bytes())
     data=(folder/'fsr412_lite_zc_s8.wpack').read_bytes()
     header=struct.Struct('<Q10Iff2I')
@@ -118,7 +118,7 @@ def graph(folder, mode, probe):
             values=[mult*v+shift for v in b]
             bias=add(4,[co],2/denom,struct.pack('<%di'%co,*values))
             halves.append(node(1,[src,wt,bias],feature(co),[1,k//2]))
-        return node(3,halves,feature(co,6 if final and not probe else 7))
+        return node(3,halves,feature(co,6 if final and not probe and not head else 7))
     first=conv(src_id,0,3,16,16,256)
     second=conv(first,1,1,16,32,256)
     relu=node(2,[second],feature(32))
@@ -126,20 +126,41 @@ def graph(folder, mode, probe):
     last=conv(cat,2,1,48,16,64,True)
     h[13]=node(4,[first,relu,last],feature(64,6),[3]) if probe else last
     h[5:8]=[height,width,64 if probe else 16]
+    if head:
+        # Convert signed features to unsigned 16-bit with 7 fractional bits.
+        # (x*128 * w + bias*128)/128 is exactly the K2 integer dot.
+        w,b=head
+        def wide(kind,channels):
+            i=add(kind,[1,height,width,channels],2/128)
+            row=list(t[i])
+            row[8]=-32768
+            t[i]=tuple(row)
+            return i
+        inp=node(7,[last],wide(10,16))
+        filt=add(8,[1,1,16,32],1/128,struct.pack('<512b',*w))
+        bias=add(4,[32],2/16384,struct.pack('<32i',*(128*v for v in b)))
+        h[13]=node(1,[inp,filt,bias],wide(11,32),[1,0])
+        h[7]=32
+        h[12]=2/128
     h[8:10]=[len(t),len(ops)]
     h[-1]=len(payload)
     output=header.pack(*h)+data[64:1120]+b''.join(tensor.pack(*x) for x in t)+b''.join(op.pack(*x) for x in ops)+payload
     name='k1_'+mode+('_probe' if probe else '')+'_v2.wpack'
+    if head:
+        name='k2_'+mode+'_v1.wpack'
     (folder/name).write_bytes(output)
 
 
 def build(folder):
+    from lite_k2 import weights
+    head=weights((folder/'perf13.spv').read_bytes())
     for mode in ('even','odd'):
+        graph(folder,mode,False,head)
         for probe in (False,True):
             graph(folder,mode,probe)
     parsed=layers((folder/'0009.spv').read_bytes())
     # Reference coefficients for the device-side test before switching graphs.
     with (folder.parent.parent/'layer/dc_k1_weights.inc').open('w') as f:
-        for i,(w,b) in enumerate(parsed):
+        for i,(w,b) in enumerate(parsed+[head]):
             for name,typ,a in [('w','int8_t',w),('b','int32_t',b)]:
                 f.write('static const %s dc_%s%d[] = {%s};\n'%(typ,name,i,','.join(map(str,a))))

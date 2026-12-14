@@ -111,9 +111,10 @@ struct DriveAA::Lite {
             return false;
         }
         if (used != last || count % 240 == 0) {
-            std::printf("GPU_LITE render=%ux%u output=1280x720 path=%s htp=%s htp_us=%u async=%d motion=%s split=1 perf=%d shared=%d k1=%s\n",
+            std::printf("GPU_LITE render=%ux%u output=1280x720 path=%s htp=%s htp_us=%u async=%d motion=%s split=1 perf=%d shared=%d k1=%s k2_proj=%s\n",
                         w,h,used ? "HTP" : "GPU",wl_fsr412_lite_npu_state(context),htp,used,game_motion ? "game" : "camera",
-                        perf, dc_lite_shared(context), used && dc_lite_k1(context) ? "HTP" : "GPU");
+                        perf, dc_lite_shared(context), used && dc_lite_k1(context) ? "HTP" : "GPU",
+                        used && dc_lite_head(context) ? "HTP" : "GPU");
             last = used;
         }
         return true;
