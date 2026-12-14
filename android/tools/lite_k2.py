@@ -47,11 +47,21 @@ def compose(blob):
     # Keep dynamic render size, history, jitter and every image operation.
     # Each pixel now holds 16 words, each word two offset-binary U16 lanes.
     group=0
+    removed=set()
     offset=u(32768)
     mask=u(65535)
     for x in ops:
         if x[:2]==[111,143]:
             assert x[2]==[759,833,1121,1195,1742,1816,2104,2178][group]
+            # The pinned block also stores intermediates to local variables.
+            # Remove the complete four-channel producer, including those stores,
+            # instead of depending on the optimizer to eliminate them.
+            block=result[-82:]
+            assert block[0][:2]==[198,111] and block[-1][0]==62
+            assert sum(v[0]==4452 for v in block)==16
+            assert all(v[0] in (198,4452,128,130,65,61,62) for v in block)
+            removed.update(v[2] for v in block if v[0]!=62)
+            del result[-82:]
             if not group:
                 base=emit(132,103,402,127)
             lanes=[]
@@ -63,7 +73,9 @@ def compose(blob):
             x[3]=emit(80,131,*lanes)
             group+=1
         result.append(x)
-    assert group==8
+    assert group==8 and len(removed)==544
+    result=[x for x in result if not (x[0] in (5,71) and x[1] in removed)]
+    assert not any(x[0] in (4450,4452) for x in result)
     pos=next(i for i,x in enumerate(result) if x[0]==54)
     result[pos:pos]=constants
     return encode(h,result)
