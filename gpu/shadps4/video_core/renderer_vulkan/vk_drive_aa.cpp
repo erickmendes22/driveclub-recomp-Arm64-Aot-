@@ -869,10 +869,17 @@ bool DriveAA::OnTaa(VideoCore::ImageId color_id, VideoCore::ImageId depth_id,
                             supports_hdr_copy(src) && supports_hdr_copy(dst) &&
                             (src.usage & vk::ImageUsageFlagBits::eTransferSrc) &&
                             (dst.usage & vk::ImageUsageFlagBits::eTransferDst);
-    // Omitting the guest dispatch still requires a whole-image replacement.
-    if (copy_only && (!copy_color || !dc_inputs || src.mipLevels != 1 || dst.mipLevels != 1 ||
-                      src.arrayLayers != 1 || dst.arrayLayers != 1 ||
+    // Both views are restricted to mip 0, layer 0. Other subresources in
+    // their allocations are neither bound nor touched by this exact copy.
+    if (copy_only && (!copy_color || !dc_inputs ||
                       src.extent != vk::Extent3D{w, h, 1} || dst.extent != src.extent)) {
+        static thread_local u32 rejected{};
+        if (++rejected % 240 == 1)
+            std::printf("PERF_TEMPORAL_REJECT forward=%d view=%d copy=%d motion=%d src=%ux%u dst=%ux%u "
+                        "size=%ux%u formats=%u/%u usage=%x/%x same=%d\n", int(forward), int(base_color_bound),
+                        int(copy_color), int(dc_inputs != nullptr), src.extent.width, src.extent.height,
+                        dst.extent.width, dst.extent.height, w, h, u32(src.format), u32(dst.format),
+                        u32(src.usage), u32(dst.usage), int(color.GetImage() == output.GetImage()));
         return false;
     }
     if (copy_only) {
@@ -1300,7 +1307,10 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
                      sign * frame_jitter[0], sign * frame_jitter[1], reset || guard != had_guard, sharpness, has_dc_inputs,
                      guard ? vk::Image(lite_history[lite_write]) : vk::Image{},
                      guard ? *lite_history_view[lite_write] : vk::ImageView{});
-    if (lite_timing) scheduler.EndTemporalTiming(*lite_timing);
+    if (lite_timing) {
+        scheduler.EndTemporalTiming(*lite_timing);
+        if (ran_lite && lite->benchmark >= 0) scheduler.TagLite(*lite_timing, lite->benchmark);
+    }
     const vk::Image post_input = ran_lite ? vk::Image(dc_lite_post_input(lite->context)) : color.GetImage();
     const bool delayed_input = post_input != color.GetImage();
     if (fsr_capture && fsr_capture->Reserve(CaptureStage::FsrInput)) {

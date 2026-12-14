@@ -95,25 +95,20 @@ void main() {
             ivec2 lo = clamp(base, ivec2(0), last);
             ivec2 hi = clamp(base + 1, ivec2(0), last);
             vec4 a = texelFetch(prev_tex, lo, 0);
-            // Adding samples only widens the envelope and can only increase
-            // the color tolerance. A passing first tap is therefore conclusive.
-            vec4 epsilon = vec4(0.012 + 0.28 * rgb, max(0.000015, depth * 0.18));
-            if (any(greaterThan(abs(vec4(rgb,depth)-a), epsilon))) {
-                vec4 b = texelFetch(prev_tex, ivec2(hi.x, lo.y), 0);
-                vec4 c = texelFetch(prev_tex, ivec2(lo.x, hi.y), 0);
-                vec4 d = texelFetch(prev_tex, hi, 0);
-                vec4 mn = min(min(a,b),min(c,d));
-                vec4 mx = max(max(a,b),max(c,d));
-                vec3 error = abs(rgb - clamp(rgb, mn.rgb, mx.rgb));
-                vec3 tolerance = 0.012 + 0.28 * max(rgb, mx.rgb);
-                bool changed = any(greaterThan(error, tolerance));
-                float dz = abs(depth - clamp(depth, mn.a, mx.a));
-                bool uncovered = dz > max(0.000015, depth * 0.18);
-                // A finite UV outside [0,1] selects the model's no-history path.
-                if (uncovered || (changed && (dot(motion,motion) > 0.25 ||
-                                             any(greaterThan(error, tolerance * 2.0)))))
-                    motion = 2.0 * size;
-            }
+            vec4 b = texelFetch(prev_tex, ivec2(hi.x, lo.y), 0);
+            vec4 c = texelFetch(prev_tex, ivec2(lo.x, hi.y), 0);
+            vec4 d = texelFetch(prev_tex, hi, 0);
+            vec4 mn = min(min(a,b),min(c,d));
+            vec4 mx = max(max(a,b),max(c,d));
+            vec3 error = abs(rgb - clamp(rgb, mn.rgb, mx.rgb));
+            vec3 tolerance = 0.012 + 0.28 * max(rgb, mx.rgb);
+            bool changed = any(greaterThan(error, tolerance));
+            float dz = abs(depth - clamp(depth, mn.a, mx.a));
+            bool uncovered = dz > max(0.000015, depth * 0.18);
+            // A finite UV outside [0,1] selects the model's no-history path.
+            if (uncovered || (changed && (dot(motion,motion) > 0.25 ||
+                                         any(greaterThan(error, tolerance * 2.0)))))
+                motion = 2.0 * size;
         }
     }
     imageStore(motion_img, pixel, vec4(motion, 0.0, 0.0));

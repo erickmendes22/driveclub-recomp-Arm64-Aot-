@@ -3,7 +3,7 @@ def tune(name, s):
     if name.endswith('fsr412_lite.h'):
         return s.replace('VkImage dc_lite_post_input', '''void dc_lite_frame(WlFsr412Lite*, VkImage, VkImageView, void*, void (*)(void*,int));
 int dc_lite_shared(WlFsr412Lite*);
-int dc_lite_fused(WlFsr412Lite*);
+int dc_lite_select(WlFsr412Lite*, int);
 VkImage dc_lite_post_input''')
     if not name.endswith('fsr412_lite.c'):
         return s
@@ -13,7 +13,8 @@ VkImage dc_lite_post_input''')
         s=s.replace(a,b)
     once('    VkImage post_input;', '''    VkImage post_input, saved_color, shared_img[2];
     VkImageView saved_view, shared_view[2];
-    int shared_post, fused;
+    int shared_post, perf;
+    VkPipeline fast_pre, fast_k1, fast_k2;
     void *dc_user;
     void (*dc_mark)(void*,int);
     uint64_t dc_wait_us, dc_calls, dc_events, dc_ready, dc_shared;''')
@@ -26,20 +27,34 @@ VkImage dc_lite_post_input''')
     c->shared_post = 0;
 }
 int dc_lite_shared(WlFsr412Lite* c) { return c->shared_post; }
-int dc_lite_fused(WlFsr412Lite* c) { return c->fused; }
+int dc_lite_select(WlFsr412Lite* c, int request) {
+    c->perf = request && c->fast_pre && c->fast_k1 && c->fast_k2;
+    return c->perf;
+}
 static void dc_timing(WlFsr412Lite *c, int stage) {
     if (c->dc_mark) c->dc_mark(c->dc_user,stage);
 }
 VkImage dc_lite_post_input(''')
-    # K1 and K2 share their layout. Use the split shaders if pipeline creation fails.
-    once('        c->pipe[i] = l4_load_pipe', '''        if (i == 10u) {
-            c->pipe[i] = l4_load_pipe(vk, fsr4_dir, "post.spv", pd->entry, c->pl[i], 0);
-            if (c->pipe[i]) { c->fused = 1; continue; }
+    # The two output stages stay separate to limit simultaneous live registers.
+    once('        c->pipe[i] = l4_load_pipe', '''        if (i == 1u)
+            c->fast_pre = l4_load_pipe(vk, fsr4_dir, "perf0.spv", pd->entry, c->pl[i], pass_sg32);
+        if (i == 10u) {
+            c->fast_k1 = l4_load_pipe(vk, fsr4_dir, "perf9.spv", pd->entry, c->pl[i], 0);
+            c->fast_k2 = l4_load_pipe(vk, fsr4_dir, "perf13.spv", pd->entry, c->pl[i], 0);
         }
         c->pipe[i] = l4_load_pipe''')
-    once('    c->pipe_k2 = l4_load_pipe','    if (!c->fused) c->pipe_k2 = l4_load_pipe')
-    once('    if (!c->pipe_k2) {','    if (!c->fused && !c->pipe_k2) {')
-    s=s.replace('l4_run_pass(c, cb, c->pipe_k2,','if (!c->fused) l4_run_pass(c, cb, c->pipe_k2,')
+    once('    c->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);', '''    if (c->perf && rw == 640u && rh == 360u) {
+        if (pass == 1u) pipe = c->fast_pre;
+        if (pass == 10u) pipe = pipe == c->pipe_k2 ? c->fast_k2 : c->fast_k1;
+    }
+    c->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);''')
+    once('    if (c->pipe_k2) vk->DestroyPipeline', '''    if (c->fast_pre) vk->DestroyPipeline(vk->device,c->fast_pre,NULL);
+    if (c->fast_k1) vk->DestroyPipeline(vk->device,c->fast_k1,NULL);
+    if (c->fast_k2) vk->DestroyPipeline(vk->device,c->fast_k2,NULL);
+    if (c->pipe_k2) vk->DestroyPipeline''')
+    once('            l4_run_pass(c, cb, c->pipe_k2,  10u, pslot', '''            dc_timing(c, 0);
+            dc_timing(c, 6);
+            l4_run_pass(c, cb, c->pipe_k2,  10u, pslot''')
     # DriveAA already transitions its three inputs to GENERAL and synchronizes writes.
     s=s.replace('VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL','VK_IMAGE_LAYOUT_GENERAL')
     # Reuse the motion validator's unfiltered HDR+depth image. Only RGB is sampled.
@@ -80,9 +95,9 @@ VkImage dc_lite_post_input(''')
     once('        c->diag_cpu_wait_us += cw_us;', '''        c->diag_cpu_wait_us += cw_us;
         c->dc_wait_us += cw_us;
         if (++c->dc_calls == 240) {
-            printf("PERF_HTP frames=240 sync_cpu_us_avg=%.2f event_waits=%u already_done=%u reused=%u fused=%d\\n",
+            printf("PERF_HTP frames=240 sync_cpu_us_avg=%.2f event_waits=%u already_done=%u reused=%u perf=%d\\n",
                    c->dc_wait_us / 240.0, (unsigned)c->dc_events, (unsigned)c->dc_ready,
-                   (unsigned)c->dc_shared, c->fused);
+                   (unsigned)c->dc_shared, c->perf);
             c->dc_wait_us = c->dc_calls = c->dc_events = c->dc_ready = c->dc_shared = 0;
         }''')
     start=s.index('        // 2. Run prepass(N)')

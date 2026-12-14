@@ -2883,7 +2883,8 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
             }
             const auto& [id, desc] = image_bindings[slot];
             return id == bound_images[slot] && desc->view_info.type == AmdGpu::ImageType::Color2D &&
-                   desc->view_info.range.base == VideoCore::SubresourceBase{};
+                   desc->view_info.range.base == VideoCore::SubresourceBase{} &&
+                   (!copy_only || desc->view_info.range.extent == VideoCore::SubresourceExtent{});
         };
         DriveAA::DcInputs dc_inputs{};
         bool dc_ok = false;
@@ -2943,6 +2944,22 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
             cs.uses_dma || std::ranges::any_of(cs.buffers, [](const auto& buffer) {
                 return buffer.is_written || buffer.buffer_type == Shader::BufferType::GdsBuffer;
             }));
+    if (upscaler_temporal && main_temporal) {
+        static thread_local u32 observed{};
+        if (++observed % 240 == 1) {
+            const auto writes = std::ranges::count_if(cs.images, [](const auto& im){ return im.is_written; });
+            std::printf("PERF_TEMPORAL_GATE cs=%016llx eligible=%d writes=%u slot=%u aa=%d up=%d scale=%d "
+                        "trace=%d capture=%d dim_z=%u array=%d atomic=%d mip=%d dma=%d other=%d\n",
+                        static_cast<unsigned long long>(cs.pgm_hash), int(replaceable_temporal),
+                        u32(writes), aa_out, int(BbSettings::Get().aa_mode.load()), standalone,
+                        int(drive_aa->Upscaling()), int(trace_temporal || temporal_test),
+                        int(FrameCapture::Active()), u32(cs_program.dim_z), int(cs.images[aa_out].is_array),
+                        int(cs.images[aa_out].is_atomic), int(cs.images[aa_out].mip_fallback_mode),
+                        int(cs.uses_dma), int(std::ranges::any_of(cs.buffers, [](const auto& buf) {
+                            return buf.is_written || buf.buffer_type == Shader::BufferType::GdsBuffer;
+                        })));
+        }
+    }
     if (replaceable_temporal && run_temporal_upscaler(true)) {
         BbAndroidPerf::guest_temporal_replaced.fetch_add(1, std::memory_order_relaxed);
         ResetBindings(true);

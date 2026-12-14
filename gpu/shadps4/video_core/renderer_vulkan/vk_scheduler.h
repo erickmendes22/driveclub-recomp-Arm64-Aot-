@@ -988,7 +988,7 @@ public:
 #ifdef __ANDROID__
     enum class SampledWork : u32 {
         DepthCopy, ReusedDepthCopy, VisibleDepthCopy, NoColorPass, ColorPass, MultiColorPass,
-        Fsr31Dispatch, GuestTemporalDispatch, FsrMotionPreparation, LiteWait, LitePost, LiteExposure, LitePre, LiteRetire, Count
+        Fsr31Dispatch, GuestTemporalDispatch, FsrMotionPreparation, LiteWait, LitePost, LiteExposure, LitePre, LiteRetire, LiteK2, Count
     };
     static constexpr u32 SampledWorkCount = u32(SampledWork::Count);
     struct QueueTimingStats {
@@ -1005,6 +1005,8 @@ public:
         bool available{};
     };
     void EnableQueueTiming();
+    int LiteChoice() const;
+    void TagLite(u32 slot, int variant);
     QueueTimingStats ReadQueueTiming();
     u64 TimelineWaitNanoseconds() const;
     void ReportSampledRenderPasses(u32 frames);

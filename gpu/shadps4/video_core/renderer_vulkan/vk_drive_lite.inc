@@ -47,16 +47,19 @@ struct DriveAA::Lite {
             l.timing.reset();
         } else {
             constexpr Work stages[] = {Work::LiteWait, Work::LitePost, Work::LiteExposure,
-                                       Work::LitePre, Work::LiteRetire};
+                                       Work::LitePre, Work::LiteRetire, Work::LiteK2};
             l.timing = l.scheduler.BeginTemporalTiming(stages[phase - 1]);
         }
     }
 
+    int benchmark{-1};
+    u32 trials{};
     bool record(vk::CommandBuffer cb, vk::Image color, vk::ImageView cv, vk::Format cf,
                 vk::Image depth, vk::ImageView dv, vk::Format df, vk::Image motion,
                 vk::ImageView mv, vk::Image output, vk::ImageView ov, u32 w, u32 h,
                 u32 ow, u32 oh, float jx, float jy, bool reset, float sharpness, bool game_motion,
                 vk::Image saved, vk::ImageView saved_view) {
+        benchmark = -1;
         if (!context || failed) return false;
         if (ow != 1280 || oh != 720 || w > ow || h > oh || w < 426 || h < 240) {
             wl_fsr412_lite_reset(context);
@@ -75,6 +78,14 @@ struct DriveAA::Lite {
         }
         if (reset) wl_fsr412_lite_reset(context);
         dc_lite_frame(context, saved, saved_view, this, &Mark);
+        const bool eligible = npu && w == 640 && h == 360 && saved_view && !reset && last == 1;
+        const int choice = scheduler.LiteChoice();
+        const bool trial = eligible && choice < 0 && trials < 1360;
+        // Interleave ABBA blocks of 17 frames at the aggregate timer cadence.
+        const u32 block = (trials / 17) % 4;
+        const bool request = eligible && (choice == 1 || (trial && (block == 1 || block == 2)));
+        const int perf = dc_lite_select(context, request);
+        if (trial) ++trials;
         WlFsr4FrameDesc frame{};
         frame.seq = ++count;
         frame.render_w = w;
@@ -108,10 +119,12 @@ struct DriveAA::Lite {
             failed = true;
             return false;
         }
+        if (trial && used && dc_lite_shared(context) && perf == int(request))
+            benchmark = perf;
         if (used != last || count % 240 == 0) {
-            std::printf("GPU_LITE render=%ux%u output=1280x720 path=%s htp=%s htp_us=%u async=%d motion=%s fused=%d shared=%d\n",
+            std::printf("GPU_LITE render=%ux%u output=1280x720 path=%s htp=%s htp_us=%u async=%d motion=%s split=1 perf=%d shared=%d\n",
                         w,h,used ? "HTP" : "GPU",wl_fsr412_lite_npu_state(context),htp,used,game_motion ? "game" : "camera",
-                        dc_lite_fused(context), dc_lite_shared(context));
+                        perf, dc_lite_shared(context));
             last = used;
         }
         return true;
