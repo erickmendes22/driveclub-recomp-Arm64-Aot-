@@ -109,6 +109,14 @@ constexpr bool MirrorSceneExtent(std::uint32_t width, std::uint32_t height) {
     return width == 768 && height == 512;
 }
 
+// D32 auxiliary pass: the guest slides a color copy three quarters of
+// the way into the live depth allocation. Only this source is retained.
+constexpr bool AuxiliaryDepthAlias(unsigned width, unsigned height, std::uint64_t source,
+                                   std::uint64_t destination, std::uint64_t bytes) {
+    return MirrorSceneExtent(width, height) && bytes == 768ull * 512 * 4 &&
+           destination > source && destination - source == 3 * bytes / 4;
+}
+
 // The low-detail reflection profile is independent of the frame counter.
 // Only small, single-instance, opaque auxiliary geometry qualifies.
 constexpr bool SmallReflection(unsigned w, unsigned h, unsigned indices,

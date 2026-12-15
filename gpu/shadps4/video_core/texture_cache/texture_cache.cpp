@@ -14,6 +14,7 @@
 #include <xxhash.h>
 
 #include "bbport_android_perf.h"
+#include "video_core/renderer_vulkan/vk_graphics_compat.h"
 #include "bbport_toggles.h"
 #include "bbport_frametrace.h"
 #include "common/assert.h"
@@ -236,13 +237,20 @@ void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
     });
 }
 
-void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size) {
+void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size,
+                                           const Image* preserved_depth) {
     std::scoped_lock lock{mutex};
     ForEachImageInRegion(address, max_size, [&](ImageId, Image& image) {
         // GPU buffer writes may begin *inside* an image's memory allocation.
         // The previous base-address test silently retained stale cached pixels.
         if (!ImageAliasPolicy::Overlaps(image.info.guest_address, image.info.guest_size,
                                         address, max_size)) {
+            return;
+        }
+        // An overlapping auxiliary resolve writes the buffer, not the Vulkan
+        // depth attachment. Keep the live source until its next real write.
+        // Invalidate every other alias, even a different image at the same base.
+        if (&image == preserved_depth && image.info.props.is_depth && image.SafeToDownload()) {
             return;
         }
         static std::atomic<u32> interior_reports{};
@@ -1525,7 +1533,9 @@ void TextureCache::RefreshImage(Image& image) {
     // with whatever the game left there (cars sampling it flicker).
     if (BbStats::mirror_skipping.load(std::memory_order_relaxed) &&
         True(image.flags & ImageFlagBits::GpuModified) && image.info.size.width == 768 &&
-        image.info.size.height == 512 && BbStats::IsMirrorTarget(image.info.guest_address)) {
+        image.info.size.height == 512 && BbStats::IsMirrorTarget(image.info.guest_address) &&
+        (!Vulkan::GraphicsCompat::AndroidBuild || (image.usage.render_target && !image.info.props.is_depth &&
+         BbStats::MirrorStale(image.info.guest_address) && False(image.flags & ImageFlagBits::GpuDirty)))) {
         if constexpr (BB_DIAGNOSTICS) BbStats::mirror_refresh_blocked.fetch_add(1, std::memory_order_relaxed);
         image.flags &= ~ImageFlagBits::Dirty;
         return;

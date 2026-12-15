@@ -245,7 +245,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                         getIntent().getIntExtra(GameLanguage.INTENT_KEY, GameLanguage.AUTO), files, log);
                 PerformanceSettings.Presentation presentation = PerformanceSettings.Presentation.read(this);
                 android.system.Os.setenv("DC_ZEROFG", Integer.toString(presentation.multiplier), true);
-                boolean smallReflections = render.alternateMirrorDraws ||
+                boolean smallReflections = applied.hasPatch(PerformanceSettings.PATCH_NO_SSR) ||
+                        render.alternateMirrorDraws ||
                         (render.archivePatches & ArchiveQuality.MIRROR_LOD) != 0;
                 android.system.Os.setenv("DC_STABLE_REFLECTIONS",
                         smallReflections && !presentation.alternate ? "1" : "0", true);

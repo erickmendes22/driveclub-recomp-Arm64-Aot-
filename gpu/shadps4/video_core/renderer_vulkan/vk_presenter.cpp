@@ -1833,9 +1833,9 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
 #ifdef __ANDROID__
     const bool bypass_performance = AndroidGraphicsCapture::BypassPerformanceChanges();
     const bool recreate_suboptimal = AndroidGraphicsCapture::RepeatSuboptimalRecreation();
-    // Restore completion-based pacing for Mailbox. The GPU-only test had
-    // longer p95 and p99 frame intervals with this presentation mode.
-    const bool use_gpu_source_wait = !swapchain.UsesMailbox() && !bypass_performance &&
+    // PresentImage queues a timeline wait for the exact source tick. Keep the
+    // CPU timestamp for interpolation, capture and latency pacing.
+    const bool use_gpu_source_wait = !bypass_performance &&
                                      is_game_frame && !is_reusing_frame &&
                                      !frame_gen && generated == 0 &&
                                      !Reflex::IsActive() && frame->ready_semaphore &&

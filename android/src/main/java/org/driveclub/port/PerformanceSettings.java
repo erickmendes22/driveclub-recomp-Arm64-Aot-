@@ -210,8 +210,12 @@ final class PerformanceSettings {
         static Presentation read(Context c) {
             try {
                 byte[] b = file(c).readFully();
-                if (b.length == 2 && b[0] >= 1 && b[0] <= 4 && (b[1] == 0 || b[1] == 1))
-                    return new Presentation(b[0], b[1] == 1);
+                if ((b.length == 2 || (b.length == 3 && b[2] == 2)) &&
+                        b[0] >= 1 && b[0] <= 4 && (b[1] == 0 || b[1] == 1)) {
+                    // Migrate old installs on read. Preserve ZeroFG and only honor
+                    // alternation explicitly saved with the new reflection policy.
+                    return new Presentation(b[0], b.length == 3 && b[1] == 1);
+                }
             } catch (IOException ignored) {}
             return new Presentation(1, false);
         }
@@ -221,6 +225,7 @@ final class PerformanceSettings {
             try {
                 stream.write(multiplier);
                 stream.write(alternate ? 1 : 0);
+                stream.write(2);
                 target.finishWrite(stream);
             } catch (IOException e) {
                 target.failWrite(stream);

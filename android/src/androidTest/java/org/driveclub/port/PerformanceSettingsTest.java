@@ -419,6 +419,12 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
         };
         assertEquals(1, PerformanceSettings.Presentation.read(c).multiplier);
         assertFalse(PerformanceSettings.Presentation.read(c).alternate);
+        try (java.io.FileOutputStream out = new java.io.FileOutputStream(
+                new File(c.getNoBackupFilesDir(), "presentation-v1"))) {
+            out.write(new byte[]{3, 1});
+        }
+        assertEquals(3, PerformanceSettings.Presentation.read(c).multiplier);
+        assertFalse(PerformanceSettings.Presentation.read(c).alternate);
         for (int n = 1; n <= 4; n++) {
             new PerformanceSettings.Presentation(n, n == 3).save(c);
             assertEquals(n, PerformanceSettings.Presentation.read(c).multiplier);

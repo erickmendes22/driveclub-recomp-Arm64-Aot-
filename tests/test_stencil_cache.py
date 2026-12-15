@@ -250,7 +250,7 @@ struct TextureCache {
     void UntrackImageTail(ImageId){++untracked;}
     void MarkAsMaybeDirty(ImageId,Image&);
     void InvalidateMemory(VAddr,size_t);
-    void InvalidateMemoryFromGPU(VAddr,size_t);
+    void InvalidateMemoryFromGPU(VAddr,size_t,const Image* = nullptr);
     void MarkStencilDirty(Image&);
     bool ReadStencilMemory(VAddr,u32,const Buffer*,u64);
     void AssociateStencil(ImageId,const ImageInfo&);
@@ -334,6 +334,16 @@ void Selection(){
            "two distinct readable owners are ambiguous, never first-match");}
 }
 void Writes(){
+    {TextureCache c;AddPair(c,1,2,10);AddPair(c,3,4,20);
+     auto& src=c.slot_images[1];auto& alias=c.slot_images[3];
+     alias.info.guest_address=src.info.guest_address;
+     const auto at=src.info.guest_address+src.info.guest_size*3/4;
+     c.InvalidateMemoryFromGPU(at,src.info.guest_size,&src);
+     Check(src.SafeToDownload(),"overlap resolve keeps the source depth");
+     Check(True(alias.flags&ImageFlagBits::GpuDirty),"other aliases are still invalidated");
+     c.InvalidateMemoryFromGPU(at,1);
+     Check(True(src.flags&ImageFlagBits::GpuDirty),"a later ordinary write invalidates depth");}
+
     for(bool gpu:{false,true})for(u32 at:{0u,1u,4095u,bytes/2,bytes-1}){
         TextureCache c;AddPair(c,1,2,10);Buffer b;
         if(gpu)c.InvalidateMemoryFromGPU(address+at,1);else c.InvalidateMemory(address+at,1);

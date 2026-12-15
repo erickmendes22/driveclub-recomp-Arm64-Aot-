@@ -106,15 +106,8 @@ void main() {
             float dz = abs(depth - clamp(depth, mn.a, mx.a));
             bool uncovered = dz > max(0.000015, depth * 0.18);
             // A finite UV outside [0,1] selects the model's no-history path.
-            // Small specular changes on a tracked car should not toggle history
-            // on/off. Require all four taps on that surface, valid projection
-            // and slow screen motion. Keep the original rejection at silhouettes.
-            float speed2 = dot(motion, motion);
-            bool interior = object != 0u && !sky && prev_clip.w > 1e-5 &&
-                speed2 <= 4.0 && all(equal(lo, base)) && all(equal(hi, base + 1)) &&
-                max(abs(depth - mn.a), abs(depth - mx.a)) <= depth * 0.035;
-            bool severe = any(greaterThan(error, tolerance * 2.0));
-            if (uncovered || (changed && (severe || (speed2 > 0.25 && !interior))))
+            if (uncovered || (changed && (dot(motion,motion) > 0.25 ||
+                                         any(greaterThan(error, tolerance * 2.0)))))
                 motion = 2.0 * size;
         }
     }

@@ -4088,8 +4088,9 @@ bool Rasterizer::CopyDepthToColorBuffer(VideoCore::Image& src, VideoCore::Image*
     // Smaller FSR targets can reuse the same guest arena as the auxiliary
     // 768x512 view. The raw compute dispatch races its own reads when those
     // ranges overlap. Runtime::CopyBuffer snapshots aliased ranges on the GPU.
-    const bool snapshot_overlap = !disjoint && GraphicsCompat::AndroidBuild && depth32 &&
-                                  drive_aa->Upscaling();
+    const bool snapshot_overlap = !disjoint && GraphicsCompat::AndroidBuild && depth32;
+    const bool preserve_depth = snapshot_overlap && GraphicsCompat::AuxiliaryDepthAlias(
+        src_info.size.width, src_info.size.height, src_info.guest_address, dst_address, bytes);
     const bool mapped = memory->ClampRangeSize(src_info.guest_address, bytes) == bytes &&
                         memory->ClampRangeSize(dst_address, bytes) == bytes;
     if (!raw || !geometry || (!disjoint && !snapshot_overlap) || !mapped) {
@@ -4157,7 +4158,14 @@ bool Rasterizer::CopyDepthToColorBuffer(VideoCore::Image& src, VideoCore::Image*
         }
     }
     buffer_cache.NoteBindingsRecorded();
-    texture_cache.InvalidateMemoryFromGPU(dst_address, bytes);
+    texture_cache.InvalidateMemoryFromGPU(dst_address, bytes, preserve_depth ? &src : nullptr);
+    if (preserve_depth) {
+        static u64 resolves{};
+        if (++resolves <= 2 || resolves % 1024 == 0)
+            std::printf("GPU_REFLECTION auxiliary_resolve=%llu upscale=%d source_clean=%d\n",
+                        static_cast<unsigned long long>(resolves), int(drive_aa->Upscaling()),
+                        int(src.SafeToDownload()));
+    }
     if (dst) {
         const auto& dst_info = dst->info;
         // The guest still sees the complete raw copy, including padding. For
