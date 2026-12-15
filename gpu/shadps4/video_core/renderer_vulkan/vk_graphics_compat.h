@@ -108,4 +108,12 @@ constexpr bool StencilFaceWrites(std::uint32_t mask, bool fail_keeps, bool pass_
 constexpr bool MirrorSceneExtent(std::uint32_t width, std::uint32_t height) {
     return width == 768 && height == 512;
 }
+
+// The low-detail reflection profile is independent of the frame counter.
+// Only small, single-instance, opaque auxiliary geometry qualifies.
+constexpr bool SmallReflection(unsigned w, unsigned h, unsigned indices,
+                               unsigned instances, unsigned mask, bool opaque) {
+    return MirrorSceneExtent(w, h) && indices > 6 && indices < 1000 &&
+           instances == 1 && mask == 7 && opaque;
+}
 } // namespace Vulkan::GraphicsCompat

@@ -1552,6 +1552,66 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     if (!pipeline) {
         return;
     }
+#ifdef __ANDROID__
+    // Keep the main scene, depth/visibility, glass and feedback passes intact.
+    // Do not mark a partially simplified target stale or block texture uploads.
+    static const bool stable_reflections = [] {
+        const char* flag = std::getenv("DC_STABLE_REFLECTIONS");
+        const char* rate = std::getenv("BB_MIRROR_RATE");
+        const bool enabled = flag && flag[0] == '1' && (!rate || std::atoi(rate) == 1) &&
+                             !AndroidGraphicsCapture::BypassPerformanceChanges();
+        BbStats::stable_reflections.store(enabled, std::memory_order_relaxed);
+        return enabled;
+    }();
+    if (stable_reflections && is_indexed && Regs().num_indices < 1000) {
+        const auto& r = Regs();
+        const auto& extent = CbExtent(0);
+        const auto& key = pipeline->GetGraphicsKey();
+        if (extent.Valid() && GraphicsCompat::SmallReflection(
+                extent.width, extent.height, r.num_indices, r.num_instances.NumInstances(),
+                key.mrt_mask, pipeline->AllowsCoarseShading()) &&
+            r.color_buffers[0] && r.color_buffers[0].Pitch() == 768 &&
+            r.color_buffers[0].Height() == 512 && r.depth_buffer.DepthValid() &&
+            r.depth_control.depth_enable && r.depth_control.depth_write_enable &&
+            r.color_control.mode == AmdGpu::ColorControl::OperationMode::Normal &&
+            key.num_color_attachments == 3 && key.num_samples == 1 &&
+            std::ranges::none_of(std::span{key.blend_controls}.first(3),
+                                 [](const auto& b) { return bool(b.enable); }) &&
+            std::ranges::none_of(pipeline->GetStages(), [used_prepared](const Shader::Info* info) {
+                if (!info) return false;
+                if (info->has_storage_images || info->uses_dma ||
+                    std::ranges::any_of(info->buffers, [](const auto& b) { return b.is_written; }))
+                    return true;
+                // Reject feedback even on the first frame, before any address has
+                // been learned. Inspect the same descriptors as the binding path.
+                const PreparedStage* stage = nullptr;
+                if (used_prepared && !BbToggle::Disabled(BbToggle::PreparedResources)) {
+                    for (u32 i = 0; i < used_prepared->num_stages; ++i) {
+                        const auto& candidate = used_prepared->stages[i];
+                        if (&candidate.program->info == info &&
+                            candidate.num_images == info->images.size() &&
+                            candidate.num_samplers == info->samplers.size() &&
+                            candidate.num_buffers == info->buffers.size()) {
+                            stage = &candidate;
+                            break;
+                        }
+                    }
+                    if (!stage && !info->images.empty()) return true;
+                }
+                for (u32 i = 0; i < info->images.size(); ++i) {
+                    const auto& desc = info->images[i];
+                    if (desc.is_written) return true;
+                    const auto image = stage ? stage->image_sharps[i] : desc.GetSharp(*info);
+                    if (GraphicsCompat::MirrorSceneExtent(image.width + 1, image.height + 1))
+                        return true;
+                }
+                return false;
+            })) {
+            BbStats::mirror_skipped.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+#endif
     if (pipelined && FilterDrawPasses()) {
         PostDraw(pipeline, used_prepared, is_indexed, index_offset);
         return;

@@ -645,10 +645,11 @@ void ReportDrawBudget(Scheduler& scheduler, u32 batch_limit,
                 "constant_bytes_reused=%llu\n", frames,
                 take(BbAndroidPerf::graphics_descriptor_writes_elided),
                 take(BbAndroidPerf::draw_constant_bytes_reused));
-    if (BbStats::mirror_skipping.load(std::memory_order_relaxed)) {
+    const bool stable = BbStats::stable_reflections.load(std::memory_order_relaxed);
+    if (stable || BbStats::mirror_skipping.load(std::memory_order_relaxed)) {
         const auto skipped = BbStats::mirror_skipped.exchange(0, std::memory_order_relaxed);
-        std::printf("PERF_MIRROR frames=%u skipped_draws=%llu\n", frames,
-                    static_cast<unsigned long long>(skipped));
+        std::printf("PERF_MIRROR frames=%u skipped_draws=%llu stable=%d\n", frames,
+                    static_cast<unsigned long long>(skipped), int(stable));
     }
     scheduler.ReportSampledRenderPasses(frames);
 #if defined(ARCH_ARM64)
@@ -1832,9 +1833,10 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
 #ifdef __ANDROID__
     const bool bypass_performance = AndroidGraphicsCapture::BypassPerformanceChanges();
     const bool recreate_suboptimal = AndroidGraphicsCapture::RepeatSuboptimalRecreation();
-    // PresentImage already submits a GPU wait for the source timeline semaphore.
-    // Only interpolated frames and latency pacing need the CPU completion timestamp.
-    const bool use_gpu_source_wait = !bypass_performance && is_game_frame && !is_reusing_frame &&
+    // Restore completion-based pacing for Mailbox. The GPU-only test had
+    // longer p95 and p99 frame intervals with this presentation mode.
+    const bool use_gpu_source_wait = !swapchain.UsesMailbox() && !bypass_performance &&
+                                     is_game_frame && !is_reusing_frame &&
                                      !frame_gen && generated == 0 &&
                                      !Reflex::IsActive() && frame->ready_semaphore &&
                                      !frame->graphics_capture;

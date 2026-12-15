@@ -295,6 +295,7 @@ inline std::atomic<std::uint64_t> mirror_consumer_hash[16]{}, mirror_consumer_co
 /// True while the mirror scene is being skipped (BB_MIRROR_RATE other than 1); images refreshed from guest memory
 /// that were blocked because they are one of its targets.
 inline std::atomic<bool> mirror_skipping{false};
+inline std::atomic<bool> stable_reflections{false};
 /// Small-scene color draws by index count: <100, <300, <1000, <3000, <10000, more; and with several instances.
 inline std::atomic<std::uint64_t> mirror_size_hist[8]{};
 inline std::atomic<std::uint64_t> mirror_refresh_blocked{0};

@@ -78,6 +78,14 @@ static_assert(!StencilFaceWrites(0, false, false, false));
 static_assert(!StencilFaceWrites(0xff, true, true, true));
 static_assert(StencilFaceWrites(0xff, true, false, true));
 static_assert(MirrorSceneExtent(768, 512));
+static_assert(SmallReflection(768, 512, 999, 1, 7, true));
+static_assert(!SmallReflection(768, 512, 1000, 1, 7, true));
+static_assert(!SmallReflection(768, 512, 6, 1, 7, true));
+static_assert(!SmallReflection(768, 512, 72, 2, 7, true));
+static_assert(!SmallReflection(768, 512, 72, 1, 1, true));
+static_assert(!SmallReflection(768, 512, 72, 1, 7, false));
+static_assert(!SmallReflection(640, 360, 72, 1, 7, true));
+static_assert(!SmallReflection(752, 424, 72, 1, 7, true));
 static_assert(!MirrorSceneExtent(752, 424)); // Android Balanced at 720p can have a 768-wide pitch.
 static_assert(!MirrorSceneExtent(0, 0));
 
