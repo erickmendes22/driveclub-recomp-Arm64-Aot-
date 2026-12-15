@@ -243,7 +243,7 @@
     <string name="group_shadows">Sombras</string>
     <string name="group_shadows_hint">Reduce sombras pequeñas y aligera el filtrado y las luces locales cuando el perfil de carrera admite esos ajustes.</string>
     <string name="group_reflections">Reflejos</string>
-    <string name="group_reflections_hint">Desactiva SSR, alterna las actualizaciones de objetos pequeños y reduce el detalle del retrovisor.</string>
+    <string name="group_reflections_hint">Desactiva SSR y reduce el detalle del retrovisor.</string>
     <string name="group_effects">Posprocesado</string>
     <string name="group_effects_hint">Reduce el desenfoque, la distorsión por calor, el FXAA adicional, el polvo en la lente y la oclusión ambiental.</string>
     <string name="group_geometry">Geometría lejana</string>

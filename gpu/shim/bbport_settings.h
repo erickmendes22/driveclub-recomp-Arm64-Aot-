@@ -20,7 +20,7 @@ inline bool IsFsr4(int upscaler) {
 enum Preset : int { NativeAA = 0, Quality, Balanced, Performance, UltraPerformance, PresetCount };
 enum DebugView : int { DebugNone = 0, DebugReactive = 1, DebugMotion = 2, DebugViewCount };
 /// Frame generation (vk_frame_generation.h): frames generated between two of the game's.
-enum FrameGen : int { FrameGenOff = 0, FrameGenFsr3 = 1, FrameGenDlss = 2, FrameGenCount };
+enum FrameGen : int { FrameGenOff = 0, FrameGenFsr3 = 1, FrameGenDlss = 2, FrameGenZero = 3, FrameGenCount };
 /// Anti-aliasing at the render resolution: the game's own, FSR 3.1, or DLSS (DLAA).
 enum Aa : int { AaOff = 0, AaFsr3 = 1, AaDlss = 2, AaGsr2 = 3, AaCount };
 /// NVIDIA Reflex (vk_reflex.h): off, on, or on with Boost.

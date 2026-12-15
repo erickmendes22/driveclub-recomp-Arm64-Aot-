@@ -243,7 +243,7 @@
     <string name="group_shadows">阴影</string>
     <string name="group_shadows_hint">Reduces small shadows and uses lighter filtering and fewer shadow-casting lights where the race profile supports them.</string>
     <string name="group_reflections">反射</string>
-    <string name="group_reflections_hint">Disables SSR, alternates updates for small objects and reduces mirror detail.</string>
+    <string name="group_reflections_hint">Disables SSR and reduces mirror detail.</string>
     <string name="group_effects">后处理</string>
     <string name="group_effects_hint">Reduces blur, heat haze, extra FXAA, lens dust and ambient occlusion volumes.</string>
     <string name="group_geometry">远距离几何</string>

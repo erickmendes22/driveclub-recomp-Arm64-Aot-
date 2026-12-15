@@ -109,6 +109,12 @@ final class PerformanceSettingsDialog {
         pack.setOnClickListener(v -> LitePack.request(activity, pack));
         form.addView(pack);
         pack.setVisibility(PerformanceSettings.RenderOptions.fsrSelection(render.fsrMode) == 6 ? View.VISIBLE : View.GONE);
+        PerformanceSettings.Presentation presentation = PerformanceSettings.Presentation.read(activity);
+        label(form, "ZeroFG · experimental", true);
+        Spinner zero = spinner(form, new String[]{activity.getString(R.string.available_fsr_off),
+                "ZeroFG 2×", "ZeroFG 3×", "ZeroFG 4×"}, presentation.multiplier - 1, "ZeroFG");
+        CheckBox alternate = checkbox(form, activity.getString(R.string.alternate_mirrors), presentation.alternate);
+        label(form, activity.getString(R.string.next_launch), false);
         internal.setEnabled(!render.fsrScalesScene());
         fsr.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
@@ -136,6 +142,8 @@ final class PerformanceSettingsDialog {
                                         render.alternateMirrorDraws, render.originalShadowCulling,
                                         adpf.isChecked(), affinity.isChecked(), render.originalObjectCulling,
                                         render.archivePatches));
+                        new PerformanceSettings.Presentation(zero.getSelectedItemPosition()+1,
+                                alternate.isChecked()).save(activity);
                     } catch (java.io.IOException failure) {
                         android.widget.Toast.makeText(activity, R.string.save_render_failure,
                                 android.widget.Toast.LENGTH_LONG).show();

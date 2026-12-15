@@ -412,6 +412,23 @@ public final class PerformanceSettingsTest extends InstrumentationTestCase {
         }
         return null;
     }
+    public void testPresentationDefaultsAndRoundTrip() throws Exception {
+        Context c = new ContextWrapper(getInstrumentation().getTargetContext()) {
+            final File root = new File(getBaseContext().getCacheDir(), UUID.randomUUID().toString());
+            @Override public File getNoBackupFilesDir() { root.mkdirs(); return root; }
+        };
+        assertEquals(1, PerformanceSettings.Presentation.read(c).multiplier);
+        assertFalse(PerformanceSettings.Presentation.read(c).alternate);
+        for (int n = 1; n <= 4; n++) {
+            new PerformanceSettings.Presentation(n, n == 3).save(c);
+            assertEquals(n, PerformanceSettings.Presentation.read(c).multiplier);
+            assertEquals(n == 3, PerformanceSettings.Presentation.read(c).alternate);
+        }
+        assertEquals(1, new PerformanceSettings.Presentation(9, false).multiplier);
+        new File(c.getNoBackupFilesDir(), "presentation-v1").delete();
+        c.getNoBackupFilesDir().delete();
+    }
+
     private static Spinner findDescription(View view, String text) {
         if (view instanceof Spinner && text.contentEquals(view.getContentDescription())) return (Spinner) view;
         if (view instanceof ViewGroup) for (int i = 0; i < ((ViewGroup) view).getChildCount(); ++i) {

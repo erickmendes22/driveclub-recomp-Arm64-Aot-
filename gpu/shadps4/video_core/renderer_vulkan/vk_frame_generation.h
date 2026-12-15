@@ -11,6 +11,7 @@
 #pragma once
 
 #include <array>
+#include <memory>
 #include <atomic>
 #include <chrono>
 #include <deque>
@@ -175,6 +176,12 @@ public:
 
 
 private:
+#ifdef DC_ZEROFG
+    struct ZeroState;
+    std::unique_ptr<ZeroState> zero;
+    u32 GenerateZero(vk::CommandBuffer, vk::Image, vk::ImageView, u32, u32,
+                     std::span<const Output>, float);
+#endif
     struct Capture;
     void EnsureInputs(Capture& capture, u32 w, u32 h);
     void CreatePipeline();

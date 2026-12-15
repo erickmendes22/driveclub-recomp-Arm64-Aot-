@@ -1834,8 +1834,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     const bool recreate_suboptimal = AndroidGraphicsCapture::RepeatSuboptimalRecreation();
     // PresentImage already submits a GPU wait for the source timeline semaphore.
     // Only interpolated frames and latency pacing need the CPU completion timestamp.
-    const bool use_gpu_source_wait = instance.GetModelName() == "Adreno (TM) 840" &&
-                                     !bypass_performance && is_game_frame && !is_reusing_frame &&
+    const bool use_gpu_source_wait = !bypass_performance && is_game_frame && !is_reusing_frame &&
                                      !frame_gen && generated == 0 &&
                                      !Reflex::IsActive() && frame->ready_semaphore &&
                                      !frame->graphics_capture;
@@ -2288,6 +2287,8 @@ void Presenter::UpdateFrameGenLimit(bool wanted, double work_ms) {
     if (now < frame_gen_hold_until) {
         limit = 0;
     }
+    if (settings.frame_gen == BbSettings::FrameGenZero)
+        limit = std::min(limit, frame_generator->WantedCount());
     if (limit != before && settings.frame_gen_fit_display) {
         std::printf("Frame generation: %u generated per game frame (display %u Hz, game %.0f "
                     "FPS)\n",
@@ -2550,8 +2551,7 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool noti
         return !setting || setting[0] != '0';
     }();
     const bool watch_present = ready_wait_enabled && notify_launcher && !capture &&
-                               !frame_generator->Wanted() && swapchain.UsesMailbox() &&
-                               instance.GetModelName() == "Adreno (TM) 840";
+                               !frame_generator->Wanted() && swapchain.UsesMailbox();
     const bool wait_ready = watch_present && mailbox_present_wait.UseTimelineWait();
     if (wait_ready) {
         const auto start = Clock::now();

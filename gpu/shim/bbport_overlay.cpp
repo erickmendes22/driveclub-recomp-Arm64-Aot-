@@ -732,8 +732,8 @@ void FpsCounter() {
                 ImGui::Text("Frame generation: paused  (F8 on)");
             } else {
                 ImGui::Text("Frame generation: %s %dx  (F8 pause, Ctrl+F8 pacing: %s)",
-                            s.frame_gen == BbSettings::FrameGenDlss ? "DLSS" : "FSR 3.1",
-                            s.frame_gen == BbSettings::FrameGenDlss ? s.frame_gen_multiplier.load() : 2,
+                            s.frame_gen == BbSettings::FrameGenZero ? "ZeroFG" : s.frame_gen == BbSettings::FrameGenDlss ? "DLSS" : "FSR 3.1",
+                            s.frame_gen != BbSettings::FrameGenFsr3 ? s.frame_gen_multiplier.load() : 2,
                             s.fg_pacing_gpu ? "GPU timing" : "standard");
             }
         }

@@ -298,7 +298,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     const char* uniform_setting = std::getenv("BB_ANDROID_QUALCOMM_UBO");
     if ((!uniform_setting || uniform_setting[0] != '0') &&
         instance.GetDriverID() == vk::DriverId::eQualcommProprietary &&
-        instance.GetModelName() == "Adreno (TM) 840" && instance.HasStandardUniformBufferLayout() &&
+        instance.HasStandardUniformBufferLayout() &&
         alignment <= 256 && instance.MaxUniformBufferRange() >= 4096) {
         uniform_slots = instance.MaxGraphicsUniformBufferSlots();
         if (uniform_slots) {

@@ -196,6 +196,39 @@ final class PerformanceSettings {
         return new AtomicFile(new File(context.getNoBackupFilesDir(), "performance-hud-mode"));
     }
 
+    // Read in both the launcher and the separate runtime process.
+    static final class Presentation {
+        final int multiplier;
+        final boolean alternate;
+        Presentation(int multiplier, boolean alternate) {
+            this.multiplier = multiplier >= 2 && multiplier <= 4 ? multiplier : 1;
+            this.alternate = alternate;
+        }
+        private static AtomicFile file(Context c) {
+            return new AtomicFile(new File(c.getNoBackupFilesDir(), "presentation-v1"));
+        }
+        static Presentation read(Context c) {
+            try {
+                byte[] b = file(c).readFully();
+                if (b.length == 2 && b[0] >= 1 && b[0] <= 4 && (b[1] == 0 || b[1] == 1))
+                    return new Presentation(b[0], b[1] == 1);
+            } catch (IOException ignored) {}
+            return new Presentation(1, false);
+        }
+        void save(Context c) throws IOException {
+            AtomicFile target = file(c);
+            java.io.FileOutputStream stream = target.startWrite();
+            try {
+                stream.write(multiplier);
+                stream.write(alternate ? 1 : 0);
+                target.finishWrite(stream);
+            } catch (IOException e) {
+                target.failWrite(stream);
+                throw e;
+            }
+        }
+    }
+
     static final class RenderOptions {
         // Preserve the persisted FSR 3.1 and JNI mode IDs; 1..4 are retired GSR presets.
         static final int FSR_NATIVE_AA = 5, FSR_PERFORMANCE = 8, LITE_GPU = 9, LITE_NPU = 10;

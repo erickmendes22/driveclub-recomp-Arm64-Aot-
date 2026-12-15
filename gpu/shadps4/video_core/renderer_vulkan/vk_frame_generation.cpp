@@ -9,6 +9,9 @@
 #include <string>
 
 #include <vk_mem_alloc.h>
+#ifdef DC_ZEROFG
+#include <zerofg/zerofg.h>
+#endif
 
 #include "bbport_settings.h"
 #include "ffx_vk_fsr3_3_1_5_bridge.h"
@@ -221,10 +224,27 @@ void FgProfiler::Print() {
     frames = 0;
 }
 
+#ifdef DC_ZEROFG
+#include "vk_drive_zero.inc"
+#endif
+
 FrameGenerator::FrameGenerator(const Instance& instance_, Scheduler& scheduler_)
     : instance{instance_}, scheduler{scheduler_} {
     FgProfiler::Init(instance_);
     auto& settings = BbSettings::Get();
+#ifdef DC_ZEROFG
+    if (const char* value = std::getenv("DC_ZEROFG")) {
+        const int multiplier = std::atoi(value);
+        if (multiplier >= 2 && multiplier <= 4) {
+            settings.frame_gen_multiplier = multiplier;
+            settings.frame_gen_fit_display = true;
+            settings.frame_gen_auto = false;
+            settings.frame_gen = BbSettings::FrameGenZero;
+            std::printf("PERF_ZEROFG requested=%d inline=1\n", multiplier);
+            return;
+        }
+    }
+#endif
     const int dlss_max = DlssMaxCount();
     settings.dlssg_max_multiplier = dlss_max + 1;
     // BB_DEPTH_INVERTED=1: the game's depth is 1 at the near plane (reversed Z). For DLSS;
@@ -271,6 +291,8 @@ u32 FrameGenerator::WantedCount() const {
     case BbSettings::FrameGenDlss:
         return u32(std::clamp(settings.frame_gen_multiplier.load() - 1, 1,
                               std::clamp(DlssMaxCount(), 1, int(MaxGenerated))));
+    case BbSettings::FrameGenZero:
+        return u32(std::clamp(settings.frame_gen_multiplier.load()-1, 1, int(MaxGenerated)));
     case BbSettings::FrameGenFsr3:
         return 1;
     default:
@@ -279,6 +301,9 @@ u32 FrameGenerator::WantedCount() const {
 }
 
 void FrameGenerator::Skip() {
+#ifdef DC_ZEROFG
+    if (zero) zero->valid = false;
+#endif
     for (auto& capture : captures) {
         capture.captured = false;
         capture.hudless_captured = false;
@@ -297,6 +322,12 @@ FrameGenerator::Capture* FrameGenerator::FindCapture(u64 address) {
 
 void FrameGenerator::Release() {
     Skip();
+#ifdef DC_ZEROFG
+    if (zero) {
+        scheduler.WaitSubmitted();
+        zero.reset();
+    }
+#endif
     bool held = fsr3 || last_provider != 0;
     for (const auto& capture : captures) {
         held |= bool(capture.depth_image) || bool(capture.hudless_image);
@@ -473,7 +504,7 @@ void FrameGenerator::EnsureInputs(Capture& capture, u32 w, u32 h) {
 vk::ImageView FrameGenerator::BeginCapture(vk::CommandBuffer cmdbuf, vk::ImageView depth,
                                            vk::ImageView stencil, u32 w, u32 h, u64 address) {
     active = nullptr;
-    if (!Wanted() || !depth || !w || !h) {
+    if (BbSettings::Get().frame_gen == BbSettings::FrameGenZero || !Wanted() || !depth || !w || !h) {
         return {};
     }
     CreatePipeline();
@@ -932,6 +963,11 @@ u32 FrameGenerator::Generate(vk::CommandBuffer cmdbuf, vk::Image color, vk::Imag
     const auto now = std::chrono::steady_clock::now();
     float frame_ms = std::chrono::duration<float, std::milli>(now - last_generate).count();
     last_generate = now;
+#ifdef DC_ZEROFG
+    if (BbSettings::Get().frame_gen == BbSettings::FrameGenZero) {
+        return GenerateZero(cmdbuf, color, color_view, width, height, outputs, frame_ms);
+    }
+#endif
     if (!(frame_ms > 0.0f && frame_ms < 200.0f)) {
         frame_ms = 16.6f;
     }

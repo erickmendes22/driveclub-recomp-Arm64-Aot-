@@ -19,8 +19,8 @@ constexpr bool RangeBarriers(const char* env, bool android = AndroidBuild) {
 constexpr bool LocalTextureSets(const char* env, bool android = AndroidBuild) {
     return env ? env[0] != '0' : !android;
 }
-constexpr bool AndroidMaterialTextureSets(const char* env, std::string_view model) {
-    return env ? env[0] != '0' : model == "Adreno (TM) 840";
+constexpr bool AndroidMaterialTextureSets(const char* env, std::string_view) {
+    return !env || env[0] != '0';
 }
 // Pipeline selection separately checks the shader, target address, format,
 // attachment mask and vertex count. Mode 3 is the unmodified comparison.
@@ -35,10 +35,10 @@ constexpr bool IsScaledVrsScene(unsigned width, unsigned height, int planned_hei
            width * 9 + 100 >= height * 16 && height * 16 + 100 >= width * 9;
 }
 
-constexpr std::uint32_t DefaultDrawBatch(std::string_view model, bool android = AndroidBuild) {
-    return android && model == "Adreno (TM) 840" ? 256 : ReferenceDrawBatch;
+constexpr std::uint32_t DefaultDrawBatch(std::string_view, bool android = AndroidBuild) {
+    return android ? 256 : ReferenceDrawBatch;
 }
-// Extend only the measured Adreno default, never the reference or an explicit override.
+// Extend only the Android default, never the reference or an explicit override.
 // The first decision requires outstanding GPU work. For the two expensive
 // three-target G-buffers, recheck at 384 before allowing a second extension.
 constexpr bool HeavyMrtBatch(unsigned width, unsigned height, unsigned colors) {

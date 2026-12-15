@@ -243,10 +243,12 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                 }
                 int gameLanguage = GameLanguage.resolve(
                         getIntent().getIntExtra(GameLanguage.INTENT_KEY, GameLanguage.AUTO), files, log);
+                PerformanceSettings.Presentation presentation = PerformanceSettings.Presentation.read(this);
+                android.system.Os.setenv("DC_ZEROFG", Integer.toString(presentation.multiplier), true);
                 int backend = LitePack.prepare(this, render.fsrMode, log);
                 int result = runNative(prepared.toString(), user.toString(), current.toString(), aot,
                         files, holder.getSurface(), render.sceneVrs, backend,
-                        render.alternateMirrorDraws, render.originalShadowCulling, render.originalObjectCulling,
+                        presentation.alternate, render.originalShadowCulling, render.originalObjectCulling,
                         render.adpf, render.recordingAffinity, applied.fpsLimit(), gameLanguage, profilePath);
                 runOnUiThread(() -> {
                     Toast.makeText(this, getString(R.string.runtime_exited, result), Toast.LENGTH_LONG).show();

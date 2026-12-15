@@ -173,6 +173,27 @@ def zstd():
                 tar.extract(m, OUT, filter='data')
     shutil.copy(OUT/'zstd-1.5.7/LICENSE',ASSETS/'licenses/zstd-LICENSE.txt')
 
+def zerofg():
+    # Build official sources, including prebuilt SPIR-V, at one immutable revision.
+    revision = 'f96473f90a7ba2e74ec79ab7419fe55b6d248c68'
+    root = OUT / 'zerofg'
+    if not root.exists():
+        subprocess.run(['git','init','-q',str(root)],check=True)
+    def git(*args):
+        return subprocess.check_output(['git','-C',str(root),*args],text=True).strip()
+    if not (root/'.git'/'HEAD').read_text().strip() == revision:
+        git('fetch','--depth=1','https://github.com/ZeroFGLabs/ZeroFG.git',revision)
+        git('checkout','--detach',revision)
+    if git('rev-parse','HEAD') != revision or git('status','--porcelain'):
+        raise ValueError('ZeroFG source mismatch')
+    dest=ASSETS/'licenses/ZeroFG'
+    dest.mkdir(parents=True,exist_ok=True)
+    for item in root.iterdir():
+        if item.is_file() and item.name.startswith(('LICENSE','NOTICE','COPYING')):
+            shutil.copy(item,dest/item.name)
+    (dest/'source.txt').write_text('ZeroFG 1.3.0\nhttps://github.com/ZeroFGLabs/ZeroFG/tree/'+revision+'\n')
+
 if __name__ == '__main__':
     stage()
     zstd()
+    zerofg()

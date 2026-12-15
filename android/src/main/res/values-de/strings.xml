@@ -243,7 +243,7 @@
     <string name="group_shadows">Schatten</string>
     <string name="group_shadows_hint">Reduces small shadows and uses lighter filtering and fewer shadow-casting lights where the race profile supports them.</string>
     <string name="group_reflections">Reflexionen</string>
-    <string name="group_reflections_hint">Disables SSR, alternates updates for small objects and reduces mirror detail.</string>
+    <string name="group_reflections_hint">Disables SSR and reduces mirror detail.</string>
     <string name="group_effects">Nachbearbeitung</string>
     <string name="group_effects_hint">Reduces blur, heat haze, extra FXAA, lens dust and ambient occlusion volumes.</string>
     <string name="group_geometry">Entfernte Geometrie</string>
