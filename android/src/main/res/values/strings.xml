@@ -368,4 +368,9 @@
     <string name="frame_reference">Quadro de referência</string>
     <string name="frame_029">Quadro 0.29</string>
     <string name="frame_96">Quadro 96 draws</string>
+    <string name="trial_full_mirror">A · Desenhar todos os objetos nos reflexos</string>
+    <string name="trial_fresh_textures">B · Revalidar texturas a cada desenho</string>
+    <string name="trial_full_rate">C · Testar sem VRS</string>
+    <string name="glass_probe">Medir piscadas do vidro</string>
+    <string name="glass_probe_started">Use a câmera atrás do carro por 900 quadros e depois exporte os logs.</string>
 </resources>

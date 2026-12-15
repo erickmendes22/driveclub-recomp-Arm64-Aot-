@@ -54,6 +54,14 @@ extern "C" int runtime_motion_blur_clock(float*, uint64_t*);
 
 namespace Vulkan {
 namespace {
+inline int GraphicsTrial() {
+#ifdef __ANDROID__
+    return AndroidGraphicsCapture::Trial();
+#else
+    return 0;
+#endif
+}
+
 constexpr vk::PipelineStageFlags2 SampledTextureStages = GraphicsCompat::AndroidBuild
     ? vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader
     : vk::PipelineStageFlags2{vk::PipelineStageFlagBits2::eAllCommands};
@@ -347,7 +355,7 @@ VideoCore::ImageId Rasterizer::FindTargetMemoized(VideoCore::TextureCache::Image
     };
     (append(parts), ...);
     const u64 generation = texture_cache.RegistryGeneration();
-    const bool memo_enabled = !BbToggle::Disabled(BbToggle::TextureBindingMemo);
+    const bool memo_enabled = GraphicsTrial() != 9 && !BbToggle::Disabled(BbToggle::TextureBindingMemo);
     if (memo_enabled && last.generation == generation && last.key_size == key_size &&
         Common::BytesEqual<KeySize>(last.key.data(), key.data())) {
         texture_cache.MarkFound(last.image_id);
@@ -1500,7 +1508,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     if constexpr (BB_DIAGNOSTICS || GraphicsCompat::AndroidBuild) {
         BbStats::draws.fetch_add(1, std::memory_order_relaxed);
     }
-    if (SkipMirrorDraw(Regs(), CbExtent(0))) {
+    if (GraphicsTrial() != 8 && SkipMirrorDraw(Regs(), CbExtent(0))) {
         // A draw that reads the mirror scene's own pictures keeps the simulation behind them in step (rain on the
         // windscreen, wipers): it is drawn every frame.
         bool feedback = false;
@@ -1558,12 +1566,12 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     static const bool stable_reflections = [] {
         const char* flag = std::getenv("DC_STABLE_REFLECTIONS");
         const char* rate = std::getenv("BB_MIRROR_RATE");
-        const bool enabled = flag && flag[0] == '1' && (!rate || std::atoi(rate) == 1) &&
-                             !AndroidGraphicsCapture::BypassPerformanceChanges();
+        const bool enabled = flag && flag[0] == '1' && (!rate || std::atoi(rate) == 1);
         BbStats::stable_reflections.store(enabled, std::memory_order_relaxed);
         return enabled;
     }();
-    if (stable_reflections && is_indexed && Regs().num_indices < 1000) {
+    if (stable_reflections && is_indexed && Regs().num_indices < 1000 &&
+        GraphicsTrial() != 8 && !AndroidGraphicsCapture::BypassPerformanceChanges()) {
         const auto& r = Regs();
         const auto& extent = CbExtent(0);
         const auto& key = pipeline->GetGraphicsKey();
@@ -3530,7 +3538,7 @@ void Rasterizer::ApplySceneVrs(const GraphicsPipeline& pipeline, const RenderSta
         regs.num_indices > 6 &&
         std::ranges::all_of(std::span{state.color_attachments}.first(3),
                            [](const auto& color) { return bool(color.image_view); });
-    const bool eligible = pipeline.AllowsCoarseShading() && !attachment_feedback_loop &&
+    const bool eligible = GraphicsTrial() != 10 && pipeline.AllowsCoarseShading() && !attachment_feedback_loop &&
         opaque_gbuffer && (depth.depth_write_enable || scaled_scene || reflection) &&
         (scaled_scene || reflection || (state.width >= 960 && state.height >= 540)) &&
         key.num_samples == 1 && key.depth_samples == 1 &&
@@ -4984,7 +4992,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
 #else
     constexpr bool trace_textures = false;
 #endif
-    if (!on_helper && !composite_pending && !trace_textures &&
+    const bool fresh = GraphicsTrial() == 9;
+    if (!fresh && !on_helper && !composite_pending && !trace_textures &&
         BindTexturesFromSet(stage, prepared, first_image_idx, barrier, set_slot)) {
         // Descriptor writes: one per image (no mip arrays in a memoized set).
         for (u32 i = 0; i < stage.images.size(); ++i) {
@@ -4999,6 +5008,10 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         BindSamplers(stage, prepared, binding, write_index);
         return;
     }
+    // FindImage can adjust the mip and slice to match a larger allocation.
+    // Keep the original request so a second lookup starts in guest coordinates.
+    struct RequestedBase { u32 level, layer; };
+    std::array<RequestedBase, Shader::NUM_IMAGES> requested;
     image_bindings.clear();
     image_binding_entries.clear();
     image_desc_overflow.clear();
@@ -5080,8 +5093,10 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             // bbport: a plain binding (no mip override) of the same T# resolves to the same image
             // while no image was registered or unregistered.
             if (mip_fallback_mode == Shader::MipStorageFallbackMode::None &&
-                desc_entry.found_generation == texture_cache.RegistryGeneration() &&
+                !fresh && desc_entry.found_generation == texture_cache.RegistryGeneration() &&
                 !BbToggle::Disabled(BbToggle::TextureBindingMemo)) {
+                const auto base = desc_entry.desc.view_info.range.base;
+                requested[image_bindings.size()] = {base.level, base.layer};
                 desc_entry.pinned = bind_epoch;
                 auto& [image_id, _] =
                     image_bindings.emplace_back(desc_entry.found_id, &desc_entry.found_desc);
@@ -5114,6 +5129,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 desc.view_info.range.extent.levels = 1;
             }
 
+            const auto base = desc.view_info.range.base;
+            requested[image_bindings.size() - 1] = {base.level, base.layer};
             const u64 generation = texture_cache.RegistryGeneration();
             image_id = texture_cache.FindImage(desc);
             if (mip_fallback_mode == Shader::MipStorageFallbackMode::None &&
@@ -5315,8 +5332,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     for (u32 binding_index = 0; binding_index < image_bindings.size(); ++binding_index) {
         auto& [image_id, desc_ptr] = image_bindings[binding_index];
         auto* memo_entry = image_binding_entries[binding_index];
-        const auto& desc = *desc_ptr;
-        bool is_storage = desc.type == VideoCore::TextureCache::BindingType::Storage;
+        const bool is_storage = desc_ptr->type == VideoCore::TextureCache::BindingType::Storage;
         if (!image_id) {
             image_infos.emplace_back(VK_NULL_HANDLE, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
 #ifdef __ANDROID__
@@ -5326,14 +5342,42 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         } else {
             if (auto& old_image = texture_cache.GetImage(image_id);
                 old_image.binding.needs_rebind) {
-                old_image.binding = {};
-                auto& rebind_desc = image_desc_storage.emplace_back(desc);
-                desc_ptr = &rebind_desc;
-                image_id = texture_cache.FindImage(rebind_desc);
+                // Multiple slots can refer to this retired image. Leave its
+                // rebind flag intact until every slot has been processed.
+                [[maybe_unused]] const auto old = desc_ptr->view_info.range.base;
+                auto& updated = image_desc_storage.emplace_back(*desc_ptr);
+                const auto base = requested[binding_index];
+                updated.view_info.range.base = {base.level, base.layer};
+                image_id = texture_cache.FindImage(updated);
+                desc_ptr = &updated;
+                if (auto parent = texture_cache.GetAssociatedDepth(texture_cache.GetImage(image_id)))
+                    image_id = parent;
+                auto& rebound = texture_cache.GetImage(image_id);
+                rebound.binding.is_bound = 1u;
+                rebound.binding.force_general |= is_storage;
                 memo_entry = nullptr;
                 set_ok = false;
+#ifdef __ANDROID__
+                const auto now = updated.view_info.range.base;
+                BbStats::last_rebind_shader.store(stage.pgm_hash, std::memory_order_relaxed);
+                BbStats::last_rebind_uid.store(rebound.image_uid, std::memory_order_relaxed);
+                BbStats::last_rebind_frame.store(BbStats::gpu_frames.load(std::memory_order_relaxed),
+                                                std::memory_order_relaxed);
+                const auto seq = BbStats::texture_rebinds.fetch_add(1, std::memory_order_relaxed);
+                if (old != now || seq < 2) {
+                    static std::atomic<u32> reports{};
+                    if (reports.fetch_add(1, std::memory_order_relaxed) < 24)
+                        std::printf("GPU_REBIND frame=%llu shader=%016llx slot=%u mip=%u->%u layer=%u->%u\n",
+                            (unsigned long long)BbStats::gpu_frames.load(std::memory_order_relaxed),
+                            (unsigned long long)stage.pgm_hash, binding_index,
+                            old.level, now.level, old.layer, now.layer);
+                }
+                if (old != now) BbStats::texture_view_changes.fetch_add(1, std::memory_order_relaxed);
+#endif
             }
-
+            // The descriptor used for both FindTexture and Transit must be
+            // the one updated by FindImage, including its new mip and layer.
+            const auto& desc = *desc_ptr;
             bound_images.emplace_back(image_id);
 
             auto& image = texture_cache.GetImage(image_id);

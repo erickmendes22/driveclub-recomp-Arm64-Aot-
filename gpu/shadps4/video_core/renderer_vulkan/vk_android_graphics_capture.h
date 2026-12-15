@@ -55,6 +55,10 @@ public:
                vertices == 4 && target_mask == 1;
     }
     static void SetTrial(int mode);
+    static int Trial();
+    static void Probe(std::shared_ptr<struct AndroidGlassProbe>& state, const Instance& instance,
+                      Scheduler& scheduler, vk::CommandBuffer commands, vk::Image image,
+                      u32 width, u32 height, bool hdr);
     static bool IgnoreLocalLights();
     static bool BypassTemporal();
     static bool MaskCorruptColor();

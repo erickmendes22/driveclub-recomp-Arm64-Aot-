@@ -142,8 +142,13 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         menu.getMenu().add(0, 5, 5, getString(R.string.trial_no_opts));
         menu.getMenu().add(0, 6, 6, getString(R.string.trial_029));
         menu.getMenu().add(0, 7, 7, getString(R.string.trial_96));
+        menu.getMenu().add(0, 8, 8, getString(R.string.trial_full_mirror));
+        menu.getMenu().add(0, 9, 9, getString(R.string.trial_fresh_textures));
+        menu.getMenu().add(0, 10, 10, getString(R.string.trial_full_rate));
         String[] labels = {getString(R.string.frame_basic), getString(R.string.frame_lights), getString(R.string.frame_taa), getString(R.string.frame_original), getString(R.string.frame_corrected),
-                getString(R.string.frame_reference), getString(R.string.frame_029), getString(R.string.frame_96)};
+                getString(R.string.frame_reference), getString(R.string.frame_029), getString(R.string.frame_96),
+                getString(R.string.trial_full_mirror), getString(R.string.trial_fresh_textures),
+                getString(R.string.trial_full_rate)};
         menu.setOnMenuItemClickListener(item -> {
             int mode = item.getItemId();
             graphicsTrialNative(mode);
@@ -403,8 +408,21 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         Button capture = new Button(this);
         capture.setText(getString(R.string.capture_frame));
         capture.setAllCaps(false);
+        android.widget.LinearLayout buttons = new android.widget.LinearLayout(this);
+        buttons.setOrientation(android.widget.LinearLayout.VERTICAL);
+        buttons.addView(capture);
+        Button probe = new Button(this);
+        probe.setText(R.string.glass_probe);
+        probe.setAllCaps(false);
+        buttons.addView(probe);
         AlertDialog tools = new AlertDialog.Builder(this).setTitle(getString(R.string.graphics_diagnostics))
-                .setView(capture).setPositiveButton(getString(R.string.close), null).create();
+                .setView(buttons).setPositiveButton(getString(R.string.close), null).create();
+        probe.setOnClickListener(view -> {
+            if (!loaded || !started || ending) return;
+            graphicsTrialNative(11);
+            tools.dismiss();
+            Toast.makeText(this, R.string.glass_probe_started, Toast.LENGTH_LONG).show();
+        });
         capture.setOnClickListener(view -> captureGraphics(capture));
         capture.setOnLongClickListener(view -> {
             if (loaded && started && !ending) showGraphicsTrials(capture);

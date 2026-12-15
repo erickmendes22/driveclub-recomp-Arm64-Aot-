@@ -3,6 +3,8 @@
 
 #ifdef __ANDROID__
 #include "video_core/renderer_vulkan/vk_graphics_compat.h"
+#include "bbport_toggles.h"
+#include "video_core/renderer_vulkan/vk_glass_probe.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -24,6 +26,7 @@
 
 namespace Vulkan {
 namespace {
+std::atomic<bool> probe_requested{};
 std::mutex request_mutex;
 std::shared_ptr<AndroidGraphicsCapture> pending_capture;
 std::atomic<bool> wants_composite{};
@@ -132,6 +135,117 @@ std::vector<u8> MakeRgb(const std::vector<u8>& pixels, vk::Format format) {
 }
 } // namespace
 
+struct AndroidGlassProbe {
+    struct Slot {
+        std::atomic<bool> busy{};
+        std::unique_ptr<VideoCore::Buffer> buffer;
+    };
+    struct Context {
+        unsigned long long frame, rebinds, changes, shader, uid, rebound_frame;
+    };
+    std::array<Slot, 4> slots{};
+    int submitted{}, dropped{};
+    // Only the priority queue worker touches these fields, in submission order.
+    GlassDetector detector;
+    Context onset{};
+    int candidates{};
+};
+
+void AndroidGraphicsCapture::Probe(std::shared_ptr<AndroidGlassProbe>& state,
+                                    const Instance& instance, Scheduler& scheduler,
+                                    vk::CommandBuffer commands, vk::Image image,
+                                    u32 width, u32 height, bool hdr) {
+    if (probe_requested.load(std::memory_order_relaxed) && probe_requested.exchange(false)) {
+        state = std::make_shared<AndroidGlassProbe>();
+        std::printf("GPU_GLASS start trial=%d size=%ux%u frames=900\n", Trial(), width, height);
+    }
+    if (!state) return;
+    if (hdr || width < 64 || height < 64) {
+        std::printf("GPU_GLASS unsupported hdr=%d size=%ux%u\n", int(hdr), width, height);
+        state.reset();
+        return;
+    }
+    auto probe = state;
+    const int index = ++probe->submitted;
+    if (index == 900) state.reset();
+    constexpr u32 bytes = 5 * 256;
+    AndroidGlassProbe::Slot* slot = nullptr;
+    for (auto& entry : probe->slots) {
+        if (!entry.busy.exchange(true)) {
+            slot = &entry;
+            break;
+        }
+    }
+    if (!slot) {
+        ++probe->dropped;
+        if (index == 900 || probe->dropped == 1)
+            std::printf("GPU_GLASS skipped index=%d dropped=%d\n", index, probe->dropped);
+        return;
+    }
+    if (!slot->buffer) {
+        slot->buffer.reset(new (std::nothrow) VideoCore::Buffer(
+            instance, 0, bytes, VideoCore::MemoryType::HostCached, "DriveClub glass probe"));
+        if (!slot->buffer || !slot->buffer->Handle() || slot->buffer->mapped_data.size() < bytes) {
+            std::printf("GPU_GLASS allocation failed\n");
+            state.reset();
+            return;
+        }
+    }
+    // SDR output. Sample three areas of the rear window
+    // and two controls (roof and road), without retaining any screenshots.
+    constexpr u32 x[]{640, 600, 680, 640, 281};
+    constexpr u32 y[]{381, 381, 381, 302, 489};
+    std::array<vk::BufferImageCopy, 5> regions{};
+    for (u32 i = 0; i < regions.size(); ++i) {
+        regions[i] = vk::BufferImageCopy{
+            .bufferOffset = i * 256u,
+            .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+            .imageOffset = {int(width * x[i] / 1280) - 4, int(height * y[i] / 720) - 4, 0},
+            .imageExtent = {8, 8, 1}};
+    }
+    const vk::MemoryBarrier2 done{.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                                  .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+                                  .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                                  .dstAccessMask = vk::AccessFlagBits2::eTransferRead};
+    commands.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &done});
+    commands.copyImageToBuffer(image, vk::ImageLayout::eGeneral, slot->buffer->Handle(), regions);
+    scheduler.RequestHostReadBarrier();
+    const AndroidGlassProbe::Context context{
+        BbStats::gpu_frames.load(), BbStats::texture_rebinds.load(),
+        BbStats::texture_view_changes.load(), BbStats::last_rebind_shader.load(),
+        BbStats::last_rebind_uid.load(), BbStats::last_rebind_frame.load()};
+    scheduler.DeferPriorityOperation([probe, slot, index, context, mode = Trial(),
+                                      dropped = probe->dropped] {
+        slot->buffer->Invalidate(0, 5 * 256);
+        const auto* p = slot->buffer->mapped_data.data();
+        int luma[5]{};
+        for (auto& value : luma) {
+            for (int i = 0; i < 64; ++i, p += 4)
+                value += 77 * p[0] + 150 * p[1] + 29 * p[2];
+            value >>= 14;
+        }
+        slot->busy.store(false);
+        std::sort(luma, luma + 3);
+        auto& d = probe->detector;
+        if (d.Observe({index, luma[1], luma[3], luma[4], mode})) {
+            ++probe->candidates;
+            const auto& c = probe->onset;
+            std::printf("GPU_GLASS candidate trial=%d index=%d frame=%llu duration=%d "
+                        "glass=%d/%d/%d roof=%d road=%d rebinds=%llu changes=%llu "
+                        "last_rebind_shader=%016llx last_rebind_uid=%llu last_rebind_frame=%llu\n",
+                        mode, d.low.index, c.frame, index - d.low.index,
+                        d.before.glass, d.low.glass, luma[1], d.low.roof, d.low.road,
+                        c.rebinds, c.changes, c.shader, c.uid, c.rebound_frame);
+        }
+        if (d.pending && d.low.index == index) probe->onset = context;
+        if (index == 1 || index % 100 == 0)
+            std::printf("GPU_GLASS trial=%d index=%d frame=%llu candidates=%d dropped=%d "
+                        "glass=%d roof=%d road=%d rebinds=%llu changes=%llu\n",
+                        mode, index, context.frame, probe->candidates, dropped, luma[1],
+                        luma[3], luma[4], context.rebinds, context.changes);
+    });
+}
+
 AndroidGraphicsCapture::AndroidGraphicsCapture(std::filesystem::path archive_)
     : archive{std::move(archive_)} {}
 
@@ -230,8 +344,16 @@ std::shared_ptr<AndroidGraphicsCapture> AndroidGraphicsCapture::Take(u64 frame, 
     return capture;
 }
 
+int AndroidGraphicsCapture::Trial() {
+    return trial.load(std::memory_order_relaxed);
+}
+
 void AndroidGraphicsCapture::SetTrial(int mode) {
-    trial.store(std::clamp(mode, 0, 7), std::memory_order_relaxed);
+    if (mode == 11) {
+        probe_requested.store(true);
+        return;
+    }
+    trial.store(std::clamp(mode, 0, 10), std::memory_order_relaxed);
     std::printf("GPU_FRAME_CAPTURE trial=%d\n", trial.load(std::memory_order_relaxed));
     std::fflush(stdout);
 }

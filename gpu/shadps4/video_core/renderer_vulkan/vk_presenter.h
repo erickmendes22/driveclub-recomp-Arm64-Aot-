@@ -188,6 +188,9 @@ private:
 
     Frontend::WindowSDL& window;
     Instance instance;
+#ifdef __ANDROID__
+    std::shared_ptr<struct AndroidGlassProbe> glass_probe;
+#endif
     HostPasses::FsrPass fsr_pass;
     HostPasses::FsrPass::Settings fsr_settings{};
     HostPasses::PostProcessingPass::Settings pp_settings{};

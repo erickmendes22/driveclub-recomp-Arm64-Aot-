@@ -368,4 +368,9 @@
     <string name="frame_reference">Reference frame</string>
     <string name="frame_029">0.29 frame</string>
     <string name="frame_96">96-draw frame</string>
+    <string name="trial_full_mirror">A · Draw all reflection geometry</string>
+    <string name="trial_fresh_textures">B · Resolve textures on each draw</string>
+    <string name="trial_full_rate">C · Test without VRS</string>
+    <string name="glass_probe">Measure rear window flicker</string>
+    <string name="glass_probe_started">Use the chase camera for 900 frames, then export the logs.</string>
 </resources>

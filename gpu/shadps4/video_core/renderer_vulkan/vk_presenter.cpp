@@ -645,7 +645,13 @@ void ReportDrawBudget(Scheduler& scheduler, u32 batch_limit,
                 "constant_bytes_reused=%llu\n", frames,
                 take(BbAndroidPerf::graphics_descriptor_writes_elided),
                 take(BbAndroidPerf::draw_constant_bytes_reused));
-    const bool stable = BbStats::stable_reflections.load(std::memory_order_relaxed);
+    const int trial = AndroidGraphicsCapture::Trial();
+    std::printf("PERF_TEXTURE_VIEW trial=%d frame=%llu rebinds=%llu changed=%llu\n", trial,
+                (unsigned long long)BbStats::gpu_frames.load(std::memory_order_relaxed),
+                (unsigned long long)BbStats::texture_rebinds.load(std::memory_order_relaxed),
+                (unsigned long long)BbStats::texture_view_changes.load(std::memory_order_relaxed));
+    const bool stable = BbStats::stable_reflections.load(std::memory_order_relaxed) &&
+                        trial != 8 && !AndroidGraphicsCapture::BypassPerformanceChanges();
     if (stable || BbStats::mirror_skipping.load(std::memory_order_relaxed)) {
         const auto skipped = BbStats::mirror_skipped.exchange(0, std::memory_order_relaxed);
         std::printf("PERF_MIRROR frames=%u skipped_draws=%llu stable=%d\n", frames,
@@ -1609,6 +1615,10 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
                        frame->height);
     }
 
+#ifdef __ANDROID__
+    AndroidGraphicsCapture::Probe(glass_probe, instance, draw_scheduler, cmdbuf, frame->image,
+                                  frame->width, frame->height, frame->is_hdr);
+#endif
     // Flush frame creation commands.
     frame->ready_semaphore = draw_scheduler.GetWorkSemaphore()->Handle();
     frame->ready_tick = draw_scheduler.CurrentTick();
