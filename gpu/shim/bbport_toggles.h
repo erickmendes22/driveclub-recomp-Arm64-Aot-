@@ -297,7 +297,7 @@ inline std::atomic<std::uint64_t> mirror_consumer_hash[16]{}, mirror_consumer_co
 inline std::atomic<bool> mirror_skipping{false};
 inline std::atomic<bool> stable_reflections{false};
 inline std::atomic<std::uint64_t> texture_rebinds{0}, texture_view_changes{0};
-inline std::atomic<std::uint64_t> last_rebind_shader{0}, last_rebind_uid{0};
+inline std::atomic<std::uint64_t> last_rebind_shader{0}, last_rebind_uid{0}, last_rebind_frame{0};
 /// Small-scene color draws by index count: <100, <300, <1000, <3000, <10000, more; and with several instances.
 inline std::atomic<std::uint64_t> mirror_size_hist[8]{};
 inline std::atomic<std::uint64_t> mirror_refresh_blocked{0};
