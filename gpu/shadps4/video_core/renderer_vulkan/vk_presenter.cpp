@@ -1616,7 +1616,8 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     }
 
 #ifdef __ANDROID__
-    AndroidGraphicsCapture::Probe(glass_probe, instance, draw_scheduler, cmdbuf, frame->image,
+    AndroidGraphicsCapture::Probe(rasterizer->glass_probe, instance, draw_scheduler, cmdbuf, frame->image,
+                                  cpu_address, content_frame_id,
                                   frame->width, frame->height, frame->is_hdr);
 #endif
     // Flush frame creation commands.

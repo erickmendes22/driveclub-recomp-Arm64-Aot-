@@ -140,6 +140,15 @@ struct AndroidGlassProbe {
         std::atomic<bool> busy{};
         std::unique_ptr<VideoCore::Buffer> buffer;
     };
+    struct Source {
+        unsigned long long uid{};
+        std::atomic<int> luma{-1};
+        GlassDraws draws;
+    };
+    GlassLink link;
+    GlassDraws draws;
+    std::shared_ptr<Source> pending;
+    std::array<std::shared_ptr<Slot>, 4> sources{};
     struct Context {
         unsigned long long frame, rebinds, changes, shader, uid, rebound_frame;
     };
@@ -148,12 +157,111 @@ struct AndroidGlassProbe {
     // Only the priority queue worker touches these fields, in submission order.
     GlassDetector detector;
     Context onset{};
-    int candidates{};
+    struct Result {
+        unsigned long long content{};
+        std::shared_ptr<Source> source;
+        int value() const { return source ? source->luma.load() : -1; }
+    };
+    Result previous, before, low;
+    int paired{}, candidates{};
 };
+
+void AndroidGraphicsCapture::GlassDraw(AndroidGlassProbe& probe, u64 target, u64 ps,
+                                       u32 indices, u32 flags, u64 resources) {
+    probe.draws.Add(target, ps, indices, flags, resources);
+}
+
+void AndroidGraphicsCapture::GlassDisplay(AndroidGlassProbe& probe, u64 input, VAddr display) {
+    probe.link.Connect(input, display, BbStats::gpu_frames.load());
+    probe.draws = {};
+}
+
+void AndroidGraphicsCapture::GlassSource(AndroidGlassProbe& probe, const Instance& instance,
+                                        Scheduler& scheduler, vk::CommandBuffer commands,
+                                        vk::Image image, u32 width, u32 height, u64 source,
+                                        u64 destination) {
+    probe.link = {};
+    probe.pending.reset();
+    for (auto& slot : probe.sources) {
+        if (!slot) slot = std::make_shared<AndroidGlassProbe::Slot>();
+        if (slot->busy.exchange(true)) continue;
+        constexpr u32 bytes = 3 * 256;
+        if (!slot->buffer) {
+            slot->buffer.reset(new (std::nothrow) VideoCore::Buffer(
+                instance, 0, bytes, VideoCore::MemoryType::HostCached, "DriveClub HDR probe"));
+        }
+        if (!slot->buffer || !slot->buffer->Handle() || slot->buffer->mapped_data.size() < bytes) {
+            slot->busy.store(false);
+            return;
+        }
+        auto sample = std::make_shared<AndroidGlassProbe::Source>();
+        sample->uid = source;
+        if (probe.draws.target == source) sample->draws = probe.draws;
+        probe.pending = sample;
+        probe.link.destination = destination;
+        std::array<vk::BufferImageCopy, 3> regions{};
+        for (u32 i = 0; i < 3; ++i) {
+            regions[i] = vk::BufferImageCopy{
+                .bufferOffset = i * 256u,
+                .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                .imageOffset = {int(width * (600 + 40 * i) / 1280) - 4,
+                                int(height * 381 / 720) - 4, 0},
+                .imageExtent = {8, 8, 1}};
+        }
+        commands.copyImageToBuffer(image, vk::ImageLayout::eTransferSrcOptimal,
+                                   slot->buffer->Handle(), regions);
+        scheduler.RequestHostReadBarrier();
+        scheduler.DeferPriorityOperation([slot, sample] {
+            slot->buffer->Invalidate(0, 3 * 256);
+            const auto* p = slot->buffer->mapped_data.data();
+            std::array<int, 3> values{};
+            for (auto& value : values) {
+                for (int i = 0; i < 64; ++i, p += 4) {
+                    u32 word{};
+                    std::memcpy(&word, p, sizeof(word));
+                    value += 77 * PreviewFloat(word & 2047, 6) +
+                             150 * PreviewFloat((word >> 11) & 2047, 6) +
+                             29 * PreviewFloat(word >> 22, 5);
+                }
+                value >>= 14;
+            }
+            std::sort(values.begin(), values.end());
+            sample->luma.store(values[1]);
+            slot->busy.store(false);
+        });
+        return;
+    }
+}
+
+static void CompareGlassDraws(int index, const GlassDraws& a, const GlassDraws& b,
+                              const GlassDraws& c) {
+    unsigned changed{}, printed{};
+    for (auto* list : {&a, &b, &c}) {
+        for (unsigned i = 0; i < list->count; ++i) {
+            const auto ps = list->entries[i].shader;
+            const auto& x = a.Get(ps);
+            const auto& y = b.Get(ps);
+            const auto& z = c.Get(ps);
+            if ((list != &a && x.count) || (list == &c && y.count)) continue;
+            if (x == y && y == z) continue;
+            ++changed;
+            if (printed >= 16) continue;
+            ++printed;
+            std::printf("GPU_GLASS_DRAW index=%d ps=%llx calls=%u/%u/%u indices=%u/%u/%u "
+                        "flags=%x/%x/%x state_delta=%d/%d resources_delta=%d/%d restored=%d\n",
+                        index, ps, x.count,y.count,z.count,x.indices,y.indices,z.indices,
+                        x.flags,y.flags,z.flags,x.state != y.state,y.state != z.state,
+                        x.resources != y.resources,y.resources != z.resources,x == z);
+        }
+    }
+    std::printf("GPU_GLASS_DRAWS index=%d shaders=%u/%u/%u changed=%u printed=%u overflow=%u/%u/%u\n",
+                index,a.count,b.count,c.count,changed,printed,a.overflow,b.overflow,c.overflow);
+}
 
 void AndroidGraphicsCapture::Probe(std::shared_ptr<AndroidGlassProbe>& state,
                                     const Instance& instance, Scheduler& scheduler,
                                     vk::CommandBuffer commands, vk::Image image,
+                                    VAddr display, u64 content,
                                     u32 width, u32 height, bool hdr) {
     if (probe_requested.load(std::memory_order_relaxed) && probe_requested.exchange(false)) {
         state = std::make_shared<AndroidGlassProbe>();
@@ -166,6 +274,11 @@ void AndroidGraphicsCapture::Probe(std::shared_ptr<AndroidGlassProbe>& state,
         return;
     }
     auto probe = state;
+    AndroidGlassProbe::Result result{content, nullptr};
+    if (probe->link.Matches(display, BbStats::gpu_frames.load())) result.source = probe->pending;
+    probe->link = {};
+    probe->pending.reset();
+    probe->draws = {};
     const int index = ++probe->submitted;
     if (index == 900) state.reset();
     constexpr u32 bytes = 5 * 256;
@@ -214,7 +327,7 @@ void AndroidGraphicsCapture::Probe(std::shared_ptr<AndroidGlassProbe>& state,
         BbStats::gpu_frames.load(), BbStats::texture_rebinds.load(),
         BbStats::texture_view_changes.load(), BbStats::last_rebind_shader.load(),
         BbStats::last_rebind_uid.load(), BbStats::last_rebind_frame.load()};
-    scheduler.DeferPriorityOperation([probe, slot, index, context, mode = Trial(),
+    scheduler.DeferPriorityOperation([probe, slot, index, context, result, mode = Trial(),
                                       dropped = probe->dropped] {
         slot->buffer->Invalidate(0, 5 * 256);
         const auto* p = slot->buffer->mapped_data.data();
@@ -226,6 +339,10 @@ void AndroidGraphicsCapture::Probe(std::shared_ptr<AndroidGlassProbe>& state,
         }
         slot->busy.store(false);
         std::sort(luma, luma + 3);
+        if (result.value() >= 0) ++probe->paired;
+        if (index == 2 || index % 100 == 0)
+            std::printf("GPU_GLASS_LINK index=%d content=%llu paired=%d hdr=%d output=%d\n",
+                        index, result.content, probe->paired, result.value(), luma[1]);
         auto& d = probe->detector;
         if (d.Observe({index, luma[1], luma[3], luma[4], mode})) {
             ++probe->candidates;
@@ -236,8 +353,23 @@ void AndroidGraphicsCapture::Probe(std::shared_ptr<AndroidGlassProbe>& state,
                         mode, d.low.index, c.frame, index - d.low.index,
                         d.before.glass, d.low.glass, luma[1], d.low.roof, d.low.road,
                         c.rebinds, c.changes, c.shader, c.uid, c.rebound_frame);
+            const auto& a = probe->before;
+            const auto& b = probe->low;
+            const bool valid = a.value() >= 0 && b.value() >= 0 && result.value() >= 0;
+            std::printf("GPU_GLASS_PAIR index=%d valid=%d content=%llu/%llu/%llu "
+                        "pre_9eff1777=%d/%d/%d uid=%llu/%llu/%llu\n",
+                        d.low.index, valid, a.content, b.content, result.content,
+                        a.value(), b.value(), result.value(), a.source ? a.source->uid : 0ull,
+                        b.source ? b.source->uid : 0ull, result.source ? result.source->uid : 0ull);
+            if (valid) CompareGlassDraws(d.low.index, a.source->draws, b.source->draws,
+                                         result.source->draws);
         }
-        if (d.pending && d.low.index == index) probe->onset = context;
+        if (d.pending && d.low.index == index) {
+            probe->onset = context;
+            probe->before = probe->previous;
+            probe->low = result;
+        }
+        probe->previous = result;
         if (index == 1 || index % 100 == 0)
             std::printf("GPU_GLASS trial=%d index=%d frame=%llu candidates=%d dropped=%d "
                         "glass=%d roof=%d road=%d rebinds=%llu changes=%llu\n",

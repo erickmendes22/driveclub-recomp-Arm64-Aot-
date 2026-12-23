@@ -58,7 +58,13 @@ public:
     static int Trial();
     static void Probe(std::shared_ptr<struct AndroidGlassProbe>& state, const Instance& instance,
                       Scheduler& scheduler, vk::CommandBuffer commands, vk::Image image,
-                      u32 width, u32 height, bool hdr);
+                      VAddr display, u64 content, u32 width, u32 height, bool hdr);
+    static void GlassSource(AndroidGlassProbe& probe, const Instance& instance, Scheduler& scheduler,
+                            vk::CommandBuffer commands, vk::Image image, u32 width, u32 height,
+                            u64 source, u64 destination);
+    static void GlassDisplay(AndroidGlassProbe& probe, u64 input, VAddr display);
+    static void GlassDraw(AndroidGlassProbe& probe, u64 target, u64 ps, u32 indices,
+                          u32 flags, u64 resources);
     static bool IgnoreLocalLights();
     static bool BypassTemporal();
     static bool MaskCorruptColor();

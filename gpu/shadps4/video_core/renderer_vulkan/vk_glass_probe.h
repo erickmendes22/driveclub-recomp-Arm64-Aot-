@@ -29,4 +29,51 @@ struct GlassDetector {
         return recovered;
     }
 };
+
+struct GlassLink {
+    unsigned long long destination{}, display{}, frame{};
+    void Connect(unsigned long long input, unsigned long long address, unsigned long long current) {
+        display = input && input == destination ? address : 0;
+        frame = current;
+        destination = 0;
+    }
+    bool Matches(unsigned long long address, unsigned long long current) const {
+        return display && display == address && frame == current;
+    }
+};
+
+struct GlassDraws {
+    struct Entry {
+        unsigned long long shader{}, resources{}, state{};
+        unsigned count{}, indices{}, flags{};
+        bool operator==(const Entry&) const = default;
+    };
+    Entry entries[32]{};
+    unsigned count{}, overflow{};
+    unsigned long long target{};
+    void Add(unsigned long long uid, unsigned long long shader, unsigned indices, unsigned flags,
+             unsigned long long resources) {
+        if (target != uid) {
+            *this = {};
+            target = uid;
+        }
+        unsigned i = 0;
+        while (i < count && entries[i].shader != shader) ++i;
+        if (i == 32) { ++overflow; return; }
+        if (i == count) ++count;
+        auto& e = entries[i];
+        e.shader = shader;
+        ++e.count;
+        e.indices += indices;
+        e.flags = flags;
+        e.state = (e.state * 1099511628211ull ^ flags) * 1099511628211ull ^ indices;
+        e.resources = e.resources * 1099511628211ull ^ resources;
+    }
+    const Entry& Get(unsigned long long shader) const {
+        static constexpr Entry empty{};
+        for (unsigned i = 0; i < count; ++i)
+            if (entries[i].shader == shader) return entries[i];
+        return empty;
+    }
+};
 } // namespace Vulkan

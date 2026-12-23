@@ -46,6 +46,9 @@ public:
     explicit Rasterizer(const Instance& instance, Scheduler& scheduler, Runtime& runtime,
                         AmdGpu::Liverpool* liverpool);
     ~Rasterizer();
+#ifdef __ANDROID__
+    std::shared_ptr<struct AndroidGlassProbe> glass_probe;
+#endif
 
     [[nodiscard]] Runtime& GetRuntime() noexcept {
         return runtime;
@@ -346,6 +349,8 @@ private:
                                u32 binding);
     void CaptureSceneImage(AndroidGraphicsCapture& capture, AndroidGraphicsCapture::Stage stage,
                            VideoCore::ImageId id, vk::Format view_format, std::string context);
+    void ReadSceneImage(AndroidGraphicsCapture* capture, AndroidGraphicsCapture::Stage stage,
+                        VideoCore::ImageId id, vk::Format format, std::string context);
     void TraceSceneDraw(const GraphicsPipeline* pipeline, const RenderState& state,
                         u32 vertices);
     void TraceSceneWrite(VideoCore::ImageId id, vk::Format view, u64 shader, bool compute,

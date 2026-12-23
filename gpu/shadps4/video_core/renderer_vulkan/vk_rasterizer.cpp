@@ -1719,7 +1719,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const bool trace_origin = trace_root && capture_ps && cb_descs[0].first &&
                               regs.color_buffers[0].Address() == AndroidGraphicsCapture::KnownSceneSource &&
                               (regs.num_indices == 3 || regs.num_indices == 4 || regs.num_indices == 6);
-    if (trace_composite || trace_scene_copy || trace_origin) {
+    const bool glass_copy = glass_probe && capture_ps && cb_descs[0].first &&
+                            capture_ps->pgm_hash == AndroidGraphicsCapture::SceneCopyShader;
+    const bool glass_display = glass_probe && frame_display && capture_ps && cb_descs[0].first;
+    if (trace_composite || trace_scene_copy || trace_origin || glass_copy || glass_display) {
         scene_capture_inputs = {};
         scene_capture_binding = true;
     }
@@ -1751,6 +1754,19 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         original_lights = std::exchange(light_lists_original, 0);
         empty_lights = std::exchange(light_lists_empty, 0);
         bypasses = std::exchange(temporal_bypass_count, 0);
+    }
+    if (glass_copy || glass_display) {
+        const auto& input = scene_capture_inputs.front();
+        if (glass_copy && input.id && input.binding == 0 &&
+            input.view_format == vk::Format::eB10G11R11UfloatPack32) {
+            ReadSceneImage(nullptr, AndroidGraphicsCapture::Stage::SourceCopyInput,
+                           input.id, input.view_format, {});
+        }
+        if (glass_display) {
+            AndroidGraphicsCapture::GlassDisplay(*glass_probe,
+                input.id ? texture_cache.GetImage(input.id).image_uid : 0,
+                regs.color_buffers[0].Address());
+        }
     }
     if ((trace_scene_copy || trace_origin) && scene_capture_inputs.front().id) {
         const auto& input = scene_capture_inputs.front();
@@ -1989,6 +2005,22 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     if (capture_ps) {
         const auto& key = pipeline->GetGraphicsKey();
         const bool writes_color = bool(key.write_masks[0]);
+        if (glass_probe && cb_descs[0].first &&
+            regs.color_buffers[0].Address() == AndroidGraphicsCapture::KnownSceneSource) {
+            const auto& bc = regs.blend_control[0];
+            const u32 flags = u32(writes_color) | (u32(regs.depth_control.depth_enable) << 1) |
+                (u32(regs.depth_control.depth_write_enable) << 2) |
+                (u32(regs.depth_control.stencil_enable) << 3) | (u32(bc.enable) << 4) |
+                (u32(bc.color_src_factor) << 5) | (u32(bc.color_dst_factor) << 10) |
+                (u32(bc.color_func) << 15);
+            u64 resources = 0;
+            for (const auto id : bound_images) {
+                if (id) resources = resources * 1099511628211ull ^ texture_cache.GetImage(id).image_uid;
+            }
+            AndroidGraphicsCapture::GlassDraw(*glass_probe,
+                texture_cache.GetImage(cb_descs[0].first).image_uid,
+                capture_ps->pgm_hash, num_indices, flags, resources);
+        }
         if (AndroidGraphicsCapture::IsCorruptColorDraw(
                 capture_ps->pgm_hash, regs.color_buffers[0].Address(), num_indices, key.mrt_mask)) {
             ++scene_color_draws;
@@ -2207,11 +2239,17 @@ void Rasterizer::FindSceneCaptureInput(VideoCore::ImageId id, const VideoCore::I
 void Rasterizer::CaptureSceneImage(AndroidGraphicsCapture& capture,
                                    AndroidGraphicsCapture::Stage stage, VideoCore::ImageId id,
                                    vk::Format view_format, std::string context) {
+    ReadSceneImage(&capture, stage, id, view_format, std::move(context));
+}
+
+void Rasterizer::ReadSceneImage(AndroidGraphicsCapture* capture,
+                                AndroidGraphicsCapture::Stage stage, VideoCore::ImageId id,
+                                vk::Format view_format, std::string context) {
     auto& image = texture_cache.GetImage(id);
     const auto& backing = image.backing->image.image_ci;
     const auto& subresources = image.backing->subresource_states;
     const auto restore = subresources.empty() ? image.backing->state : subresources.front();
-    context += fmt::format(" guest={:#x} uid={} view={} mip=0 layer=0",
+    if (capture) context += fmt::format(" guest={:#x} uid={} view={} mip=0 layer=0",
                            image.info.guest_address, image.image_uid, vk::to_string(view_format));
     if (image.aspect_mask != vk::ImageAspectFlagBits::eColor ||
         backing.imageType != vk::ImageType::e2D ||
@@ -2219,11 +2257,15 @@ void Rasterizer::CaptureSceneImage(AndroidGraphicsCapture& capture,
         !(backing.usage & vk::ImageUsageFlagBits::eTransferSrc) ||
         !AndroidGraphicsCapture::Supports(backing.format) ||
         restore.layout == vk::ImageLayout::eUndefined) {
-        capture.Skip(stage, context + " image is not copyable");
+        if (capture) capture->Skip(stage, context + " image is not copyable");
         return;
     }
     // Restore the descriptor's original layout without changing the cache's state or
     // marking a reduced scene proxy as written. Only the captured subresource moves.
+    if (!capture && (backing.format != vk::Format::eB10G11R11UfloatPack32 ||
+                     image.info.size.width < 64 || image.info.size.height < 64 ||
+                     image.info.size.width > backing.extent.width ||
+                     image.info.size.height > backing.extent.height)) return;
     runtime.FlushBarriers();
     scheduler.EndRendering();
     const auto commands = scheduler.CommandBuffer();
@@ -2242,8 +2284,14 @@ void Rasterizer::CaptureSceneImage(AndroidGraphicsCapture& capture,
         .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
     };
     commands.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
-    capture.Read(stage, instance, scheduler, commands, handle, transfer, backing.format,
+    if (capture) {
+        capture->Read(stage, instance, scheduler, commands, handle, transfer, backing.format,
                  {image.info.size.width, image.info.size.height}, std::move(context));
+    } else {
+        AndroidGraphicsCapture::GlassSource(*glass_probe, instance, scheduler, commands, handle,
+            image.info.size.width, image.info.size.height, image.image_uid,
+            texture_cache.GetImage(cb_descs[0].first).image_uid);
+    }
     barrier.srcStageMask = barrier.dstStageMask;
     barrier.srcAccessMask = barrier.dstAccessMask;
     barrier.dstStageMask = restore.pl_stage;
